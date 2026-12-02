@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-95: transaction semantics and concurrency integrity.
 //!
 //! # The defect this file exists to prevent
@@ -366,12 +367,12 @@ fn is_busy_message(msg: &str) -> bool {
 /// approval, propose (which parks the task for approval), then decide. Nothing writes
 /// `waiting-for-user` directly, so the fixture cannot manufacture a state the code would
 /// never itself produce.
-fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str) {
+fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str, executor: &str) {
     let mut e = open_engine(path);
     e.enqueue_new(&NewTask::new(tid(id), TaskKind::Workflow, NOW), NOW)
         .expect("enqueue");
     let attempt = e
-        .claim_task("preparer", NOW)
+        .claim_task(executor, NOW)
         .expect("claim")
         .expect("a task to claim")
         .row
@@ -388,6 +389,7 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str) {
         params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
         issued_at_ms: NOW,
         expires_at_ms: NOW + 60_000,
+        proposal_id: None,
         consumed_at_ms: None,
     })
     .expect("record approval");
@@ -396,7 +398,7 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str) {
         .propose_action(
             "proposal-under-test",
             &tid(id),
-            "preparer",
+            executor,
             1,
             "filesystem/write-text",
             Some("out.txt"),
@@ -445,7 +447,7 @@ fn count_events(e: &DurableEngine, needle: &str) -> usize {
 fn a_competing_state_change_is_a_classified_refusal_not_a_busy_error() {
     let d = dir("A-competing-transition");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &digest("ab"));
+    approved_waiting_task(&db, "t", &digest("ab"), "w-a");
 
     let (out, blocked) = contending(
         &db,
@@ -496,7 +498,7 @@ fn a_competing_state_change_is_a_classified_refusal_not_a_busy_error() {
 fn a_competing_state_change_is_a_classified_refusal_on_the_legacy_lease_path() {
     let d = dir("A2-legacy-lease");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &digest("ab"));
+    approved_waiting_task(&db, "t", &digest("ab"), "w-a");
 
     let (out, blocked) = contending(
         &db,
@@ -519,7 +521,7 @@ fn a_competing_state_change_is_a_classified_refusal_on_the_legacy_lease_path() {
 fn a_competing_state_change_is_a_classified_refusal_on_the_proposal_path() {
     let d = dir("A3-propose");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &digest("ab"));
+    approved_waiting_task(&db, "t", &digest("ab"), "w-a");
 
     let (out, blocked) = contending(
         &db,
@@ -617,7 +619,7 @@ fn a_competing_cancellation_makes_the_contender_wait_and_then_see_the_new_state(
 fn two_workers_racing_one_approval_never_allow_both_to_execute() {
     let d = dir("B2-simultaneous");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &digest("cd"));
+    approved_waiting_task(&db, "t", &digest("cd"), "w");
 
     let spawn = |name: &'static str, p: PathBuf| -> JoinHandle<Result<String, String>> {
         std::thread::spawn(move || {
@@ -629,8 +631,8 @@ fn two_workers_racing_one_approval_never_allow_both_to_execute() {
         })
     };
 
-    let a = spawn("w-a", db.clone());
-    let b = spawn("w-b", db.clone());
+    let a = spawn("w", db.clone());
+    let b = spawn("w", db.clone());
     let ra = a.join().expect("worker a");
     let rb = b.join().expect("worker b");
 
@@ -643,7 +645,7 @@ fn two_workers_racing_one_approval_never_allow_both_to_execute() {
          \n  a = {ra:?}\n  b = {rb:?}"
     );
 
-    for (who, r) in [("w-a", ra.as_ref()), ("w-b", rb.as_ref())] {
+    for (who, r) in [("request a", ra.as_ref()), ("request b", rb.as_ref())] {
         if let Err(why) = r {
             assert!(
                 !is_busy_message(why),
@@ -669,8 +671,8 @@ fn two_workers_racing_one_approval_never_allow_both_to_execute() {
     let row = check.task(&tid("t")).expect("read").expect("present");
     assert_eq!(
         row.lease_holder.as_deref(),
-        Some(if ra.is_ok() { "w-a" } else { "w-b" }),
-        "the lease belongs to the worker that won"
+        Some("w"),
+        "the lease belongs to the one authorized worker whose request won"
     );
     assert_eq!(row.state, TaskState::Running, "{row:?}");
     let _ = std::fs::remove_dir_all(&d);
@@ -683,15 +685,15 @@ fn two_workers_racing_one_approval_never_allow_both_to_execute_over_many_runs() 
     for round in 0..40 {
         let d = dir(&format!("B3-stress-{round}"));
         let db = db_in(&d);
-        approved_waiting_task(&db, "t", &digest("ef"));
+        approved_waiting_task(&db, "t", &digest("ef"), "w");
 
         let spawn = |name: &'static str, p: PathBuf| -> JoinHandle<Result<(), String>> {
             std::thread::spawn(move || {
                 let mut conn = open_peer(&p);
                 let mut repo = TaskRepository::new(&mut conn);
-                repo.begin_execution_spending_approval("proposal-under-test", name, NOW, LEASE_MS)
+                repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
                     .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| format!("{name}: {e}"))
             })
         };
         let a = spawn("w-a", db.clone());
@@ -740,7 +742,7 @@ fn many_workers_racing_one_approval_never_allow_more_than_one_execution() {
     for workers in [4usize, 8] {
         let d = dir(&format!("B4-fanout-{workers}"));
         let db = db_in(&d);
-        approved_waiting_task(&db, "t", &digest("11"));
+        approved_waiting_task(&db, "t", &digest("11"), "w");
 
         let handles: Vec<_> = (0..workers)
             .map(|i| {
@@ -751,12 +753,12 @@ fn many_workers_racing_one_approval_never_allow_more_than_one_execution() {
                     let mut repo = TaskRepository::new(&mut conn);
                     repo.begin_execution_spending_approval(
                         "proposal-under-test",
-                        &name,
+                        "w",
                         NOW,
                         LEASE_MS,
                     )
                     .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| format!("{name}: {e}"))
                 })
             })
             .collect();

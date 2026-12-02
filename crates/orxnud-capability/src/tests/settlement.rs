@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Every authorisation reaches exactly one terminal record.
 //!
 //! # What this file is
@@ -171,6 +172,7 @@ fn dispatcher<'a>(
 /// digest would not be in the ledger and the burn assertion would prove nothing.
 fn approval_for(p: &NormalizedParams, now: i64) -> ApprovalRecord {
     ApprovalRecord {
+        proposal_id: None,
         digest: digest_for(&human(), &human(), &cap(), None, p, now, now + 60_000, 0),
         approver: human(),
         actor_label: human().label().to_owned(),

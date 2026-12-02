@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The migration mechanism — with **no application tables**.
 //!
 //! Phase 1 provides the runner and its guarantees; it does not provide a
@@ -504,10 +505,42 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "task_claim_generation",
         sql: crate::schema::MIGRATION_CLAIM_GENERATION,
     },
+    Migration {
+        // Package 1. An attempt must carry the immutable claim generation, its proposal
+        // (where one exists) and the actual source of execution authority. The task row's
+        // generation is mutable and cannot serve as historical evidence. Historical rows
+        // keep NULL rather than a guessed value.
+        version: 16,
+        name: "attempt_execution_context",
+        sql: crate::schema::MIGRATION_ATTEMPT_EXECUTION_CONTEXT,
+    },
+    Migration {
+        // Package 2. An approval must name the exact proposal it authorises. Historical
+        // rows cannot be associated reliably, so their new column stays NULL and they
+        // retain only their previous content-bound v3 semantics.
+        version: 17,
+        name: "approval_proposal_binding",
+        sql: crate::schema::MIGRATION_APPROVAL_PROPOSAL_BINDING,
+    },
+    Migration {
+        // Package 5. Obligations are recorded when a plan is accepted; historical tasks
+        // cannot be reconstructed and are left indeterminate. Adjudications are
+        // append-only records about one exact effect attempt.
+        version: 18,
+        name: "plan_obligations_and_adjudications",
+        sql: crate::schema::MIGRATION_PLAN_OBLIGATIONS_AND_ADJUDICATIONS,
+    },
+    Migration {
+        // Package 6 final correction. Ordinary application code may append audit
+        // records but must not rewrite or delete them.
+        version: 19,
+        name: "audit_append_only",
+        sql: crate::schema::MIGRATION_AUDIT_APPEND_ONLY,
+    },
 ];
 
 /// The schema version a fully migrated Phase 2 database reports.
-pub const CURRENT_VERSION: u32 = 15;
+pub const CURRENT_VERSION: u32 = 19;
 
 /// Applies pending migrations.
 #[derive(Debug)]
@@ -2001,6 +2034,7 @@ mod tests {
             vec![
                 "audit_log",
                 "database_identity",
+                "effect_adjudications",
                 "schedule_fires",
                 "schedules",
                 "schema_meta",
@@ -2009,6 +2043,7 @@ mod tests {
                 "task_attempts",
                 "task_effects",
                 "task_events",
+                "task_plan_obligations",
                 "task_proposals",
                 "task_step_results",
                 "tasks",
@@ -3374,6 +3409,112 @@ mod tests {
         assert_eq!(
             again, 0,
             "and the conditional form still reports 'no row', so single use holds"
+        );
+    }
+
+    /// Package 1. A historical attempt has no reliable proposal or generation; the
+    /// migration must leave those values indeterminate rather than inventing them.
+    #[test]
+    fn attempt_execution_context_migration_keeps_historical_rows_indeterminate() {
+        let c = mem();
+        migrate_to(&c, 15);
+        c.execute(
+            "INSERT INTO tasks (id, kind, state, idempotent, max_attempts, run_after_ms,
+                                 created_at_ms, updated_at_ms)
+             VALUES ('t','workflow','running',0,3,0,0,0);",
+            [],
+        )
+        .expect("task");
+        c.execute(
+            "INSERT INTO task_attempts (task_id, step_no, attempt_no, worker, started_at_ms)
+             VALUES ('t',1,1,'w',0);",
+            [],
+        )
+        .expect("historical attempt");
+
+        let applied = MigrationRunner::new(&c)
+            .migrate_ephemeral()
+            .expect("forward migration");
+        assert!(applied.contains(&16), "the new version must be applied");
+
+        let row: (Option<i64>, Option<String>, Option<String>) = c
+            .query_row(
+                "SELECT claim_generation, proposal_id, authorization_source
+                   FROM task_attempts WHERE task_id = 't';",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .expect("historical row survives");
+        assert_eq!(row, (None, None, None), "no fabricated historical identity");
+        assert_eq!(
+            MigrationRunner::new(&c).applied_version().expect("version"),
+            CURRENT_VERSION
+        );
+    }
+
+    /// Package 5. A historical task has no accepted-plan snapshot; migration must not
+    /// fabricate obligations for it.
+    #[test]
+    fn plan_obligation_migration_leaves_historical_tasks_indeterminate() {
+        let c = mem();
+        migrate_to(&c, 17);
+        c.execute(
+            "INSERT INTO tasks (id, kind, state, idempotent, max_attempts, run_after_ms,
+                                 created_at_ms, updated_at_ms, max_steps)
+             VALUES ('legacy','workflow','completed',0,3,0,0,0,2);",
+            [],
+        )
+        .expect("historical task");
+        MigrationRunner::new(&c)
+            .migrate_ephemeral()
+            .expect("forward migration");
+        let count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM task_plan_obligations WHERE task_id = 'legacy';",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(count, 0, "no fabricated historical obligations");
+    }
+
+    /// Package 2. Existing approvals cannot be associated with an exact proposal, so
+    /// their new column must remain NULL rather than being guessed during migration.
+    #[test]
+    fn approval_proposal_binding_migration_keeps_historical_rows_null() {
+        let c = mem();
+        migrate_to(&c, 16);
+        c.execute(
+            "INSERT INTO tasks (id, kind, state, idempotent, max_attempts, run_after_ms,
+                                 created_at_ms, updated_at_ms)
+             VALUES ('t','workflow','waiting-for-user',0,3,0,0,0);",
+            [],
+        )
+        .expect("task");
+        c.execute(
+            "INSERT INTO task_approvals
+                (task_id, attempt_no, step_no, digest, capability, target, params,
+                 issued_at_ms, expires_at_ms, consumed_at_ms)
+             VALUES ('t',1,1,zeroblob(32),'cap','a.txt','{}',0,1000,NULL);",
+            [],
+        )
+        .expect("historical approval");
+
+        let applied = MigrationRunner::new(&c)
+            .migrate_ephemeral()
+            .expect("forward migration");
+        assert!(applied.contains(&17), "the new version must be applied");
+        let proposal: Option<String> = c
+            .query_row(
+                "SELECT proposal_id FROM task_approvals WHERE task_id = 't';",
+                [],
+                |r| r.get(0),
+            )
+            .expect("historical approval survives");
+        assert_eq!(proposal, None, "no fabricated historical binding");
+        assert_eq!(
+            MigrationRunner::new(&c).applied_version().expect("version"),
+            CURRENT_VERSION
         );
     }
 }

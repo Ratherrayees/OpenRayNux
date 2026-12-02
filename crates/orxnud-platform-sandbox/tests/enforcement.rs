@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Kernel enforcement evidence for each cgroup v2 control.
 //!
 //! # The distinction this file exists to close
@@ -487,14 +488,23 @@ fn a_repeated_kill_stays_deterministic() {
     requires_delegation!("a_repeated_kill_stays_deterministic", "cgroup.kill");
     let cg = CgroupV2::discover();
     let cgroup = cg.create("kill-twice", &[]).expect("create");
-    let child = Child(
-        std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("sleep 300 & sleep 300")
-            .spawn()
-            .expect("spawn"),
-    );
-    cgroup.adopt(child.id()).expect("adopt");
+    // Two *tracked* members. A shell's background jobs cannot be reaped by this test:
+    // after cgroup.kill they are reparented and nextest correctly reports them as a
+    // leak. Spawning them directly keeps cleanup a property of the test, while the
+    // cgroup still has two members to kill repeatedly.
+    let children: Vec<Child> = (0..2)
+        .map(|_| {
+            Child(
+                std::process::Command::new("/bin/sleep")
+                    .arg("300")
+                    .spawn()
+                    .expect("spawn"),
+            )
+        })
+        .collect();
+    for child in &children {
+        cgroup.adopt(child.id()).expect("adopt");
+    }
     std::thread::sleep(std::time::Duration::from_millis(400));
     assert!(cgroup.member_count() >= 1);
 
@@ -516,7 +526,10 @@ fn a_repeated_kill_stays_deterministic() {
     // Killing an already-empty cgroup must be harmless: a supervisor may race a
     // natural exit against its own kill.
     cgroup.kill_all().expect("second kill on an empty cgroup");
-    let _ = child.wait();
+    // Reap every member explicitly, not just the first one.
+    for child in children {
+        let _ = child.wait();
+    }
     cgroup.remove();
     coverage::verified("orxnud-platform-sandbox::enforcement::a_repeated_kill_stays_deterministic");
 }

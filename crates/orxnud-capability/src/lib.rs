@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Capability registry, contracts, and the dispatcher shell.
 //!
 //! # This crate contains no capabilities
@@ -519,6 +520,7 @@ mod tests {
             i64::MAX,
             orxnud_domain::enums::RiskClass::High,
             1,
+            None,
         );
         engine
             .authorise_for_dispatch(

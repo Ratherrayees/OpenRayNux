@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The daemon executable: the one canonical long-lived process.
 //!
 //! # Lifecycle
@@ -659,13 +660,12 @@ async fn serve(
 /// # Why the list is annotated rather than bare
 ///
 /// This used to print `paths.all()` — five paths — with no indication of which
-/// existed. Three of the five are never created by anything: there is no `audit.log`
-/// (the journal is the `audit_log` **table** inside `state.db`), no `daemon.lock`
-/// (`InstanceLock` is an in-memory record; the single-instance rule is enforced by the
-/// endpoint refusing to be replaced), and no `daemon.log` (logs go to stderr). An
-/// operator reading a bare list has no way to tell "this file exists" from "this file
-/// is a name this daemon has always had", and the first thing anyone does with a
-/// diagnosis is go and look at the paths in it.
+/// existed. `audit.log` and `daemon.log` are never created: the journal is the
+/// `audit_log` **table** inside `state.db`, and logs go to stderr. `daemon.lock` *is*
+/// created before shared state is opened and persists after shutdown; ownership is the
+/// kernel lock on that file, not its existence. An operator reading a bare list has no
+/// way to tell "this file exists" from "this is a name this daemon has always had", and
+/// the first thing anyone does with a diagnosis is go and look at the paths in it.
 ///
 /// So each entry states whether it is present, and the two facts an operator cannot
 /// otherwise infer — where the audit records actually live, and what actually enforces
@@ -697,8 +697,22 @@ fn doctor(paths: &Paths) {
         paths.database.display()
     );
     println!("  (there is no separate audit.log file; the journal is SQLite, hash-chained)");
-    println!("single instance: enforced by the endpoint above, not by a lock file");
-    println!("  (no daemon.lock is created; a live endpoint refuses a second daemon)");
+    // The canonical lock name is owned by `instance_ownership`; doctor reports it
+    // read-only. Existence is not ownership: a stale lock file is normal after shutdown,
+    // and this diagnostic deliberately does not take the lock to find out who owns it.
+    let lock = paths.root.join("daemon.lock");
+    println!(
+        "single instance: exclusive kernel lock on {}",
+        lock.display()
+    );
+    println!(
+        "  (lock file present: {}; its existence alone does not prove ownership)",
+        present(&lock)
+    );
+    println!(
+        "  (the file persists after shutdown; only a live kernel lock excludes a second daemon)"
+    );
+    println!("  (this read-only diagnosis does not acquire or release the lock)");
     println!("logs: stderr");
     println!("  (no daemon.log is created)");
     println!("ipc backend: {}", orxnud_platform_ipc::backend_name());

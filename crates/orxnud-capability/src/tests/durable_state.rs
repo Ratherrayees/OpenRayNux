@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Durable security state, exercised through the real governed dispatcher.
 //!
 //! # Why this file exists separately
@@ -142,6 +143,7 @@ fn approval(target: &str, issued: i64, expires: i64) -> orxnud_domain::ApprovalR
         expires_at_ms: expires,
         risk: RiskClass::High,
         step_no: 1,
+        proposal_id: None,
         digest,
     }
 }
@@ -409,6 +411,7 @@ fn a_reloaded_chain_verifies_across_three_successive_processes() {
     cleanup(&dir);
 }
 
+#[cfg(test)]
 #[test]
 fn a_tampered_hash_is_detected_when_the_chain_reloads() {
     let dir = state_dir("tamper-hash");
@@ -435,6 +438,12 @@ fn a_tampered_hash_is_detected_when_the_chain_reloads() {
     {
         let journal = SqliteAuditJournal::open(&db, &orxnud_platform_fs::OsIdentity)
             .expect("open for tamper");
+        // Simulate a privileged tamperer: ordinary application code is blocked by
+        // the production append-only trigger, so the test drops it explicitly.
+        journal
+            .conn()
+            .execute("DROP TRIGGER IF EXISTS audit_log_no_update;", [])
+            .expect("remove trigger for privileged-tamper simulation");
         journal
             .conn()
             .execute(
@@ -451,6 +460,7 @@ fn a_tampered_hash_is_detected_when_the_chain_reloads() {
     cleanup(&dir);
 }
 
+#[cfg(test)]
 #[test]
 fn a_tampered_record_body_is_detected_by_its_content_hash() {
     let dir = state_dir("tamper-body");
@@ -476,6 +486,10 @@ fn a_tampered_record_body_is_detected_by_its_content_hash() {
     {
         let journal = SqliteAuditJournal::open(&db, &orxnud_platform_fs::OsIdentity)
             .expect("open for tamper");
+        journal
+            .conn()
+            .execute("DROP TRIGGER IF EXISTS audit_log_no_update;", [])
+            .expect("remove trigger for privileged-tamper simulation");
         journal
             .conn()
             .execute(
@@ -538,6 +552,7 @@ fn a_terminal_record_is_persisted_and_correlates_after_a_restart() {
     cleanup(&dir);
 }
 
+#[cfg(test)]
 #[test]
 fn an_unverifiable_journal_is_refused_rather_than_appended_to() {
     let dir = state_dir("corrupt-open");
@@ -561,6 +576,10 @@ fn an_unverifiable_journal_is_refused_rather_than_appended_to() {
     {
         let journal = SqliteAuditJournal::open(&db, &orxnud_platform_fs::OsIdentity)
             .expect("open for tamper");
+        journal
+            .conn()
+            .execute("DROP TRIGGER IF EXISTS audit_log_no_update;", [])
+            .expect("remove trigger for privileged-tamper simulation");
         journal
             .conn()
             .execute(

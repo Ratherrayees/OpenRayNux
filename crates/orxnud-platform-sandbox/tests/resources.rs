@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Resource enforcement: cgroup v2 semantics, each control tested separately.
 //!
 //! # This suite reports rather than skips
@@ -171,10 +172,17 @@ fn cgroup_kill_terminates_a_member_that_forked_a_descendant() {
         return;
     }
 
-    // Put a live, descendant-spawning process in the cgroup.
+    // Put a live, descendant-spawning process in the cgroup. The shell records each
+    // descendant pid so this test can clean up anything cgroup.kill does not reap on
+    // this host; an untracked background process would be reported as a leak.
+    let pidfile =
+        std::env::temp_dir().join(format!("orxnud-cgroup-descendants-{}", std::process::id()));
+    let _ = std::fs::remove_file(&pidfile);
     let mut child = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg("sleep 300 & sleep 300 & sleep 300")
+        .arg("sleep 300 & echo $! >> \"$1\"; sleep 300 & echo $! >> \"$1\"; sleep 300 & echo $! >> \"$1\"; wait")
+        .arg("sh")
+        .arg(&pidfile)
         .spawn()
         .expect("spawn");
     cgroup.adopt(child.id()).expect("adopt");
@@ -191,6 +199,17 @@ fn cgroup_kill_terminates_a_member_that_forked_a_descendant() {
         "cgroup.kill must terminate every member, descendants included"
     );
     let _ = child.wait();
+    // Explicitly terminate any descendant that outlived the cgroup kill, so the test
+    // never leaves a child process behind on the host.
+    if let Ok(contents) = std::fs::read_to_string(&pidfile) {
+        for pid in contents.split_whitespace() {
+            let _ = std::process::Command::new("/bin/kill")
+                .arg("-9")
+                .arg(pid)
+                .status();
+        }
+    }
+    let _ = std::fs::remove_file(&pidfile);
     cgroup.remove();
     coverage::verified(
         "orxnud-platform-sandbox::resources::cgroup_kill_terminates_a_member_that_forked_a_descendant",

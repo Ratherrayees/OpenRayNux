@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-95 Phase 11: the atomicity boundary, proved by what survives a failure.
 //!
 //! # Why this file is separate from the concurrency tests
@@ -72,12 +73,12 @@ fn open_engine(path: &Path) -> DurableEngine {
 }
 
 /// A task parked at `waiting-for-user` with an approved proposal and an unspent approval.
-fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str) {
+fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str, executor: &str) {
     let mut e = open_engine(path);
     e.enqueue_new(&NewTask::new(tid(id), TaskKind::Workflow, NOW), NOW)
         .expect("enqueue");
     let attempt = e
-        .claim_task("preparer", NOW)
+        .claim_task(executor, NOW)
         .expect("claim")
         .expect("a task to claim")
         .row
@@ -94,6 +95,7 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str) {
         params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
         issued_at_ms: NOW,
         expires_at_ms: NOW + 60_000,
+        proposal_id: None,
         consumed_at_ms: None,
     })
     .expect("record approval");
@@ -102,7 +104,7 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str) {
         .propose_action(
             "proposal-under-test",
             &tid(id),
-            "preparer",
+            executor,
             1,
             "filesystem/write-text",
             Some("out.txt"),
@@ -171,7 +173,7 @@ impl std::fmt::Display for Snapshot {
 fn the_window_baseline_commits_state_authority_and_event_together() {
     let d = dir("baseline");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &"ab".repeat(32));
+    approved_waiting_task(&db, "t", &"ab".repeat(32), "w");
 
     {
         let mut e = open_engine(&db);
@@ -202,7 +204,7 @@ fn the_window_baseline_commits_state_authority_and_event_together() {
 fn a_failure_at_the_first_write_rolls_back_the_whole_operation() {
     let d = dir("abort-first-write");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &"ab".repeat(32));
+    approved_waiting_task(&db, "t", &"ab".repeat(32), "w");
     {
         let e = open_engine(&db);
         e.conn()
@@ -250,7 +252,7 @@ fn a_failure_at_the_first_write_rolls_back_the_whole_operation() {
 fn a_failure_after_the_state_mutation_leaves_no_mutation_and_no_event() {
     let d = dir("abort-before-event");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &"ab".repeat(32));
+    approved_waiting_task(&db, "t", &"ab".repeat(32), "w");
     {
         let e = open_engine(&db);
         e.conn()
@@ -293,7 +295,7 @@ fn a_failure_after_the_state_mutation_leaves_no_mutation_and_no_event() {
 fn a_failure_after_the_event_leaves_no_event_and_no_mutation() {
     let d = dir("abort-after-event");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &"ab".repeat(32));
+    approved_waiting_task(&db, "t", &"ab".repeat(32), "w");
     {
         let e = open_engine(&db);
         // `AFTER INSERT` runs after the row is written into the transaction, so this
@@ -332,7 +334,7 @@ fn a_failure_after_the_event_leaves_no_event_and_no_mutation() {
 fn a_task_refused_by_a_failed_attempt_is_still_fully_retryable() {
     let d = dir("recoverable");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &"ab".repeat(32));
+    approved_waiting_task(&db, "t", &"ab".repeat(32), "w");
     {
         let e = open_engine(&db);
         e.conn()
@@ -359,7 +361,7 @@ fn a_task_refused_by_a_failed_attempt_is_still_fully_retryable() {
     {
         let mut e = open_engine(&db);
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.begin_execution_spending_approval("proposal-under-test", "w2", NOW, LEASE_MS)
+        repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
             .expect("the retry must succeed: nothing durable blocked it");
     }
 
@@ -367,7 +369,7 @@ fn a_task_refused_by_a_failed_attempt_is_still_fully_retryable() {
     assert_eq!(s.state, "running", "{s}");
     assert_eq!(
         s.lease_holder.as_deref(),
-        Some("w2"),
+        Some("w"),
         "and the lease belongs to the retry: {s}"
     );
     assert!(s.approval_spent, "{s}");
@@ -384,7 +386,7 @@ fn a_task_refused_by_a_failed_attempt_is_still_fully_retryable() {
 fn a_failure_inside_propose_action_leaves_neither_proposal_nor_state_change() {
     let d = dir("propose-atomicity");
     let db = db_in(&d);
-    approved_waiting_task(&db, "t", &"ab".repeat(32));
+    approved_waiting_task(&db, "t", &"ab".repeat(32), "w");
     let before = snapshot(&db, "t");
     {
         let e = open_engine(&db);

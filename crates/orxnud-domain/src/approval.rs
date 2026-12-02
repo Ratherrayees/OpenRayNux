@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Approval digests — the anti-Loopjacking mechanism (control S6).
 //!
 //! # The threat this defeats
@@ -138,6 +139,13 @@ pub struct ApprovalRecord {
     /// step it speaks for cannot be told apart from one that speaks for a different step,
     /// so two identical actions within one task would otherwise share a single approval.
     pub step_no: u32,
+    /// The exact proposal this approval authorises, when it came from a durable proposal.
+    ///
+    /// `None` denotes a legacy or standalone approval that is only content-bound; it must
+    /// never be treated as evidence that a particular proposal was approved. New
+    /// proposal-backed approvals carry the id and bind it into their digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
     /// The digest of the tuple above.
     pub digest: ApprovalDigest,
 }
@@ -182,6 +190,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest: ApprovalDigest::from_bytes([1u8; 32]),
         }
     }
@@ -218,6 +227,7 @@ mod tests {
         // Defence in depth: a record with no digest must not be honoured, even
         // inside its time window.
         let r = ApprovalRecord {
+            proposal_id: None,
             digest: ApprovalDigest::ZERO,
             ..record()
         };

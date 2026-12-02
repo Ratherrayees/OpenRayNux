@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-92: an uncertain side effect is a durable state, not a shrug.
 //!
 //! # The defect this file exists to prevent
@@ -1168,7 +1169,10 @@ fn a_named_worker_thread_cannot_emit_another_tests_record() {
 #[test]
 fn a_named_worker_with_a_scope_cannot_emit_another_tests_record() {
     let _coverage = coverage::scope("orxnud-daemon::uncertain_outcome");
-    let target = "orxnud-daemon::uncertain_outcome::the_durable_record_explains_the_uncertainty_without_carrying_content";
+    // Claim a test other than either possible scope identity: nextest inherits this
+    // process's test name, while plain cargo test uses the documented worker-thread
+    // name fallback. A third name keeps the same assertion honest under both harnesses.
+    let target = "orxnud-daemon::uncertain_outcome::a_different_test_record";
     let worker_name = "the_durable_record_explains_the_uncertainty_without_carrying_content";
     let worker = std::thread::Builder::new()
         .name(worker_name.to_owned())

@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! `filesystem/read-text` through the **real** governed path.
 //!
 //! The other read tests prove the plan and the verifier in isolation. These prove the thing
@@ -124,6 +125,7 @@ fn approval(path: &str) -> orxnud_domain::approval::ApprovalRecord {
         NOW + 60_000,
         RiskClass::High,
         1,
+        None,
     )
 }
 

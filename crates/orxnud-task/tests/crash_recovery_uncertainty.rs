@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-93: a crash in the execution window must not make uncertain work retryable.
 //!
 //! # The defect this file exists to prevent
@@ -420,6 +421,7 @@ fn the_approval_that_authorised_the_interrupted_execution_is_not_reusable() {
             params: "{}".to_owned(),
             issued_at_ms: NOW,
             expires_at_ms: NOW + 60_000,
+            proposal_id: None,
             consumed_at_ms: None,
         })
         .expect("record the approval the interrupted execution used");
@@ -1258,6 +1260,7 @@ fn approval_row(attempt_no: u32) -> orxnud_store::task_repo::ApprovalRow {
         params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
         issued_at_ms: NOW,
         expires_at_ms: NOW + 60_000,
+        proposal_id: None,
         consumed_at_ms: None,
     }
 }

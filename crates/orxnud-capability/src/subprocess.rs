@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The bridge from the dispatcher's execution port to a real sandbox.
 //!
 //! # This is the only place the two halves meet
@@ -30,7 +31,7 @@
 //! credential handle is neither. The handle is passed alongside, and reaches the child
 //! only through the mechanism `stdin_credential` describes.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use orxnud_domain::ids::CapabilityId;
 use orxnud_platform_sandbox::contract::{
@@ -82,6 +83,9 @@ pub const CREDENTIAL_ENV: &str = "ORXNUD_TIER1_CREDENTIAL";
 /// platforms where this backend correctly refuses to run anything.
 pub struct SandboxExecutionBackend {
     runner: Arc<dyn SandboxRunner>,
+    /// The control for the attempt currently being dispatched. Set under `governed`, so
+    /// overlapping dispatches cannot overwrite one another.
+    control: Mutex<Option<Arc<orxnud_platform_sandbox::AttemptControl>>>,
 }
 
 impl SandboxExecutionBackend {
@@ -95,6 +99,7 @@ impl SandboxExecutionBackend {
     pub fn new() -> Self {
         Self {
             runner: host_backend(),
+            control: Mutex::new(None),
         }
     }
 
@@ -122,7 +127,10 @@ impl SandboxExecutionBackend {
     /// reason: a trait object of it is an execution primitive.
     #[must_use]
     pub fn with_runner(runner: Arc<dyn SandboxRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            control: Mutex::new(None),
+        }
     }
 }
 
@@ -228,6 +236,14 @@ pub fn redact_env(env: &std::collections::BTreeMap<String, String>) -> Vec<(Stri
 }
 
 impl ExecutionBackend for SandboxExecutionBackend {
+    fn prepare_execution_control(&self, control: Arc<orxnud_platform_sandbox::AttemptControl>) {
+        *self.control.lock().expect("execution control poisoned") = Some(control);
+    }
+
+    fn clear_execution_control(&self) {
+        *self.control.lock().expect("execution control poisoned") = None;
+    }
+
     /// # `NothingAttempted` is a claim the status has to earn
     ///
     /// Every `Err` and every [`ExecutionStatus::Refused`] below is decided before
@@ -261,7 +277,16 @@ impl ExecutionBackend for SandboxExecutionBackend {
             spec = spec.env(CREDENTIAL_ENV, secret);
         }
 
-        let result = self.runner.run(&spec).map_err(|e| {
+        let control = self
+            .control
+            .lock()
+            .expect("execution control poisoned")
+            .clone();
+        let result = match control.as_deref() {
+            Some(control) => self.runner.run_with_control(&spec, control),
+            None => self.runner.run(&spec),
+        }
+        .map_err(|e| {
             refuse(
                 format!("the sandbox could not be established: {e}"),
                 vec!["a usable sandbox"],

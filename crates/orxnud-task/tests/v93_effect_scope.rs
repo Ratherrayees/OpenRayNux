@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-93 follow-up: recovery must reason about the execution that was interrupted.
 //!
 //! # The defect
@@ -201,6 +202,7 @@ fn complete_step(e: &mut DurableEngine, id: &str, step_no: u32, max_steps: u32) 
             params: r#"{"path":"in.txt"}"#.to_owned(),
             issued_at_ms: NOW,
             expires_at_ms: LATER,
+            proposal_id: None,
             consumed_at_ms: None,
         })
         .expect("record approval");

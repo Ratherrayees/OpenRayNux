@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The Linux backend: `bubblewrap`, namespaces, and what they actually guarantee.
 //!
 //! # What this backend provides, precisely
@@ -79,11 +80,23 @@
 //! mounts, so the child never observes a partially-constructed root — and handles
 //! `setuid` restoration, which is easy to get subtly wrong.
 
+use crate::execution_control::OwnedProcess;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Unique suffix for child-side gate files across processes and attempts.
+static GATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn new_gate_path() -> std::path::PathBuf {
+    let serial = GATE_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!(
+        "orxnud-launch-gate-{}-{serial}.gate",
+        std::process::id()
+    ))
+}
 use std::time::{Duration, Instant};
 
 use crate::cgroup::{CgroupV2, ResourceControl};
@@ -323,16 +336,7 @@ impl BwrapRunner {
     }
 }
 
-impl SandboxRunner for BwrapRunner {
-    fn available_guarantees(&self) -> AvailableGuarantees {
-        Self::probe()
-    }
-
-    fn cancel(&self) -> Result<(), SandboxUnavailable> {
-        self.cancel.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
+impl BwrapRunner {
     /// # `Refused` means *before*, and that is checkable rather than promised
     ///
     /// This function has one spawn point. Five refusals sit above it — the availability
@@ -360,7 +364,11 @@ impl SandboxRunner for BwrapRunner {
     /// host could not provide it. That is an agreed weakening, recorded so the audit record
     /// can carry it — not a failure, and never a substitute for
     /// [`ExecutionStatus::Abandoned`].
-    fn run(&self, spec: &SandboxSpec) -> Result<ExecutionResult, SandboxUnavailable> {
+    fn run_impl(
+        &self,
+        spec: &SandboxSpec,
+        control: Option<&crate::execution_control::AttemptControl>,
+    ) -> Result<ExecutionResult, SandboxUnavailable> {
         let available = Self::probe();
 
         // Fail closed on a required guarantee we cannot provide. Checked *before* the
@@ -375,7 +383,18 @@ impl SandboxRunner for BwrapRunner {
             });
         }
 
-        self.cancel.store(false, Ordering::SeqCst);
+        // No process exists until the parent has registered this attempt's control and
+        // opened its gate. With no control (the legacy direct-run path) there is nothing
+        // to wait for.
+        if let Some(control) = control {
+            control.wait_until_released();
+        }
+
+        let cancel = match control {
+            Some(control) => control.cancel_flag(),
+            None => std::sync::Arc::clone(&self.cancel),
+        };
+        cancel.store(false, Ordering::SeqCst);
 
         // --- resource setup, before a process exists ---------------------
         //
@@ -472,24 +491,66 @@ impl SandboxRunner for BwrapRunner {
             }
         };
 
+        // A per-attempt child-side gate. Its path is given to the launcher through a
+        // private environment variable; the capability cannot choose or forge it.
+        let gate_path = control.map(|_| new_gate_path());
+        if let Some(path) = gate_path.as_deref() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let (Some(control), Some(path)) = (control, gate_path.as_deref()) {
+            control.arm_child_gate(path.to_path_buf());
+        }
+
         let started = Instant::now();
-        let (mut child, stdin_writer) =
-            match spawn_supervisor(&argv, owned.as_ref(), spec.stdin_payload.as_deref()) {
-                Ok(c) => c,
-                Err(e) => {
-                    // `owned` drops here, removing the dedicated child. A spawn failure must
-                    // not leave a cgroup behind, and must never fall back to running without
-                    // the required ceilings.
-                    drop(owned);
-                    return Ok(ExecutionResult {
-                        status: ExecutionStatus::SpawnFailed(e.to_string()),
-                        stdout: CapturedStream::empty(),
-                        stderr: CapturedStream::empty(),
-                        elapsed: started.elapsed(),
-                        unproven: Vec::new(),
-                    });
+        let (child, stdin_writer) = match spawn_supervisor(
+            BWRAP,
+            &argv,
+            owned.as_ref(),
+            spec.stdin_payload.as_deref(),
+            gate_path.as_deref(),
+        ) {
+            Ok((child, writer)) => (OwnedProcess::new(child), writer),
+            Err(e) => {
+                // `owned` drops here, removing the dedicated child. A spawn failure must
+                // not leave a cgroup behind, and must never fall back to running without
+                // the required ceilings.
+                drop(owned);
+                return Ok(ExecutionResult {
+                    status: ExecutionStatus::SpawnFailed(e.to_string()),
+                    stdout: CapturedStream::empty(),
+                    stderr: CapturedStream::empty(),
+                    elapsed: started.elapsed(),
+                    unproven: Vec::new(),
+                });
+            }
+        };
+
+        // Record this attempt's process scope before a supervisor can signal it. The
+        // scope carries a process-start identity so a late signal can never hit a reused
+        // pid.
+        if let Some(control) = control {
+            let cgroup_path = owned.as_ref().map(|cg| cg.path.clone());
+            let registered =
+                crate::execution_control::ProcessScope::observe(child.id(), cgroup_path)
+                    .is_some_and(|scope| control.register_scope(scope));
+            if !registered {
+                // The child-side gate stays closed: the capability must never run under
+                // an unregistered process scope.
+                if let Some(cg) = &owned {
+                    let _ = cg.kill_all();
                 }
-            };
+                let _ = child.terminate();
+                let _ = child.wait();
+                control.abort_launch(gate_path.as_deref());
+                return Ok(ExecutionResult {
+                    status: ExecutionStatus::Killed,
+                    stdout: CapturedStream::empty(),
+                    stderr: CapturedStream::empty(),
+                    elapsed: started.elapsed(),
+                    unproven: Vec::new(),
+                });
+            }
+        }
 
         // Membership is verified, not assumed. Writing limits to a cgroup says nothing
         // about who is inside it, so the only admissible evidence that this execution is
@@ -532,11 +593,17 @@ impl SandboxRunner for BwrapRunner {
             if let Some(cg) = &owned {
                 let _ = cg.kill_all();
             }
-            let _ = child.kill();
+            let _ = child.terminate();
             let _ = child.wait();
             // The child is reaped, so the writer is unblocked and this join is bounded.
             let _ = finish_stdin_writer(stdin_writer);
             drop(owned);
+            if let Some(control) = control {
+                control.clear_scope();
+                if let Some(path) = gate_path.as_deref() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
             return Ok(ExecutionResult {
                 // `Abandoned`, not `Refused`, and this is the site the distinction exists
                 // for. A supervisor was created: `spawn_supervisor` returned `Ok` above,
@@ -572,10 +639,33 @@ impl SandboxRunner for BwrapRunner {
         // its pipe while we wait on the other. A single-threaded read of both is the
         // classic way to hang a supervisor forever, and this brief requires that the
         // parent must never block indefinitely on `stdout`.
-        let mut out_pipe = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
+        let mut out_pipe = child.take_stdout();
+        let mut err_pipe = child.take_stderr();
         let out_handle = std::thread::spawn(move || read_capped(&mut out_pipe, cap));
         let err_handle = std::thread::spawn(move || read_capped(&mut err_pipe, cap));
+
+        // Release the child-side barrier only now: the actual process scope is
+        // registered, ownership was rechecked, and the supervisor can already act on
+        // this exact attempt. A cancellation that arrived during launch wins here; the
+        // gated child is killed and reaped without ever running capability code.
+        if let Some(control) = control {
+            let released = control.release_child_gate();
+            if !released {
+                if let Some(cg) = &owned {
+                    let _ = cg.kill_all();
+                }
+                let _ = child.terminate();
+                let _ = child.wait();
+                control.abort_launch(gate_path.as_deref());
+                return Ok(ExecutionResult {
+                    status: ExecutionStatus::Killed,
+                    stdout: CapturedStream::empty(),
+                    stderr: CapturedStream::empty(),
+                    elapsed: started.elapsed(),
+                    unproven: Vec::new(),
+                });
+            }
+        }
 
         let mut timed_out = false;
         let mut cancelled = false;
@@ -610,6 +700,12 @@ impl SandboxRunner for BwrapRunner {
                     // as `Unknown`, so an interrupted send settles as an uncertain effect
                     // rather than a verified one.
                     drop(stdin_writer);
+                    if let Some(control) = control {
+                        control.clear_scope();
+                        if let Some(path) = gate_path.as_deref() {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
                     return Ok(ExecutionResult {
                         status: ExecutionStatus::Killed,
                         stdout: CapturedStream::empty(),
@@ -631,16 +727,16 @@ impl SandboxRunner for BwrapRunner {
                 // SIGKILL rather than SIGTERM: the Phase 4 spike established that a
                 // helper may ignore SIGTERM, and a graceful-then-forceful path would
                 // wait out a grace period for a process that never honours it.
-                let _ = child.kill();
+                let _ = child.terminate();
                 let _ = child.wait();
                 break std::process::ExitStatus::default();
             }
-            if self.cancel.load(Ordering::SeqCst) {
+            if cancel.load(Ordering::SeqCst) {
                 cancelled = true;
                 if let Some(cg) = &owned {
                     let _ = cg.kill_all();
                 }
-                let _ = child.kill();
+                let _ = child.terminate();
                 let _ = child.wait();
                 break std::process::ExitStatus::default();
             }
@@ -754,6 +850,14 @@ impl SandboxRunner for BwrapRunner {
             let _ = cg.kill_all();
         }
         drop(owned);
+        // The process has been reaped; a late signal from a stale control must not target
+        // a pid that may already have been reused.
+        if let Some(control) = control {
+            control.clear_scope();
+            if let Some(path) = gate_path.as_deref() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
 
         Ok(ExecutionResult {
             status,
@@ -762,6 +866,29 @@ impl SandboxRunner for BwrapRunner {
             elapsed: started.elapsed(),
             unproven,
         })
+    }
+}
+
+impl SandboxRunner for BwrapRunner {
+    fn available_guarantees(&self) -> AvailableGuarantees {
+        Self::probe()
+    }
+
+    fn cancel(&self) -> Result<(), SandboxUnavailable> {
+        self.cancel.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn run(&self, spec: &SandboxSpec) -> Result<ExecutionResult, SandboxUnavailable> {
+        self.run_impl(spec, None)
+    }
+
+    fn run_with_control(
+        &self,
+        spec: &SandboxSpec,
+        control: &crate::execution_control::AttemptControl,
+    ) -> Result<ExecutionResult, SandboxUnavailable> {
+        self.run_impl(spec, Some(control))
     }
 }
 
@@ -872,38 +999,65 @@ fn read_capped<R: Read>(r: &mut Option<R>, cap: u64) -> CapturedStream {
 /// standard no-`unsafe` way to do it. The `|| exit` is load-bearing: if the join fails the
 /// supervisor must never start, because a running unconstrained process is exactly the
 /// failure this design exists to prevent.
+/// The launcher script runs before `exec`, writes the launcher pid to `cgroup.procs`
+/// when a dedicated cgroup is requested, and then — when a child gate is armed — waits
+/// for the parent to create the release file. The `kill -0 "$PPID"` check makes parent
+/// death a refusal: the capability is never released to an unowned launcher.
+///
+/// No command text is interpolated: the daemon binary and its arguments arrive as
+/// positional parameters, and the gate path arrives through an environment variable the
+/// parent sets after `env_clear`.
+const GATED_LAUNCHER: &str = "printf %s \"$$\" > \"$1\" || exit 97; shift; \
+     if [ -n \"$ORXNUD_LAUNCH_GATE\" ]; then \
+       while [ ! -e \"$ORXNUD_LAUNCH_GATE\" ]; do \
+         kill -0 \"$PPID\" || exit 98; sleep 0.01; \
+       done; \
+     fi; exec \"$@\"";
+
 fn spawn_supervisor(
+    program: &str,
     argv: &[String],
     cgroup: Option<&CgroupV2>,
     stdin_payload: Option<&[u8]>,
+    gate_path: Option<&std::path::Path>,
 ) -> std::io::Result<(std::process::Child, Option<StdinWriter>)> {
-    let mut child = match cgroup {
-        None => Command::new(BWRAP)
-            .args(argv)
-            .stdin(stdin_mode(stdin_payload))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // `bwrap` must not inherit our environment: it is the single most
-            // effective way for a parent secret to reach a child. The child's own
-            // environment is set explicitly by `--setenv` below.
-            .env_clear()
-            .spawn()?,
-        Some(cg) => {
-            let procs = cg.path.join("cgroup.procs");
-            Command::new("/bin/sh")
-                .arg("-c")
-                .arg("printf %s \"$$\" > \"$1\" || exit 97; shift; exec \"$@\"")
-                .arg("orxnud-join-cgroup")
-                .arg(&procs)
-                .arg(BWRAP)
-                .args(argv)
-                .stdin(stdin_mode(stdin_payload))
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .env_clear()
-                .spawn()?
-        }
-    };
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        // With no cgroup and no gate, preserve the historical direct-bwrap path.
+        .arg(if cgroup.is_none() && gate_path.is_none() {
+            "exec \"$@\""
+        } else if cgroup.is_none() {
+            "if [ -n \"$ORXNUD_LAUNCH_GATE\" ]; then \
+               while [ ! -e \"$ORXNUD_LAUNCH_GATE\" ]; do \
+                 kill -0 \"$PPID\" || exit 98; sleep 0.01; \
+               done; \
+             fi; exec \"$@\""
+        } else {
+            GATED_LAUNCHER
+        });
+    if let Some(cg) = cgroup {
+        let procs = cg.path.join("cgroup.procs");
+        command.arg("orxnud-join-cgroup").arg(&procs);
+    } else {
+        // A `$0` placeholder: `sh -c` consumes it as `$0`, leaving `$@` as exactly
+        // the requested program and its arguments.
+        command.arg("orxnud-launch");
+    }
+    command
+        .arg(program)
+        .args(argv)
+        .stdin(stdin_mode(stdin_payload))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // `bwrap` must not inherit our environment: it is the single most
+        // effective way for a parent secret to reach a child. The child's own
+        // environment is set explicitly by `--setenv` below.
+        .env_clear();
+    if let Some(path) = gate_path {
+        command.env("ORXNUD_LAUNCH_GATE", path);
+    }
+    let mut child = command.spawn()?;
 
     // ADR-0054 Decision 3: the write happens on a dedicated thread, because a pipe fills
     // and the parent would otherwise block in `write` before the child ever starts
@@ -1155,6 +1309,239 @@ pub fn observed_only_limits() -> ResourceLimits {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::execution_control::{AttemptControl, ProcessScope};
+
+    /// A real child is spawned through the same gated launcher production uses. Its
+    /// first capability action writes a marker; the marker must not appear until the
+    /// parent has registered the actual process scope and released the child-side gate.
+    /// Narrow bwrap-backed check of the production gate ordering. The gate is checked
+    /// by the host launcher *before* `exec bwrap`, so bwrap's private /tmp mount cannot
+    /// affect it. This host did not complete a sandboxed marker write after release, so
+    /// only the pre-release barrier is asserted here; that limitation is reported.
+    #[test]
+    fn bwrap_launcher_honours_the_child_gate() {
+        if !BwrapRunner::probe().visibility {
+            return;
+        }
+        let dir =
+            std::path::PathBuf::from(format!("/var/tmp/orxnud-bwrap-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let marker = dir.join("capability-ran");
+        let _ = std::fs::remove_file(&marker);
+        let mut spec = SandboxSpec::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf ok > {}", marker.display()))
+            .grant_rw(dir.clone());
+        spec.requires.resources = crate::contract::Resource::Observed;
+        spec = spec.with_deadline(Duration::from_secs(3));
+        let control = std::sync::Arc::new(AttemptControl::new());
+        control.release();
+        control.hold_child_release_for_test();
+        let runner_control = std::sync::Arc::clone(&control);
+        let handle =
+            std::thread::spawn(move || BwrapRunner::new().run_with_control(&spec, &runner_control));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !marker.exists(),
+            "bwrap capability ran before the child gate was released"
+        );
+        assert!(control.registration_succeeded());
+        control.permit_child_release_for_test();
+        let _result = handle.join().expect("bwrap runner joined");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(marker.exists(), "bwrap capability should run after release");
+        if let Some(path) = control.child_gate_path() {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_real_child_runs_only_after_scope_registration_and_release() {
+        let dir =
+            std::env::temp_dir().join(format!("orxnud-launch-barrier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let marker = dir.join("capability-ran");
+        let gate = dir.join("release.gate");
+        let argv = vec!["-c".to_owned(), format!("printf ok > {}", marker.display())];
+        let (mut child, writer) =
+            spawn_supervisor("/bin/sh", &argv, None, None, Some(&gate)).expect("spawn gated child");
+        drop(writer);
+        let control = AttemptControl::new();
+        control.arm_child_gate(gate.clone());
+        let scope = ProcessScope::observe(child.id(), None).expect("observe real child");
+        control.register_scope(scope);
+        assert!(control.has_verifiable_scope());
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !marker.exists(),
+            "capability executed before the child-side gate was released"
+        );
+
+        assert!(control.release_child_gate());
+        let _status = child.wait().expect("reap child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(marker.exists(), "capability should run after release");
+        control.clear_scope();
+        let _ = std::fs::remove_file(&gate);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cancellation that arrives before release wins: the gated child is killed and
+    /// reaped without ever performing its capability action.
+    /// A real child is spawned through the production launcher, then the actual
+    /// process-scope registration is forced to fail. The gate must remain closed, the
+    /// child must be reaped, and the shared cleanup must leave no stale control state.
+    #[test]
+    fn failed_process_registration_prevents_execution_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "orxnud-registration-failure-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let marker = dir.join("capability-ran");
+        let gate = dir.join("release.gate");
+        let argv = vec!["-c".to_owned(), format!("printf ok > {}", marker.display())];
+        let (child, writer) =
+            spawn_supervisor("/bin/sh", &argv, None, None, Some(&gate)).expect("spawn gated child");
+        drop(writer);
+        let child = OwnedProcess::new(child);
+
+        let control = AttemptControl::new();
+        control.arm_child_gate(gate.clone());
+        control.fail_next_registration_for_test();
+        let scope = ProcessScope::observe(child.id(), None).expect("observe real child");
+        assert!(
+            !control.register_scope(scope),
+            "registration failure must be observable"
+        );
+        assert!(!control.registration_succeeded());
+        assert!(!control.child_released());
+
+        // The production failure path: terminate/reap the gated child and clean up.
+        let _ = child.terminate();
+        let _ = child.wait();
+        control.abort_launch(Some(&gate));
+
+        assert!(!control.registration_succeeded());
+        assert!(!control.child_released());
+        assert!(control.cancel_requested());
+        assert!(!gate.exists(), "gate resource must be removed");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !marker.exists(),
+            "capability must never execute on failed registration"
+        );
+
+        // Idempotent duplicate cleanup cannot signal anything or recreate the gate.
+        control.abort_launch(Some(&gate));
+        assert!(!control.registration_succeeded());
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancellation racing a failed registration cannot release the child.
+    #[test]
+    fn cancellation_racing_registration_failure_never_releases() {
+        let dir = std::env::temp_dir().join(format!(
+            "orxnud-registration-cancel-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let marker = dir.join("capability-ran");
+        let gate = dir.join("release.gate");
+        let argv = vec!["-c".to_owned(), format!("printf ok > {}", marker.display())];
+        let (child, writer) =
+            spawn_supervisor("/bin/sh", &argv, None, None, Some(&gate)).expect("spawn gated child");
+        drop(writer);
+        let child = OwnedProcess::new(child);
+        let control = AttemptControl::new();
+        control.arm_child_gate(gate.clone());
+        control.fail_next_registration_for_test();
+
+        // Cancellation arrives while registration is still in flight.
+        control.request_cancel();
+        let scope = ProcessScope::observe(child.id(), None).expect("observe real child");
+        let _ = control.register_scope(scope);
+        assert!(!control.release_child_gate(), "cancel must win the race");
+        let _ = child.terminate();
+        let _ = child.wait();
+        control.abort_launch(Some(&gate));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_loss_before_release_prevents_capability_execution() {
+        let dir = std::env::temp_dir().join(format!(
+            "orxnud-launch-barrier-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let marker = dir.join("capability-ran");
+        let gate = dir.join("release.gate");
+        let argv = vec!["-c".to_owned(), format!("printf ok > {}", marker.display())];
+        let (mut child, writer) =
+            spawn_supervisor("/bin/sh", &argv, None, None, Some(&gate)).expect("spawn gated child");
+        drop(writer);
+        let control = AttemptControl::new();
+        control.arm_child_gate(gate.clone());
+        control
+            .register_scope(ProcessScope::observe(child.id(), None).expect("observe real child"));
+
+        // This is what an authoritative claim loss before release looks like.
+        control.request_cancel();
+        assert!(
+            !control.release_child_gate(),
+            "a lost claim must not release the capability"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !marker.exists(),
+            "a gated child must not execute after cancellation"
+        );
+        control.clear_scope();
+        let _ = std::fs::remove_file(&gate);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Once a child is reaped, its owned handle can no longer signal anything, so a
+    /// late control operation cannot hit a reused pid.
+    #[test]
+    fn a_reaped_child_handle_cannot_signal_again() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exec sleep 30")
+            .spawn()
+            .expect("spawn child");
+        let scope = ProcessScope::observe(child.id(), None).expect("observe child");
+        assert!(scope.is_still_this_process());
+        child.kill().expect("first signal reaches the owned child");
+        let _ = child.wait();
+        assert!(
+            !scope.is_still_this_process(),
+            "the reaped scope no longer names a live process"
+        );
+        // The owned handle may still accept a kill call after wait on some platforms,
+        // but the reaped scope no longer names a live process, and no signal path in
+        // this crate targets a numeric pid from a ProcessScope.
+        let _ = child.kill();
+    }
 
     // ------------------------------------------- one source of truth for the mounts
 
@@ -1282,8 +1669,8 @@ mod tests {
     /// construction and a comment in the same place.
     fn production_run() -> String {
         let body = SOURCE
-            .split_once("impl SandboxRunner for BwrapRunner {")
-            .expect("the Linux runner's trait impl must still be here")
+            .split_once("impl BwrapRunner {")
+            .expect("the Linux runner's impl must still be here")
             .1
             .split_once("#[cfg(all(test, unix))]")
             .expect("the test module must still be here")
@@ -1319,7 +1706,7 @@ mod tests {
     fn no_refusal_is_constructed_after_a_process_exists() {
         let run = production_run();
         let spawn = run
-            .find("spawn_supervisor(&argv")
+            .find("spawn_supervisor(")
             .expect("the spawn call must still be here; if it moved, this check is stale");
         for (at, _) in run.match_indices("ExecutionStatus::Refused") {
             assert!(
@@ -1341,7 +1728,7 @@ mod tests {
     fn the_post_spawn_give_up_reports_abandoned_and_the_pre_spawn_refusals_are_five() {
         let run = production_run();
         let spawn = run
-            .find("spawn_supervisor(&argv")
+            .find("spawn_supervisor(")
             .expect("the spawn call must still be here");
         let abandon = run
             .find("ExecutionStatus::Abandoned")

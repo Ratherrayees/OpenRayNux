@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! `orxnud --doctor` reports the state root it was asked about, and only what exists.
 //!
 //! # Why a binary-level test
@@ -184,8 +185,16 @@ fn doctor_names_only_real_artifacts() {
         "audit storage must be described truthfully: {out}"
     );
     assert!(
-        out.contains("no daemon.lock is created"),
+        out.contains("exclusive kernel lock on"),
         "the single-instance mechanism must be described truthfully: {out}"
+    );
+    assert!(
+        out.contains("its existence alone does not prove ownership"),
+        "a stale lock file must not be reported as ownership: {out}"
+    );
+    assert!(
+        !out.contains("no daemon.lock is created"),
+        "doctor must not deny the lock file it helps create: {out}"
     );
     assert!(
         out.contains("no daemon.log is created"),

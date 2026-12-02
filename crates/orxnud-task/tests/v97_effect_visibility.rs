@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-97: a reserved effect must always be either recoverable or resolved.
 //!
 //! # The defect this file exists to prevent
@@ -118,6 +119,7 @@ fn approval(task: &str, digest: &str) -> ApprovalRow {
         params: "{}".to_owned(),
         issued_at_ms: NOW + 2,
         expires_at_ms: NOW + 100_000,
+        proposal_id: None,
         consumed_at_ms: None,
     }
 }

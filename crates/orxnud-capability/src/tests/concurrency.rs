@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Concurrency and reentrancy under load.
 //!
 //! # What is actually being tested
@@ -283,6 +284,7 @@ fn concurrent_approval_attempts_produce_exactly_one_execution() {
         expires_at_ms: NOW + 60_000,
         risk: RiskClass::High,
         step_no: 1,
+        proposal_id: None,
         digest: digest_for(
             &human(),
             &human(),

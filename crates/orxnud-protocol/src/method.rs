@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Method names.
 //!
 //! A closed set, as data rather than as string literals scattered across the
@@ -148,6 +149,8 @@ pub enum Method {
     /// having to infer it from tasks appearing. Metadata only: no parameters, no
     /// capability, nothing executable.
     ScheduleList,
+    /// Record an evidence-backed D10 adjudication for one exact effect attempt.
+    EffectAdjudicate,
 }
 
 impl Method {
@@ -155,7 +158,7 @@ impl Method {
     ///
     /// The single place the set is written down. `all_method_names` reads it, so a
     /// new variant cannot be added without appearing there too.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::DaemonStatus,
         Self::DaemonVersion,
         Self::CapabilityList,
@@ -174,6 +177,7 @@ impl Method {
         Self::TaskContinue,
         Self::ScheduleCreate,
         Self::ScheduleList,
+        Self::EffectAdjudicate,
     ];
 
     /// The wire name.
@@ -198,6 +202,7 @@ impl Method {
             Self::TaskContinue => "task/continue",
             Self::ScheduleCreate => "schedule/create",
             Self::ScheduleList => "schedule/list",
+            Self::EffectAdjudicate => "effect/adjudicate",
         }
     }
 
@@ -229,6 +234,7 @@ impl Method {
             "task/continue" => Some(Self::TaskContinue),
             "schedule/create" => Some(Self::ScheduleCreate),
             "schedule/list" => Some(Self::ScheduleList),
+            "effect/adjudicate" => Some(Self::EffectAdjudicate),
             _ => None,
         }
     }

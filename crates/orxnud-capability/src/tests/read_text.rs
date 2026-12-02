@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The sandbox contract for `filesystem/read-text`.
 //!
 //! The capability's own unit tests cover parsing, path rules, the size ceiling and the
@@ -101,6 +102,7 @@ fn invocation(path: &str) -> CapabilityInvocation {
                 NOW + 60_000,
                 RiskClass::High,
                 1,
+                None,
             )),
             NOW,
         )

@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Durable security state: the audit journal and the spent-approval ledger.
 //!
 //! # One connection each, to the same file
@@ -664,12 +665,31 @@ mod tests {
     }
 
     #[test]
+    fn append_only_triggers_block_ordinary_update_and_delete() {
+        let j = SqliteAuditJournal::open_in_memory();
+        j.append(&entry(0, [7u8; 32])).expect("append");
+        let update = j
+            .conn()
+            .execute("UPDATE audit_log SET record = 'changed' WHERE seq = 0;", []);
+        assert!(update.is_err(), "ordinary updates must be refused");
+        let delete = j.conn().execute("DELETE FROM audit_log WHERE seq = 0;", []);
+        assert!(delete.is_err(), "ordinary deletes must be refused");
+        j.append(&entry(1, [8u8; 32])).expect("append still works");
+        assert_eq!(j.entries().expect("entries").len(), 2);
+    }
+
+    #[test]
     fn the_length_checks_refuse_a_malformed_hash_before_it_is_ever_stored() {
         // The `CHECK (length(...) = 32)` constraints are not decoration: they make
         // the short-hash corruption path unreachable, so the reader's length check
         // is defence in depth rather than the primary defence.
         let j = SqliteAuditJournal::open_in_memory();
         j.append(&entry(0, [7u8; 32])).expect("append");
+        // Drop the append-only trigger to exercise the column CHECK directly; this
+        // models a privileged actor, not an ordinary repository call.
+        j.conn()
+            .execute("DROP TRIGGER IF EXISTS audit_log_no_update;", [])
+            .expect("drop trigger");
         for column in ["record_hash", "prev_hash"] {
             let sql = format!("UPDATE audit_log SET {column} = x'00' WHERE seq = 0;");
             let err = j.conn().execute(&sql, []).expect_err("must be refused");
@@ -692,6 +712,9 @@ mod tests {
         // what stops a corrupted journal being quietly shorter than it looks.
         let j = SqliteAuditJournal::open_in_memory();
         j.append(&entry(0, [7u8; 32])).expect("append");
+        j.conn()
+            .execute("DROP TRIGGER IF EXISTS audit_log_no_update;", [])
+            .expect("drop trigger");
         j.conn()
             .execute(
                 "UPDATE audit_log SET record = 'not json at all' WHERE seq = 0;",

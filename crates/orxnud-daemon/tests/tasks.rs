@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Unix-socket evidence, recorded as such per test rather than per file.
 //!
 //! Every test here reaches the daemon through a real Unix domain socket, and
@@ -206,6 +207,10 @@ impl Serving {
     /// database, which is the situation recovery exists for.
     async fn crash(self) {
         self.task.abort();
+        // Aborting schedules cancellation; awaiting the handle is what guarantees the
+        // future (and with it the installation-lock guard) has actually been dropped
+        // before a later restart tries to acquire the same kernel lock.
+        let _ = self.task.await;
     }
 }
 
@@ -2034,6 +2039,50 @@ fn key_order_is_canonicalised_but_array_order_is_meaningful() {
 /// The regression for the fail-open this slice removed: the stored text is what the
 /// digest is computed over, so defaulting a corrupt row to `{}` used to produce a
 /// *verified* execution of parameters nobody approved.
+/// Re-seal a deliberately corrupted approval over the corrupted proposal text.
+///
+/// Package 2 binds an approval to the exact proposal by v4 digest. To exercise the
+/// *parse* guard (rather than the digest fence that now precedes it), the fixture must
+/// corrupt both rows and then recompute the digest exactly as the trusted approver would.
+fn reseal_approval_after_corruption(
+    db: &orxnud_store::security_state::SqliteAuditJournal,
+    pid: &str,
+) {
+    let repo = orxnud_store::task_repo::TaskRepository::new_readonly(db.conn());
+    let proposal = repo
+        .proposal_by_id(pid)
+        .expect("read proposal")
+        .expect("proposal present");
+    let approval = repo
+        .approval_for_attempt(&proposal.task_id, proposal.step_no, proposal.attempt_no)
+        .expect("read approval")
+        .expect("approval present");
+    let proposer = proposal.proposer().expect("stored proposer is readable");
+    let approver = orxnud_domain::Actor::Human {
+        user: orxnud_domain::ids::UserId::new("local"),
+        via: orxnud_domain::actor::AuthChannel::LocalInteractive,
+    };
+    let canonical = orxnud_domain::NormalizedParams::canonical(approval.params.clone());
+    let digest = orxnud_policy::digest::digest_for_v4(
+        &approver,
+        &proposer,
+        &orxnud_domain::CapabilityId::new(proposal.capability.as_str()),
+        proposal.target.as_deref(),
+        &canonical,
+        approval.issued_at_ms,
+        approval.expires_at_ms,
+        approval.step_no,
+        &proposal.proposal_id,
+    );
+    let bytes = digest.as_bytes().to_vec();
+    db.conn()
+        .execute(
+            "UPDATE task_approvals SET digest = ?1 WHERE task_id = ?2 AND step_no = ?3 AND attempt_no = ?4;",
+            rusqlite::params![bytes, proposal.task_id.as_str(), proposal.step_no, proposal.attempt_no],
+        )
+        .expect("resel");
+}
+
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "Unix-socket evidence: this test reaches the daemon through a real \
@@ -2071,6 +2120,9 @@ fn unreadable_stored_parameters_are_refused_rather_than_defaulted() {
         db.conn()
             .execute("UPDATE task_approvals SET params = '{not json';", [])
             .expect("corrupt the approval params");
+        // Re-seal over the corrupted text so the v4 binding check passes and the parse
+        // guard under test is the one that refuses execution.
+        reseal_approval_after_corruption(&db, &pid);
 
         let s = Serving::start(d.clone()).await;
         let out = send(

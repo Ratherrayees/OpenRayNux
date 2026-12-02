@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The governed dispatch path, end to end, against deterministic fixtures.
 //!
 //! No real external system is contacted. The claim under test is that the *stages*
@@ -379,6 +380,7 @@ fn approval_for(actor: &Actor, target: &str, p: &NormalizedParams, now: i64) -> 
         expires_at_ms: now + 60_000,
         risk: RiskClass::High,
         step_no: 1,
+        proposal_id: None,
         digest,
     }
 }

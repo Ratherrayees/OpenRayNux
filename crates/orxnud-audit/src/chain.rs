@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The hash chain.
 //!
 //! `hash_n = H(canonical(record_n) || hash_{n-1})`. Altering or removing any
@@ -421,6 +422,23 @@ mod tests {
         c.append(rec()).expect("b");
         let h2 = c.head();
         assert_ne!(h1, h2, "identical records must chain to different hashes");
+    }
+
+    #[test]
+    fn v2_detail_tampering_is_detected() {
+        let record = rec()
+            .finished(OutcomeKind::Completed, 2_000, Some("alpha".into()))
+            .with_v2_detail();
+        let mut c = AuditChain::new();
+        c.append(record).expect("append");
+        assert!(c.verify().is_ok());
+        if let crate::record::AuditOutcome::Finished { detail, .. } = &mut c.entries[0].0.outcome {
+            *detail = Some("beta".into());
+        }
+        assert!(matches!(
+            c.verify(),
+            Err(ChainError::HashMismatch { seq: 0 })
+        ));
     }
 
     #[test]

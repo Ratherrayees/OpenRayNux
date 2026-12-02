@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The public error taxonomy: what a client is told, and what it can do about it.
 //!
 //! # Why this is a separate file
@@ -1172,6 +1173,47 @@ fn each_taxonomy_class_is_reachable_for_its_own_reason() {
 /// unrecoverable by caller action. The only way to show that is to create one on purpose
 /// and check that it is still reported as a fault rather than quietly reclassified into
 /// something a client would retry.
+/// Re-seal the corrupted approval over the corrupted proposal text so the Package 2
+/// digest fence passes and the durable-parse guard is what classifies the failure.
+fn reseal_approval_after_corruption(
+    db: &orxnud_store::security_state::SqliteAuditJournal,
+    pid: &str,
+) {
+    let repo = orxnud_store::task_repo::TaskRepository::new_readonly(db.conn());
+    let proposal = repo
+        .proposal_by_id(pid)
+        .expect("proposal")
+        .expect("present");
+    let approval = repo
+        .approval_for_attempt(&proposal.task_id, proposal.step_no, proposal.attempt_no)
+        .expect("approval")
+        .expect("present");
+    let proposer = proposal.proposer().expect("proposer");
+    let approver = orxnud_domain::Actor::Human {
+        user: orxnud_domain::ids::UserId::new("local"),
+        via: orxnud_domain::actor::AuthChannel::LocalInteractive,
+    };
+    let canonical = orxnud_domain::NormalizedParams::canonical(approval.params.clone());
+    let digest = orxnud_policy::digest::digest_for_v4(
+        &approver,
+        &proposer,
+        &orxnud_domain::CapabilityId::new(proposal.capability.as_str()),
+        proposal.target.as_deref(),
+        &canonical,
+        approval.issued_at_ms,
+        approval.expires_at_ms,
+        approval.step_no,
+        &proposal.proposal_id,
+    );
+    let bytes = digest.as_bytes().to_vec();
+    db.conn()
+        .execute(
+            "UPDATE task_approvals SET digest = ?1 WHERE task_id = ?2 AND step_no = ?3 AND attempt_no = ?4;",
+            rusqlite::params![bytes, proposal.task_id.as_str(), proposal.step_no, proposal.attempt_no],
+        )
+        .expect("resel");
+}
+
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "Unix-socket evidence: this test reaches the daemon through a real \
@@ -1202,6 +1244,7 @@ fn a_genuine_internal_fault_is_still_an_internal_error() {
         db.conn()
             .execute("UPDATE task_approvals SET params = '{not json';", [])
             .expect("corrupt the approval params");
+        reseal_approval_after_corruption(&db, &pid);
         drop(db);
 
         let s = Serving::start(d.clone()).await;

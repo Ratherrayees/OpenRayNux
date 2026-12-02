@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-94 Phase 0: reproduction of the five audited findings, against unmodified code.
 //!
 //! Every assertion here is about **observable durable state** — a row that exists, a
@@ -90,6 +91,7 @@ fn approval_row(task: &str, attempt_no: u32, digest_hex: String) -> ApprovalRow 
         params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
         issued_at_ms: NOW,
         expires_at_ms: NOW + 60_000,
+        proposal_id: None,
         consumed_at_ms: None,
     }
 }

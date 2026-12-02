@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Durability and restart, on **real files**.
 //!
 //! # Why every test here uses a file
@@ -347,6 +348,7 @@ fn an_approval_recorded_before_a_restart_is_still_scoped_to_its_attempt() {
         params: "{}".into(),
         issued_at_ms: NOW,
         expires_at_ms: NOW + 3_600_000,
+        proposal_id: None,
         consumed_at_ms: None,
     };
     {
@@ -668,6 +670,9 @@ fn a_fresh_database_reaches_the_current_version_and_creates_only_the_task_schema
             // this store owns has, and it is created before the first snapshot
             // is taken so that every snapshot carries it.
             "database_identity",
+            // Package 5, migration 18: append-only operator adjudications about one
+            // exact effect attempt. A fresh install converges with a migrated one.
+            "effect_adjudications",
             "schedule_fires",
             "schedules",
             "schema_meta",
@@ -676,6 +681,8 @@ fn a_fresh_database_reaches_the_current_version_and_creates_only_the_task_schema
             "task_attempts",
             "task_effects",
             "task_events",
+            // Package 5, migration 18: obligations recorded when a plan is accepted.
+            "task_plan_obligations",
             "task_proposals",
             // Bounded linear composition, representation only (migration 7). Present on
             // a fresh database because migration 7 adds it there too, so a new install

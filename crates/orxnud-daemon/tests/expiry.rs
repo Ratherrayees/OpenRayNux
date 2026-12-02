@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-82: approval expiry as a recoverable state, not a dead end.
 //!
 //! # What was wrong
@@ -1013,6 +1014,7 @@ fn an_approval_is_expired_at_its_expiry_instant_and_not_one_millisecond_before()
         expires_at_ms,
         risk: RiskClass::High,
         step_no: 1,
+        proposal_id: None,
         digest: ApprovalDigest::from_bytes([1u8; 32]),
     };
 

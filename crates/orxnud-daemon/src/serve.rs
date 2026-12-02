@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The serving loop: bounded admission, bounded per-request time, and the scheduler timer.
 //!
 //! # What this module is
@@ -236,6 +237,7 @@ pub(crate) struct Serving<S: SecretsContract + Send + Sync + 'static> {
     pub(crate) observations: Arc<std::sync::Mutex<crate::observation::ObservationStore>>,
     pub(crate) installation: InstallationIdentity,
     pub(crate) status: Arc<StatusSnapshot>,
+    pub(crate) execution: Arc<crate::execution_control::ExecutionControl>,
 }
 
 /// Serves until `shutdown` resolves.
@@ -288,6 +290,7 @@ pub(crate) async fn serve<S: SecretsContract + Send + Sync + 'static>(
         observations,
         installation,
         status,
+        execution,
     } = serving;
 
     tokio::pin!(shutdown);
@@ -374,6 +377,7 @@ pub(crate) async fn serve<S: SecretsContract + Send + Sync + 'static>(
                 let proposer = proposer.clone();
                 let observations = Arc::clone(&observations);
                 let status = Arc::clone(&status);
+                let execution = Arc::clone(&execution);
                 live.spawn(async move {
                     // Held for the whole task, so the slot returns whether the connection
                     // ended normally, timed out, or panicked. This is what makes the
@@ -386,6 +390,7 @@ pub(crate) async fn serve<S: SecretsContract + Send + Sync + 'static>(
                         &proposer,
                         &observations,
                         &status,
+                        &execution,
                         limits,
                     )
                     .await;
@@ -523,6 +528,10 @@ async fn run_scheduler_pass<S: SecretsContract + Send + Sync + 'static>(
 /// `crate::runtime::tests::the_effect_critical_section_never_suspends`. Adding an `.await`
 /// between the reservation and its settlement would break it silently, and that check is
 /// what makes the break loud.
+// Each argument is an independently owned capability or bound handed to one
+// per-connection task. Grouping them would create a second ownership surface
+// beside `Serving`; the tuple is intentionally explicit here.
+#[allow(clippy::too_many_arguments)]
 async fn serve_one<S: SecretsContract + Send + Sync + 'static>(
     stream: &mut orxnud_platform_ipc::LocalStream,
     authenticated: AuthenticatedPrincipal,
@@ -530,6 +539,7 @@ async fn serve_one<S: SecretsContract + Send + Sync + 'static>(
     provider: &Option<Arc<dyn crate::proposer::ProposalProvider>>,
     observations: &Arc<std::sync::Mutex<crate::observation::ObservationStore>>,
     status: &StatusSnapshot,
+    execution: &Arc<crate::execution_control::ExecutionControl>,
     limits: ServeLimits,
 ) {
     let outcome = tokio::time::timeout(
@@ -541,6 +551,7 @@ async fn serve_one<S: SecretsContract + Send + Sync + 'static>(
             provider,
             observations,
             status,
+            execution,
             limits.frame_read,
         ),
     )

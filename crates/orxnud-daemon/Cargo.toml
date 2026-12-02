@@ -1,3 +1,4 @@
+# Modified by OpenRayNux contributors.
 [package]
 name = "orxnud-daemon"
 description = "OpenRayNux composition root: wiring, supervision, lifecycle."
@@ -13,6 +14,8 @@ publish.workspace = true
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
+# Only for O_NOFOLLOW/O_CLOEXEC constants on the daemon's installation-lock file.
+libc = { workspace = true }
 # The API key is wrapped in `Zeroizing` so it is wiped on drop rather than left in
 # freed heap. The workspace already depends on it; this is the first daemon-side use.
 zeroize = { workspace = true }

@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The production task service: startup, one tick, and shutdown.
 //!
 //! # What this replaces
@@ -1238,6 +1239,68 @@ impl TaskService {
     ) -> Result<bool, TaskFault> {
         self.engine
             .resolve_effect(key, status, detail, now_ms)
+            .map_err(|e| TaskFault::Engine {
+                cause: e.cause,
+                detail: e.to_string(),
+            })
+    }
+
+    /// Records a D10 adjudication for one exact effect attempt.
+    pub fn adjudicate_effect(
+        &mut self,
+        effect_key: &str,
+        outcome: orxnud_store::task_repo::AdjudicationOutcome,
+        rationale: &str,
+        operator: &str,
+        evidence_refs: &[String],
+        now_ms: i64,
+    ) -> Result<orxnud_store::task_repo::Adjudication, TaskFault> {
+        self.guard_running()?;
+        self.engine
+            .adjudicate_effect(
+                effect_key,
+                outcome,
+                rationale,
+                operator,
+                evidence_refs,
+                now_ms,
+            )
+            .map_err(|e| TaskFault::Engine {
+                cause: e.cause,
+                detail: e.to_string(),
+            })
+    }
+
+    /// Adjudications committed without a linked audit event.
+    pub fn pending_adjudication_audits(
+        &self,
+    ) -> Result<Vec<orxnud_store::task_repo::Adjudication>, TaskFault> {
+        self.engine
+            .pending_adjudication_audits()
+            .map_err(|e| TaskFault::Engine {
+                cause: e.cause,
+                detail: e.to_string(),
+            })
+    }
+
+    /// Reads one adjudication by sequence.
+    pub fn adjudication(
+        &self,
+        seq: u64,
+    ) -> Result<Option<orxnud_store::task_repo::Adjudication>, TaskFault> {
+        self.engine
+            .adjudication(seq)
+            .map_err(|e| TaskFault::Engine {
+                cause: e.cause,
+                detail: e.to_string(),
+            })
+    }
+
+    /// Links an adjudication to its committed audit event.
+    pub fn attach_adjudication_audit(&mut self, seq: u64, audit_seq: u64) -> Result<(), TaskFault> {
+        self.guard_running()?;
+        self.engine
+            .attach_adjudication_audit(seq, audit_seq)
             .map_err(|e| TaskFault::Engine {
                 cause: e.cause,
                 detail: e.to_string(),

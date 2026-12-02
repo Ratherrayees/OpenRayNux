@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The production runtime: a real process, a real local endpoint, a real governed path.
 //!
 //! # What this is for
@@ -81,12 +82,13 @@ use orxnud_platform_ipc::{IpcError, LocalStream, endpoint_for};
 use orxnud_protocol::error::{ProtocolError, RpcError, RpcErrorCode};
 use orxnud_protocol::frame::{Request, RequestId, Response};
 use orxnud_protocol::method::Method;
-use orxnud_store::task_repo::{EffectStatus, NewTask};
+use orxnud_store::task_repo::{AdjudicationOutcome, EffectStatus, NewTask};
 use serde_json::json;
 
 use orxnud_task::EngineLimits;
 use orxnud_task::clock::{NowMs, SystemClock};
 
+use crate::instance_ownership::{InstanceOwnership, InstanceOwnershipError};
 use crate::task_service::{TaskFault, TaskService};
 use crate::{Daemon, LifecycleError, PreparedPaths};
 
@@ -130,6 +132,14 @@ pub enum RuntimeError {
     /// A lifecycle operation failed.
     #[error("daemon lifecycle: {0}")]
     Lifecycle(#[from] LifecycleError),
+
+    /// Another daemon already owns this installation.
+    #[error("installation already owned by another daemon: {0}")]
+    InstallationAlreadyOwned(String),
+
+    /// Ownership could not be established for a reason other than contention.
+    #[error("installation ownership unavailable: {0}")]
+    InstallationOwnership(String),
 }
 
 /// A condition in which **no caller action changes the outcome**.
@@ -568,6 +578,16 @@ pub struct Runtime<S: SecretsContract> {
     /// How long a connection may take and how many may be in flight. See
     /// [`crate::serve::ServeLimits`]; every field is a bound, and none is unbounded.
     limits: crate::serve::ServeLimits,
+    /// Authoritative ownership of this installation, held for the runtime's whole life.
+    ///
+    /// Dropped with the runtime, after `serve()` has completed its shutdown path. It is
+    /// held for its side effect, not read during serving.
+    #[allow(dead_code)]
+    instance_ownership: InstanceOwnership,
+    /// Per-attempt process control. Its registry has its own lock, independent of
+    /// `governed`, so a supervisor can terminate a claim it has lost while dispatch is
+    /// still blocked inside the dispatcher mutex.
+    execution: Arc<crate::execution_control::ExecutionControl>,
 }
 
 impl<S: SecretsContract> std::fmt::Debug for Runtime<S> {
@@ -754,6 +774,31 @@ impl<S: SecretsContract + Send + Sync + 'static> Runtime<S> {
             .ensure_state_root()
             .map_err(|e| RuntimeError::SecurityState(format!("state root: {e}")))?;
 
+        // The installation lock is derived from the canonical state root, never from an
+        // independently configured path. A second spelling of that path would be a
+        // second ownership domain for one installation, so refuse it rather than honor
+        // it silently.
+        let expected_lock = paths.root.join(crate::instance_ownership::LOCK_FILE_NAME);
+        if paths.instance_lock != expected_lock {
+            return Err(RuntimeError::InstallationOwnership(format!(
+                "instance lock path {} is not the canonical root's {}",
+                paths.instance_lock.display(),
+                expected_lock.display()
+            )));
+        }
+        // 0a. Authoritative installation ownership. This is the earliest point at which
+        // the canonical root exists: everything after it can create, migrate, recover
+        // or otherwise mutate shared state, so ownership must be established first.
+        let instance_ownership = match InstanceOwnership::acquire(&paths.root) {
+            Ok(guard) => guard,
+            Err(InstanceOwnershipError::AlreadyOwned(path)) => {
+                return Err(RuntimeError::InstallationAlreadyOwned(
+                    path.display().to_string(),
+                ));
+            }
+            Err(e) => return Err(RuntimeError::InstallationOwnership(e.to_string())),
+        };
+
         // 1 + 2 + 3. Durable security state, verified, attached.
         daemon
             .attach_durable_security_state(&paths.database)
@@ -762,6 +807,7 @@ impl<S: SecretsContract + Send + Sync + 'static> Runtime<S> {
         // 4. The task subsystem: opened, migrated under a snapshot, and every lease
         //    orphaned by a dead predecessor reclaimed -- before a peer can ask for
         //    work, so a request never arrives at an unrecovered queue.
+        let lease_ms = engine_limits.lease_duration_ms;
         let tasks = TaskService::open(
             &paths.database,
             engine_limits,
@@ -783,12 +829,32 @@ impl<S: SecretsContract + Send + Sync + 'static> Runtime<S> {
         // path on disk, and a runtime that could not read it will refuse every connection
         // rather than serve an unattributable one.
         let installation = InstallationIdentity::establish(&bound);
+        // The identity capability is needed by the independent claim supervisor, which
+        // opens its own connection. Capture it before the daemon is moved into `governed`.
+        let identity = daemon.components().identity;
         let governed = Arc::new(tokio::sync::Mutex::new((daemon, secrets, tasks)));
 
         // Composition facts for `daemon/status`, read here — after security state is
         // attached, before the endpoint is bound — so serving them later never needs the
         // governed mutex. See `crate::serve::StatusSnapshot`.
+        {
+            // Package 5 correction: finish any adjudication whose audit append was
+            // interrupted before this restart. The chain is already verified above.
+            let mut g = governed.lock().await;
+            if let Err(e) = reconcile_adjudication_audits(&mut g) {
+                tracing::error!(error = %e, "adjudication audit reconciliation failed at startup");
+            }
+        }
         let status = crate::serve::StatusSnapshot::capture(&*governed.lock().await);
+
+        let execution = Arc::new(crate::execution_control::ExecutionControl {
+            registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+            supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                paths.database.clone(),
+                identity,
+                lease_ms,
+            ),
+        });
 
         Ok(Self {
             endpoint: bound,
@@ -804,6 +870,8 @@ impl<S: SecretsContract + Send + Sync + 'static> Runtime<S> {
             installation,
             status: Arc::new(status),
             limits: crate::serve::ServeLimits::default(),
+            instance_ownership,
+            execution,
         })
     }
 
@@ -977,6 +1045,7 @@ impl<S: SecretsContract + Send + Sync + 'static> Runtime<S> {
             observations: Arc::clone(&self.observations),
             installation: self.installation,
             status: Arc::clone(&self.status),
+            execution: Arc::clone(&self.execution),
         };
         crate::serve::serve(serving, self.limits, cleanup, shutdown).await
     }
@@ -1014,6 +1083,10 @@ impl<S: SecretsContract + Send + Sync + 'static> Runtime<S> {
 /// [`IpcError`] if the peer could not be read from or written to. A *request* error
 /// is answered on the wire and reported as `Ok`, because the peer did exactly what
 /// we should let it do and learn that it was wrong.
+// Each argument is an independently owned capability or bound handed to one
+// per-connection task. Grouping them would create a second ownership surface
+// beside `Serving`; the tuple is intentionally explicit here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_connection<S: SecretsContract>(
     stream: &mut LocalStream,
     authenticated: AuthenticatedPrincipal,
@@ -1021,6 +1094,7 @@ pub(crate) async fn handle_connection<S: SecretsContract>(
     provider: &Option<Arc<dyn crate::proposer::ProposalProvider>>,
     observations: &std::sync::Mutex<crate::observation::ObservationStore>,
     status: &crate::serve::StatusSnapshot,
+    execution: &Arc<crate::execution_control::ExecutionControl>,
     frame_read: std::time::Duration,
 ) -> Result<(), IpcError> {
     // The deadline on the read, and only on the read.
@@ -1095,6 +1169,7 @@ pub(crate) async fn handle_connection<S: SecretsContract>(
         provider,
         observations,
         status,
+        execution,
     )
     .await;
     let response = match outcome {
@@ -1329,6 +1404,174 @@ pub fn join_sized(entries: &[ArgvExposureEntry]) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Stable audit reference for one adjudication. The audit journal can be searched by
+/// this target after an ambiguous append, so a retry never duplicates the event.
+fn adjudication_audit_target(seq: u64) -> String {
+    format!("adjudication:{seq}")
+}
+
+fn adjudication_audit_record(
+    a: &orxnud_store::task_repo::Adjudication,
+) -> orxnud_audit::AuditRecord {
+    let target = adjudication_audit_target(a.seq);
+    let detail = format!(
+        "effect={} outcome={} rationale={} evidence={:?} recorded_at_ms={}",
+        a.effect_key,
+        a.outcome.as_str(),
+        a.rationale,
+        a.evidence_refs,
+        a.recorded_at_ms
+    );
+    let actor = orxnud_domain::Actor::Human {
+        user: orxnud_domain::ids::UserId::new(&a.operator),
+        via: orxnud_domain::actor::AuthChannel::LocalInteractive,
+    };
+    orxnud_audit::AuditRecord::authorised(
+        actor,
+        "effect/adjudicate",
+        Some(target),
+        orxnud_domain::DataClass::Personal,
+        orxnud_domain::enums::RiskClass::High,
+        "d10",
+        None,
+        None,
+        Some(a.task_id.clone()),
+        None,
+        a.recorded_at_ms,
+    )
+    .finished(
+        orxnud_audit::OutcomeKind::Completed,
+        a.recorded_at_ms,
+        Some(detail),
+    )
+    // Rationale and evidence references live in `detail`; the v2 format puts them
+    // under the chain hash without changing how historical records are hashed.
+    .with_v2_detail()
+}
+
+/// Deliver and link audit events for adjudications committed with a pending obligation.
+///
+/// Identifies an already-appended event by the stable adjudication target before ever
+/// appending again, so an ambiguous previous append cannot create a duplicate.
+fn reconcile_adjudication_audits<S: SecretsContract>(
+    g: &mut (Daemon, S, TaskService),
+) -> Result<usize, String> {
+    let pending =
+        g.2.pending_adjudication_audits()
+            .map_err(|e| format!("{e:?}"))?;
+    let mut delivered = 0usize;
+    for a in pending {
+        let target = adjudication_audit_target(a.seq);
+        let expected = adjudication_audit_record(&a);
+        let existing =
+            g.0.policy()
+                .audit()
+                .records()
+                .find(|r| r.target.as_deref() == Some(target.as_str()))
+                .map(|r| r.seq);
+        let audit_seq = match existing {
+            Some(seq) => seq,
+            None => {
+                g.0.policy_mut()
+                    .append_audit_record(expected)
+                    .map_err(|e| format!("audit append failed: {e}"))?;
+                g.0.policy()
+                    .audit()
+                    .records()
+                    .find(|r| r.target.as_deref() == Some(target.as_str()))
+                    .map(|r| r.seq)
+                    .ok_or_else(|| "audit append produced no findable record".to_owned())?
+            }
+        };
+        g.2.attach_adjudication_audit(a.seq, audit_seq)
+            .map_err(|e| format!("audit linkage failed: {e:?}"))?;
+        delivered += 1;
+    }
+    Ok(delivered)
+}
+
+/// D10: record one evidence-backed adjudication about an exact effect attempt.
+///
+/// The operator identity comes only from the authenticated transport principal. No
+/// caller-supplied actor label is accepted. Adjudication does not create an attempt,
+/// resume a task, or reuse an approval.
+async fn adjudicate_effect<S: SecretsContract>(
+    request: &Request,
+    authenticated: AuthenticatedPrincipal,
+    governed: &tokio::sync::Mutex<(Daemon, S, TaskService)>,
+) -> Result<serde_json::Value, RequestError> {
+    let params = request.params.clone().unwrap_or(json!({}));
+    let effect_key = required_str(&params, "effect")?;
+    let outcome_raw = required_str(&params, "outcome")?;
+    let outcome =
+        AdjudicationOutcome::parse(&outcome_raw).ok_or_else(|| RequestError::Declined {
+            reason: "adjudication-outcome-invalid".to_owned(),
+            detail: Some("outcome must be observed, not-performed, or unknown".to_owned()),
+        })?;
+    let rationale = required_str(&params, "rationale")?;
+    if rationale.trim().is_empty() || rationale.len() > 4096 {
+        return Err(RequestError::Declined {
+            reason: "adjudication-rationale-invalid".to_owned(),
+            detail: Some("rationale must be non-empty and at most 4096 bytes".to_owned()),
+        });
+    }
+    let refs_value = params.get("evidence").cloned().unwrap_or(json!([]));
+    let refs: Vec<String> =
+        serde_json::from_value(refs_value).map_err(|_| RequestError::Declined {
+            reason: "adjudication-evidence-invalid".to_owned(),
+            detail: Some("evidence must be an array of non-empty strings".to_owned()),
+        })?;
+    if refs.len() > 16 || refs.iter().any(|r| r.trim().is_empty() || r.len() > 512) {
+        return Err(RequestError::Declined {
+            reason: "adjudication-evidence-invalid".to_owned(),
+            detail: Some("at most 16 references, each non-empty and at most 512 bytes".to_owned()),
+        });
+    }
+
+    let operator = authenticated.adjudication_identity().to_owned();
+    let now = crate::task_service::now_ms();
+    let mut g = governed.lock().await;
+    let record =
+        g.2.adjudicate_effect(&effect_key, outcome, &rationale, &operator, &refs, now)
+            .map_err(|e| RequestError::Conflict {
+                reason: "adjudication-failed".to_owned(),
+                detail: Some(format!("{e:?}")),
+            })?;
+
+    // D10 requires a durable, recoverable audit event. The adjudication row itself is
+    // the pending-delivery obligation; reconcile immediately and again on restart.
+    if let Err(e) = reconcile_adjudication_audits(&mut g) {
+        tracing::error!(error = %e, "adjudication committed with audit delivery pending");
+    }
+    let final_state =
+        g.2.adjudication(record.seq)
+            .map_err(|e| RequestError::Unavailable {
+                reason: "adjudication-read-unavailable".to_owned(),
+                detail: Some(format!("{e:?}")),
+            })?
+            .ok_or_else(|| RequestError::Unavailable {
+                reason: "adjudication-read-unavailable".to_owned(),
+                detail: Some("the committed adjudication could not be read back".to_owned()),
+            })?;
+    let audit_state = if final_state.audit_seq.is_some() {
+        "appended"
+    } else {
+        "pending"
+    };
+
+    Ok(json!({
+        "seq": record.seq,
+        "effect": record.effect_key,
+        "outcome": record.outcome.as_str(),
+        "operator": record.operator,
+        "rationale": record.rationale,
+        "evidence": record.evidence_refs,
+        "recorded_at_ms": record.recorded_at_ms,
+        "audit": audit_state,
+        "audit_seq": final_state.audit_seq
+    }))
+}
+
 async fn route<S: SecretsContract>(
     request: &Request,
     authenticated: AuthenticatedPrincipal,
@@ -1336,6 +1579,7 @@ async fn route<S: SecretsContract>(
     provider: &Option<Arc<dyn crate::proposer::ProposalProvider>>,
     observations: &std::sync::Mutex<crate::observation::ObservationStore>,
     status: &crate::serve::StatusSnapshot,
+    execution: &Arc<crate::execution_control::ExecutionControl>,
 ) -> Result<serde_json::Value, RequestError> {
     // Derived once per connection, before a method is chosen. Handlers receive the
     // *actor* rather than the principal, so nothing below this line can re-derive an
@@ -1404,6 +1648,7 @@ async fn route<S: SecretsContract>(
                 "enabled": g.0.components().enabled_capabilities(),
             }))
         }
+        Method::EffectAdjudicate => adjudicate_effect(request, authenticated, governed).await,
         Method::Echo => Ok(request.params.clone().unwrap_or(json!({}))),
         // Schedules are first-party durable state like the tasks. They grant nothing:
         // registering a schedule stores a row and nothing more, and the daemon's own timer
@@ -1431,7 +1676,15 @@ async fn route<S: SecretsContract>(
         // routed separately rather than through `tasks`: it needs the capability registry
         // and the sandbox backend, which `tasks` deliberately has no access to.
         Method::TaskExecute => {
-            execute_proposal(request, &actor, governed, provider.as_ref(), observations).await
+            execute_proposal(
+                request,
+                &actor,
+                governed,
+                provider.as_ref(),
+                observations,
+                execution,
+            )
+            .await
         }
         Method::TaskAiPropose => {
             ai_propose(
@@ -1540,6 +1793,19 @@ pub(crate) enum AuthenticatedPrincipal {
 }
 
 impl AuthenticatedPrincipal {
+    /// The precise identity recorded for D10 adjudications.
+    ///
+    /// This is derived from the verified principal variant, never from request text.
+    /// The installation has exactly one authenticated owner, so this is the strongest
+    /// stable identity the existing authentication boundary provides; it is deliberately
+    /// not the generic `Actor::Human` category label.
+    #[must_use]
+    const fn adjudication_identity(self) -> &'static str {
+        match self {
+            Self::InstallationOwner => "installation-owner",
+        }
+    }
+
     /// The actor this principal is entitled to be.
     fn actor(self) -> orxnud_domain::Actor {
         match self {
@@ -3524,6 +3790,7 @@ async fn execute_proposal<S: SecretsContract>(
     governed: &tokio::sync::Mutex<(Daemon, S, TaskService)>,
     provider: Option<&Arc<dyn crate::proposer::ProposalProvider>>,
     observations: &std::sync::Mutex<crate::observation::ObservationStore>,
+    execution: &Arc<crate::execution_control::ExecutionControl>,
 ) -> Result<serde_json::Value, RequestError> {
     let params = request.params.clone().unwrap_or(json!({}));
     let proposal_id = required_str(&params, "proposal")?;
@@ -3767,6 +4034,43 @@ async fn execute_proposal<S: SecretsContract>(
             });
         }
     };
+    // Per-attempt process control. Registration happens before the capability process
+    // can spawn, and the supervisor owns its own database connection so it can detect
+    // genuine claim loss while `governed` is held by this dispatch.
+    let execution_key = crate::execution_control::ExecutionKey {
+        task_id: proposal.task_id.as_str().to_owned(),
+        step_no: proposal.step_no,
+        attempt_no: proposal.attempt_no,
+        worker: worker.clone(),
+        claim_generation: began.claim_generation,
+        proposal_id: Some(proposal_id.clone()),
+    };
+    let control = Arc::new(orxnud_platform_sandbox::AttemptControl::new());
+    if !execution
+        .registry
+        .register(execution_key.clone(), Arc::clone(&control))
+    {
+        return Err(RequestError::Conflict {
+            reason: "execution-already-registered".to_owned(),
+            detail: Some("an identical execution identity is already active".to_owned()),
+        });
+    }
+    // Open the launch gate only after registry insertion succeeded.
+    control.release();
+    let mut supervisor = match execution
+        .supervisor
+        .start(execution_key.clone(), Arc::clone(&control))
+    {
+        Ok(supervisor) => supervisor,
+        Err(e) => {
+            execution.registry.deregister(&execution_key);
+            return Err(RequestError::Unavailable {
+                reason: "execution-supervisor-unavailable".to_owned(),
+                detail: Some(e.to_string()),
+            });
+        }
+    };
+
     let action = action_from_proposal(&proposal, stored_params);
     let context = orxnud_domain::InvocationContext::new(
         format!("proposal-{proposal_id}"),
@@ -3778,6 +4082,13 @@ async fn execute_proposal<S: SecretsContract>(
     // would deadlock rather than queue, because a `tokio::sync::Mutex` is not reentrant.
     let outcome = {
         let (daemon, secrets, _tasks) = &mut *g;
+        // Bind the per-attempt control to the one execution backend used by this dispatch.
+        // Dispatch is serialized by `governed`, so no other attempt can overwrite it.
+        daemon
+            .components()
+            .dispatch
+            .execution_backend()
+            .prepare_execution_control(Arc::clone(&control));
         // **A file read needs a daemon-issued authorization as well as a digest-valid
         // approval.** The digest proves the operation was approved; the registry proves the
         // daemon issued that approval through a permitted proposal-approval path. A
@@ -3798,6 +4109,61 @@ async fn execute_proposal<S: SecretsContract>(
             now,
         )
     };
+
+    // The capability has returned: stop renewing this exact claim, drop the control from
+    // the backend, and deregister. A late supervisor signal can no longer reach a process
+    // whose lifecycle has ended, and a later attempt cannot inherit this control.
+    supervisor.stop();
+    {
+        let (daemon, _secrets, _tasks) = &mut *g;
+        daemon
+            .components()
+            .dispatch
+            .execution_backend()
+            .clear_execution_control();
+    }
+    control.clear_scope();
+    execution.registry.deregister(&execution_key);
+
+    // Exact execution/effect audit correlation. This event describes the durable
+    // attempt and effect reservation it just dispatched; it is not an authorisation
+    // event and does not claim that the external effect happened.
+    {
+        let at = g.2.clock_now_ms();
+        let detail = format!(
+            "effect reserved for task={} step={} attempt={} worker={} generation={} proposal={}",
+            began.task_id.as_str(),
+            proposal.step_no,
+            proposal.attempt_no,
+            worker,
+            began.claim_generation,
+            proposal_id
+        );
+        let event = orxnud_audit::AuditRecord::authorised(
+            actor.clone(),
+            "task/effect",
+            Some(effect_key.clone()),
+            orxnud_domain::DataClass::Personal,
+            orxnud_domain::enums::RiskClass::High,
+            "execution-v1",
+            None,
+            None,
+            Some(began.task_id.clone()),
+            None,
+            at,
+        )
+        .finished(orxnud_audit::OutcomeKind::Completed, at, Some(detail))
+        .with_execution_correlation(
+            Some(proposal.step_no),
+            Some(proposal.attempt_no),
+            Some(began.claim_generation),
+            Some(proposal_id.clone()),
+            Some(effect_key.clone()),
+        );
+        if let Err(e) = g.0.policy_mut().append_audit_record(event) {
+            tracing::error!(error = %e, "execution correlation audit could not be appended");
+        }
+    }
 
     // 7. Record what the effect turned out to be.
     //
@@ -4266,6 +4632,35 @@ fn approval_record_from_row(
             detail: Some("the approval was issued for a different action".to_owned()),
         });
     }
+    // Package 2: a v4 approval must name this exact proposal, and its digest must be
+    // recomputed over that proposal id before the approval is consumed. Refusing here
+    // keeps a mismatch from spending the approval in the claim transaction below.
+    if let Some(id) = row.proposal_id.as_deref() {
+        if id != proposal.proposal_id {
+            return Err(RequestError::Forbidden {
+                reason: "approval-proposal-mismatch".to_owned(),
+                detail: Some("the approval was issued for a different proposal".to_owned()),
+            });
+        }
+        let canonical = orxnud_domain::NormalizedParams::canonical(row.params.clone());
+        let expected = orxnud_policy::digest::digest_for_v4(
+            approver,
+            proposer,
+            &orxnud_domain::CapabilityId::new(proposal.capability.as_str()),
+            proposal.target.as_deref(),
+            &canonical,
+            row.issued_at_ms,
+            row.expires_at_ms,
+            row.step_no,
+            id,
+        );
+        if expected != digest {
+            return Err(RequestError::Forbidden {
+                reason: "approval-digest-mismatch".to_owned(),
+                detail: Some("the stored approval does not bind this proposal".to_owned()),
+            });
+        }
+    }
     Ok(orxnud_domain::ApprovalRecord {
         actor_label: proposer.label().to_owned(),
         // The approver is the authenticated actor, not a constant and not anything from
@@ -4278,6 +4673,7 @@ fn approval_record_from_row(
         expires_at_ms: row.expires_at_ms,
         risk: orxnud_domain::enums::RiskClass::High,
         step_no: row.step_no,
+        proposal_id: row.proposal_id.clone(),
         digest,
     })
 }
@@ -4646,6 +5042,8 @@ async fn approve_proposal<S: SecretsContract>(
         // From the durable proposal, not from the caller and not from `attempt_no`: a
         // retried step keeps its step, so the two are not interchangeable.
         proposal.step_no,
+        // Package 2: the exact proposal is bound into both the stored row and the digest.
+        Some(&proposal.proposal_id),
     );
 
     // Recorded against the attempt, so a retry would not inherit it (TP-6), and marked
@@ -4661,6 +5059,7 @@ async fn approve_proposal<S: SecretsContract>(
         issued_at_ms: record.issued_at_ms,
         expires_at_ms: record.expires_at_ms,
         consumed_at_ms: None,
+        proposal_id: record.proposal_id.clone(),
     };
     // An approval that is expired the moment it is minted authorises nothing, so minting one
     // would move the proposal to `approved` with no authority behind it — the dead end this
@@ -5213,6 +5612,9 @@ async fn approve<S: SecretsContract>(
         // asked to be treated as, which the runtime does not rely on.
         orxnud_domain::enums::RiskClass::High,
         STANDALONE_APPROVAL_STEP,
+        // A standalone approval names no durable proposal. It stays content-bound (v3)
+        // and is never written to `task_approvals` or consumed by the proposal path.
+        None,
     );
 
     Ok(json!({
@@ -5311,6 +5713,9 @@ fn approval_from_json(
         // A record that does not say which step it was issued for falls back to the
         // step the request named, which is the standalone approval's own step.
         step_no: STANDALONE_APPROVAL_STEP,
+        // Never taken from the client. The only durable proposal binding is the one
+        // checked in `approval_record_from_row` before a proposal execution is spent.
+        proposal_id: None,
         digest,
     })
 }
@@ -6038,6 +6443,499 @@ pub(crate) async fn write_response(
 mod tests {
     use super::*;
     use crate::Paths;
+
+    /// A committed adjudication carries its own audit-delivery obligation. Two
+    /// reconciliations deliver exactly one logical audit event and link its sequence.
+    #[tokio::test]
+    async fn adjudication_audit_delivery_is_recoverable_and_idempotent() {
+        struct EmptySecrets;
+        impl orxnud_domain::platform::SecretsContract for EmptySecrets {
+            type Error = std::io::Error;
+            fn get(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<orxnud_domain::platform::SecretLookup, Self::Error> {
+                Ok(orxnud_domain::platform::SecretLookup::Absent)
+            }
+            fn set(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+                _value: &str,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn delete(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "orxnud-adjudication-audit-retry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared");
+        let runtime = Runtime::build(paths, EmptySecrets, None)
+            .await
+            .expect("runtime");
+        let now = crate::task_service::now_ms();
+        let task_id = orxnud_domain::ids::TaskId::new("audit-retry");
+        let seq;
+        {
+            let mut g = runtime.governed.lock().await;
+            g.2.create(
+                &orxnud_store::task_repo::NewTask::new(task_id.clone(), TaskKind::Workflow, now),
+                now,
+            )
+            .expect("create");
+            let generation = match g.2.claim("w", now).expect("claim") {
+                Some(cl) => cl.claim_generation,
+                other => panic!("expected claim: {other:?}"),
+            };
+            g.2.reserve_effect(
+                "audit-retry-effect",
+                &task_id,
+                "w",
+                generation,
+                1,
+                1,
+                "cap",
+                false,
+                now,
+            )
+            .expect("reserve");
+            seq =
+                g.2.adjudicate_effect(
+                    "audit-retry-effect",
+                    AdjudicationOutcome::Unknown,
+                    "not enough evidence",
+                    "operator-1",
+                    &["audit:7".to_owned()],
+                    now + 1,
+                )
+                .expect("adjudicate")
+                .seq;
+        }
+        {
+            let mut g = runtime.governed.lock().await;
+            assert!(
+                !g.2.pending_adjudication_audits()
+                    .expect("pending")
+                    .is_empty()
+            );
+            assert_eq!(
+                reconcile_adjudication_audits(&mut g).expect("first delivery"),
+                1
+            );
+            assert!(
+                g.2.pending_adjudication_audits()
+                    .expect("pending")
+                    .is_empty()
+            );
+            assert_eq!(
+                reconcile_adjudication_audits(&mut g).expect("second delivery"),
+                0
+            );
+            let adjudication = g.2.adjudication(seq).expect("read").expect("present");
+            assert!(adjudication.audit_seq.is_some());
+        }
+        {
+            let g = runtime.governed.lock().await;
+            let matches = g
+                .0
+                .policy()
+                .audit()
+                .records()
+                .filter(|r| r.target.as_deref() == Some(adjudication_audit_target(seq).as_str()))
+                .count();
+            assert_eq!(matches, 1, "exactly one logical audit event");
+        }
+        // Case C/D: an event was appended but linkage was never recorded. Recovery
+        // must find it by the stable reference instead of appending a duplicate.
+        let orphan;
+        {
+            let mut g = runtime.governed.lock().await;
+            orphan =
+                g.2.adjudicate_effect(
+                    "audit-retry-effect",
+                    AdjudicationOutcome::Observed,
+                    "reviewed evidence",
+                    "operator-1",
+                    &["audit:8".to_owned()],
+                    now + 2,
+                )
+                .expect("second adjudication")
+                .seq;
+            let a = g.2.adjudication(orphan).expect("read").expect("present");
+            g.0.policy_mut()
+                .append_audit_record(adjudication_audit_record(&a))
+                .expect("orphan audit append");
+        }
+        {
+            let mut g = runtime.governed.lock().await;
+            assert_eq!(
+                reconcile_adjudication_audits(&mut g).expect("orphan recovery"),
+                1
+            );
+            assert!(
+                g.2.pending_adjudication_audits()
+                    .expect("pending")
+                    .is_empty()
+            );
+        }
+        {
+            let g = runtime.governed.lock().await;
+            for candidate in [seq, orphan] {
+                let matches = g
+                    .0
+                    .policy()
+                    .audit()
+                    .records()
+                    .filter(|r| {
+                        r.target.as_deref() == Some(adjudication_audit_target(candidate).as_str())
+                    })
+                    .count();
+                assert_eq!(matches, 1, "exactly one logical audit event");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two reconcilers racing on one pending adjudication must produce exactly one
+    /// logical audit event and link its exact sequence.
+    #[tokio::test]
+    async fn concurrent_adjudication_reconciliation_appends_once() {
+        struct EmptySecrets;
+        impl orxnud_domain::platform::SecretsContract for EmptySecrets {
+            type Error = std::io::Error;
+            fn get(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<orxnud_domain::platform::SecretLookup, Self::Error> {
+                Ok(orxnud_domain::platform::SecretLookup::Absent)
+            }
+            fn set(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+                _value: &str,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn delete(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "orxnud-adjudication-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared");
+        let runtime = Runtime::build(paths, EmptySecrets, None)
+            .await
+            .expect("runtime");
+        let now = crate::task_service::now_ms();
+        let task_id = orxnud_domain::ids::TaskId::new("concurrent-adj");
+        let seq;
+        {
+            let mut g = runtime.governed.lock().await;
+            g.2.create(
+                &orxnud_store::task_repo::NewTask::new(task_id.clone(), TaskKind::Workflow, now),
+                now,
+            )
+            .expect("create");
+            let generation = match g.2.claim("w", now).expect("claim") {
+                Some(cl) => cl.claim_generation,
+                other => panic!("expected claim: {other:?}"),
+            };
+            g.2.reserve_effect(
+                "concurrent-effect",
+                &task_id,
+                "w",
+                generation,
+                1,
+                1,
+                "cap",
+                false,
+                now,
+            )
+            .expect("reserve");
+            seq =
+                g.2.adjudicate_effect(
+                    "concurrent-effect",
+                    AdjudicationOutcome::Unknown,
+                    "inconclusive",
+                    "installation-owner",
+                    &[],
+                    now + 1,
+                )
+                .expect("adjudicate")
+                .seq;
+        }
+
+        let first = Arc::clone(&runtime.governed);
+        let second = Arc::clone(&runtime.governed);
+        let a = std::thread::spawn(move || {
+            let mut g = first.blocking_lock();
+            reconcile_adjudication_audits(&mut g).expect("first reconciler")
+        });
+        let b = std::thread::spawn(move || {
+            let mut g = second.blocking_lock();
+            reconcile_adjudication_audits(&mut g).expect("second reconciler")
+        });
+        let a_n = a.join().expect("first joined");
+        let b_n = b.join().expect("second joined");
+        assert!(a_n <= 1 && b_n <= 1);
+
+        {
+            let g = runtime.governed.lock().await;
+            let target = adjudication_audit_target(seq);
+            let matches =
+                g.0.policy()
+                    .audit()
+                    .records()
+                    .filter(|r| r.target.as_deref() == Some(target.as_str()))
+                    .count();
+            assert_eq!(matches, 1, "exactly one logical audit event");
+            let a = g.2.adjudication(seq).expect("read").expect("present");
+            assert!(a.audit_seq.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D10 end to end: the RPC records an append-only adjudication for one exact
+    /// effect attempt and appends an audit event through the existing policy chain.
+    #[tokio::test]
+    async fn effect_adjudication_route_records_evidence_and_audit() {
+        struct EmptySecrets;
+        impl orxnud_domain::platform::SecretsContract for EmptySecrets {
+            type Error = std::io::Error;
+            fn get(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<orxnud_domain::platform::SecretLookup, Self::Error> {
+                Ok(orxnud_domain::platform::SecretLookup::Absent)
+            }
+            fn set(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+                _value: &str,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn delete(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("orxnud-adjudication-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared");
+        let runtime = Runtime::build(paths, EmptySecrets, None)
+            .await
+            .expect("runtime");
+        let now = crate::task_service::now_ms();
+        let task_id = orxnud_domain::ids::TaskId::new("adj-route");
+        let generation;
+        {
+            let mut g = runtime.governed.lock().await;
+            g.2.create(
+                &orxnud_store::task_repo::NewTask::new(task_id.clone(), TaskKind::Workflow, now),
+                now,
+            )
+            .expect("create task");
+            match g.2.claim("w", now).expect("claim") {
+                Some(cl) => {
+                    generation = cl.claim_generation;
+                    g.2.reserve_effect(
+                        "adj-route-effect",
+                        &task_id,
+                        "w",
+                        generation,
+                        1,
+                        1,
+                        "cap",
+                        false,
+                        now,
+                    )
+                    .expect("reserve effect");
+                }
+                other => panic!("expected claim: {other:?}"),
+            }
+        }
+
+        let request: Request = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "effect/adjudicate",
+            "params": {
+                "effect": "adj-route-effect",
+                "outcome": "unknown",
+                "rationale": "evidence is inconclusive",
+                "evidence": ["audit:42"]
+            }
+        }))
+        .expect("request");
+        let result = route(
+            &request,
+            AuthenticatedPrincipal::InstallationOwner,
+            &runtime.governed,
+            &None,
+            &runtime.observations,
+            &runtime.status,
+            &runtime.execution,
+        )
+        .await
+        .expect("adjudication succeeds");
+        assert_eq!(result["outcome"], "unknown");
+        assert_eq!(result["operator"], "installation-owner");
+        assert_eq!(result["audit"], "appended");
+        assert!(result["audit_seq"].as_u64().is_some());
+
+        {
+            let g = runtime.governed.lock().await;
+            assert!(g.0.audit_len() >= 1, "the adjudication must be audited");
+            let target = adjudication_audit_target(result["seq"].as_u64().expect("seq"));
+            let event =
+                g.0.policy()
+                    .audit()
+                    .records()
+                    .find(|r| r.target.as_deref() == Some(target.as_str()))
+                    .expect("audit event");
+            match &event.actor {
+                orxnud_domain::Actor::Human { user, .. } => assert_eq!(
+                    user.as_str(),
+                    "installation-owner",
+                    "the audit identity must match the persisted authenticated operator"
+                ),
+                other => panic!("expected a human operator in the audit event: {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A second runtime for the same installation must be refused at the ownership gate,
+    /// before security state, migrations or recovery can run.
+    #[tokio::test]
+    async fn a_second_runtime_for_one_installation_is_refused() {
+        struct EmptySecrets;
+        impl orxnud_domain::platform::SecretsContract for EmptySecrets {
+            type Error = std::io::Error;
+            fn get(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<orxnud_domain::platform::SecretLookup, Self::Error> {
+                Ok(orxnud_domain::platform::SecretLookup::Absent)
+            }
+            fn set(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+                _value: &str,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn delete(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("no secrets"))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "orxnud-install-ownership-runtime-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared paths");
+        let first = Runtime::build(paths.clone(), EmptySecrets, None)
+            .await
+            .expect("first runtime owns the installation");
+        let err = Runtime::build(paths.clone(), EmptySecrets, None)
+            .await
+            .expect_err("a second owner must be refused");
+        assert!(
+            matches!(err, RuntimeError::InstallationAlreadyOwned(_)),
+            "expected the already-owned refusal, got {err:?}"
+        );
+        drop(first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A failed ownership acquisition must leave the shared database untouched: no
+    /// file creation, migration, or recovery can happen past the gate.
+    #[tokio::test]
+    async fn a_refused_owner_creates_no_database() {
+        struct EmptySecrets;
+        impl orxnud_domain::platform::SecretsContract for EmptySecrets {
+            type Error = std::io::Error;
+            fn get(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<orxnud_domain::platform::SecretLookup, Self::Error> {
+                Ok(orxnud_domain::platform::SecretLookup::Absent)
+            }
+            fn set(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+                _value: &str,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn delete(
+                &self,
+                _reference: &orxnud_domain::platform::SecretRef,
+            ) -> Result<(), Self::Error> {
+                Err(std::io::Error::other("read-only"))
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "orxnud-install-ownership-no-db-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let holder = crate::instance_ownership::InstanceOwnership::acquire(&root)
+            .expect("an unrelated process holds ownership");
+        let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared paths");
+        let err = Runtime::build(paths.clone(), EmptySecrets, None)
+            .await
+            .expect_err("ownership must be refused");
+        assert!(matches!(err, RuntimeError::InstallationAlreadyOwned(_)));
+        assert!(
+            !paths.paths_ref().database.exists(),
+            "no database may be created before ownership is established"
+        );
+        drop(holder);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// The read-dispatch registry's capacity is a fail-closed refusal, and it is
     /// refused **before** the approval is created and before anything durable changes.
@@ -7217,6 +8115,7 @@ mod tests {
                 expires_at_ms: 60_000,
                 risk: orxnud_domain::enums::RiskClass::High,
                 step_no: 1,
+                proposal_id: None,
                 digest: orxnud_domain::approval::ApprovalDigest::from_bytes([1u8; 32]),
             }
         }

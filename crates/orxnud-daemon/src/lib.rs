@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Composition root, lifecycle, and single-instance enforcement.
 //!
 //! # What is composed, and what is still absent
@@ -57,7 +58,9 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod execution_control;
 pub mod http_provider;
+mod instance_ownership;
 pub mod observation;
 pub mod proposer;
 mod read_approval_challenge;
@@ -735,6 +738,12 @@ pub struct DispatchWiring {
 }
 
 impl DispatchWiring {
+    /// The execution backend, for binding a per-attempt process control before dispatch.
+    #[must_use]
+    pub fn execution_backend(&self) -> Arc<dyn ExecutionBackend> {
+        Arc::clone(&self.execution)
+    }
+
     /// How many capabilities have an implementation.
     #[must_use]
     pub fn bundle_count(&self) -> usize {

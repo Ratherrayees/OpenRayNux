@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The governed path, end to end, with real sandboxed subprocesses.
 //!
 //! # Why these exist
@@ -2476,7 +2477,12 @@ fn an_unnamed_worker_thread_cannot_emit_coverage() {
 #[test]
 fn a_named_worker_with_a_scope_cannot_emit_another_tests_record() {
     let _coverage = coverage::scope("orxnud-capability::suites::governed_path");
-    let target = "orxnud-capability::suites::governed_path::the_payload_is_constrained_before_it_executes_work";
+    // The claimed record must belong to a test other than *either* possible scope
+    // identity. Under nextest the worker scope inherits this process's real test name;
+    // under plain cargo test the documented fallback uses the worker's thread name.
+    // Claiming a third name keeps the same assertion -- a worker cannot mint another
+    // test's record -- honest under both harnesses.
+    let target = "orxnud-capability::suites::governed_path::a_different_test_record";
     let worker_name =
         "suites::governed_path::v46::the_payload_is_constrained_before_it_executes_work";
     let worker = std::thread::Builder::new()

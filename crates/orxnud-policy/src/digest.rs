@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The anti-Loopjacking digest (control S6).
 //!
 //! The digest covers the **complete tuple that defines an operation**:
@@ -84,6 +85,81 @@ pub fn canonical_bytes(
     s.push('|');
     s.push_str(&step_no.to_string());
     s.into_bytes()
+}
+
+/// The v4 canonical byte form: the v3 tuple plus the exact proposal identity.
+///
+/// `proposal_id` is appended as a length-prefixed segment so that ids containing the
+/// delimiter cannot shift field boundaries. The explicit `v4` prefix means a v3 digest
+/// can never verify as v4, and no content-bound approval can be promoted to a
+/// proposal-bound one by changing only its stored proposal id.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn canonical_bytes_v4(
+    approver: &Actor,
+    actor: &Actor,
+    capability: &CapabilityId,
+    target: Option<&str>,
+    params: &NormalizedParams,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    step_no: u32,
+    proposal_id: &str,
+) -> Vec<u8> {
+    let mut s = String::with_capacity(384);
+    s.push_str("orxnud-approval-v4|");
+    s.push_str(approver.label());
+    s.push('|');
+    s.push_str(approver.authority_root().map_or("-", |u| u.as_str()));
+    s.push('|');
+    s.push_str(actor.label());
+    s.push('|');
+    s.push_str(actor.authority_root().map_or("-", |u| u.as_str()));
+    s.push('|');
+    s.push_str(capability.as_str());
+    s.push('|');
+    s.push_str(target.unwrap_or("-"));
+    s.push('|');
+    s.push_str(params.as_str());
+    s.push('|');
+    s.push_str(&issued_at_ms.to_string());
+    s.push('|');
+    s.push_str(&expires_at_ms.to_string());
+    s.push('|');
+    s.push_str(&step_no.to_string());
+    s.push('|');
+    s.push_str(&proposal_id.len().to_string());
+    s.push(':');
+    s.push_str(proposal_id);
+    s.into_bytes()
+}
+
+/// Computes the v4 digest of an operation bound to one exact proposal.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn digest_for_v4(
+    approver: &Actor,
+    actor: &Actor,
+    capability: &CapabilityId,
+    target: Option<&str>,
+    params: &NormalizedParams,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    step_no: u32,
+    proposal_id: &str,
+) -> ApprovalDigest {
+    let bytes = canonical_bytes_v4(
+        approver,
+        actor,
+        capability,
+        target,
+        params,
+        issued_at_ms,
+        expires_at_ms,
+        step_no,
+        proposal_id,
+    );
+    ApprovalDigest::from_bytes(*blake3::hash(&bytes).as_bytes())
 }
 
 /// Computes the digest of an operation.
@@ -572,6 +648,7 @@ pub fn issue_approval(
     expires_at_ms: i64,
     risk: orxnud_domain::enums::RiskClass,
     step_no: u32,
+    proposal_id: Option<&str>,
 ) -> ApprovalRecord {
     // Refused here rather than only at dispatch. ADR-0037's central constraint is that
     // the approver field is decoration unless minting happens in a grant-capable
@@ -583,6 +660,32 @@ pub fn issue_approval(
         "an approval must be issued by a grant-capable principal; {} cannot grant",
         approver.label()
     );
+    let digest = match proposal_id {
+        Some(id) => digest_for_v4(
+            approver,
+            actor,
+            capability,
+            target,
+            params,
+            issued_at_ms,
+            expires_at_ms,
+            step_no,
+            id,
+        ),
+        // Standalone approvals have no proposal to bind. They retain v3 content binding;
+        // they are never written to `task_approvals` and never consumed by the proposal
+        // execution path, so they cannot be promoted into proposal-bound approvals.
+        None => digest_for(
+            approver,
+            actor,
+            capability,
+            target,
+            params,
+            issued_at_ms,
+            expires_at_ms,
+            step_no,
+        ),
+    };
     ApprovalRecord {
         actor_label: actor.label().to_owned(),
         approver: approver.clone(),
@@ -593,16 +696,8 @@ pub fn issue_approval(
         expires_at_ms,
         risk,
         step_no,
-        digest: digest_for(
-            approver,
-            actor,
-            capability,
-            target,
-            params,
-            issued_at_ms,
-            expires_at_ms,
-            step_no,
-        ),
+        proposal_id: proposal_id.map(str::to_owned),
+        digest,
     }
 }
 
@@ -898,6 +993,7 @@ mod v3_tests {
             2_000,
             RiskClass::High,
             3,
+            None,
         );
         assert_eq!(record.step_no, 3);
         // And the record's own digest is the one its step produces.
@@ -949,6 +1045,7 @@ mod issue_tests {
             2_000,
             RiskClass::High,
             1,
+            None,
         );
 
         assert!(record.is_valid_at(1_500), "must be valid inside its window");
@@ -991,6 +1088,7 @@ mod issue_tests {
             2_000,
             RiskClass::High,
             1,
+            None,
         );
 
         // Different contents: the same capability, the same target, a different
@@ -1025,6 +1123,71 @@ mod issue_tests {
                 2_000,
                 1,
             )
+        );
+    }
+
+    #[test]
+    fn a_v4_approval_binds_the_exact_proposal_id() {
+        let actor = local_human();
+        let capability = CapabilityId::new("filesystem/write-text");
+        let params = canonical_params(&serde_json::json!({"path": "a.txt", "contents": "alpha"}));
+        let first = issue_approval(
+            &local_human(),
+            &actor,
+            &capability,
+            Some("a.txt"),
+            &params,
+            1_000,
+            2_000,
+            RiskClass::High,
+            1,
+            Some("proposal-one"),
+        );
+        let second = issue_approval(
+            &local_human(),
+            &actor,
+            &capability,
+            Some("a.txt"),
+            &params,
+            1_000,
+            2_000,
+            RiskClass::High,
+            1,
+            Some("proposal-two"),
+        );
+        assert_eq!(first.proposal_id.as_deref(), Some("proposal-one"));
+        assert!(
+            String::from_utf8_lossy(&canonical_bytes_v4(
+                &local_human(),
+                &actor,
+                &capability,
+                Some("a.txt"),
+                &params,
+                1_000,
+                2_000,
+                1,
+                "proposal-one",
+            ))
+            .starts_with("orxnud-approval-v4|"),
+            "the version must be explicit in the canonical bytes"
+        );
+        assert_ne!(
+            first.digest, second.digest,
+            "same content under a different proposal must not share an approval"
+        );
+        assert_ne!(
+            first.digest,
+            digest_for(
+                &local_human(),
+                &actor,
+                &capability,
+                Some("a.txt"),
+                &params,
+                1_000,
+                2_000,
+                1,
+            ),
+            "a proposal-bound approval must not verify as the legacy content-bound digest"
         );
     }
 }

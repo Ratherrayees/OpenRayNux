@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Bypass attempts, each using the strongest enforcement available for it.
 //!
 //! # How the attempts are graded
@@ -341,6 +342,7 @@ fn a_consumed_approval_cannot_authorise_a_second_dispatch() {
         expires_at_ms: NOW + 60_000,
         risk: RiskClass::High,
         step_no: 1,
+        proposal_id: None,
         digest,
     };
 

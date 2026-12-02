@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Subprocess execution boundary: the portable contract and its per-OS backends.
 //!
 //! # This crate is the sandbox boundary
@@ -56,6 +57,7 @@
 
 pub mod cgroup;
 pub mod contract;
+pub mod execution_control;
 pub mod linux;
 pub mod platform;
 
@@ -68,6 +70,7 @@ pub use contract::{
     IsolationRequirements, NetworkPolicy, Resource, ResourceLimits, SandboxRunner, SandboxSpec,
     SandboxUnavailable, TreeLifetime, Visibility,
 };
+pub use execution_control::{AttemptControl, ProcessScope};
 pub use platform::{
     BWRAP_CREATED_DESTINATIONS, HOST_BACKED_BIND_CANDIDATES, HostCapability, UnsupportedRunner,
     bwrap_created_destinations, host_backed_bind_destinations, host_backend,

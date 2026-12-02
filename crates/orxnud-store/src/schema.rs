@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The Phase 2 schema: tasks, leases, attempts, effects, approvals, events,
 //! schedules and the fire ledger.
 //!
@@ -967,6 +968,90 @@ CREATE UNIQUE INDEX idx_task_proposals_step_attempt
 /// atomically with the lease grant.
 pub(crate) const MIGRATION_CLAIM_GENERATION: &str = r#"
 ALTER TABLE tasks ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// Records the execution-authorization context on each attempt.
+///
+/// `task_attempts` already identified `(task_id, step_no, attempt_no)`, but it did not
+/// say which claim generation actually authorized the dispatch, which proposal (if any)
+/// was executed, or where the authority came from. The task row's current generation is
+/// mutable and is advanced by later claims, so it cannot reconstruct older attempts.
+///
+/// All three columns are nullable: a historical attempt has no reliable value for them,
+/// and writing a guessed generation or proposal would assert evidence that does not exist.
+/// New attempts populate all three at creation, before dispatch becomes possible.
+pub(crate) const MIGRATION_ATTEMPT_EXECUTION_CONTEXT: &str = r#"
+ALTER TABLE task_attempts ADD COLUMN claim_generation INTEGER;
+ALTER TABLE task_attempts ADD COLUMN proposal_id TEXT;
+ALTER TABLE task_attempts ADD COLUMN authorization_source TEXT
+    CHECK (authorization_source IS NULL
+           OR authorization_source IN ('task-claim', 'approved-proposal'));
+"#;
+
+/// Binds an approval to the exact proposal it authorises.
+///
+/// Nullable because historical approvals have no reliable proposal association; a
+/// guessed id would assert evidence that does not exist. New proposal-backed approvals
+/// persist the id and carry a v4 digest that binds it, so two same-content proposals
+/// cannot share one approval.
+pub(crate) const MIGRATION_APPROVAL_PROPOSAL_BINDING: &str = r#"
+ALTER TABLE task_approvals ADD COLUMN proposal_id TEXT;
+"#;
+
+/// Durable accepted-plan obligations and effect adjudications (Package 5).
+///
+/// Obligations are created once, from the accepted task's own step bound, at task
+/// acceptance (enqueue in this build). Historical tasks have no rows and remain
+/// indeterminate; nothing is backfilled as a verified obligation. Adjudications are
+/// append-only and always name one exact effect-record identity.
+pub(crate) const MIGRATION_PLAN_OBLIGATIONS_AND_ADJUDICATIONS: &str = r#"
+CREATE TABLE IF NOT EXISTS task_plan_obligations (
+    task_id        TEXT    NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    step_no        INTEGER NOT NULL,
+    accepted_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (task_id, step_no),
+    CHECK (step_no >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS effect_adjudications (
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    effect_key      TEXT    NOT NULL,
+    task_id         TEXT    NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    step_no         INTEGER,
+    attempt_no      INTEGER NOT NULL,
+    outcome         TEXT    NOT NULL,
+    rationale       TEXT    NOT NULL,
+    operator        TEXT    NOT NULL,
+    evidence_refs   TEXT    NOT NULL,
+    recorded_at_ms  INTEGER NOT NULL,
+    audit_seq       INTEGER,
+    CHECK (outcome IN ('observed','not-performed','unknown')),
+    CHECK (length(rationale) > 0),
+    CHECK (length(operator) > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_effect_adjudications_effect
+    ON effect_adjudications (effect_key, seq);
+"#;
+
+/// Ordinary application code must never rewrite or remove audit history.
+///
+/// The chain detects corruption after the fact, but prevention at the persistence
+/// boundary is stronger. These triggers do not block INSERT, migrations that create
+/// the table, or a privileged operator who can drop triggers and edit the file; they
+/// prevent a normal repository call from changing an existing record.
+pub(crate) const MIGRATION_AUDIT_APPEND_ONLY: &str = r#"
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update
+BEFORE UPDATE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete
+BEFORE DELETE ON audit_log
+BEGIN
+    SELECT RAISE(ABORT, 'audit_log is append-only');
+END;
 "#;
 
 #[cfg(test)]

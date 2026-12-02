@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The production durable task engine.
 //!
 //! # What this is
@@ -662,6 +663,56 @@ impl DurableEngine {
         // Length-prefixed, so ("a", "bc") and ("ab", "c") cannot collide. Without
         // the separator a collision would silently suppress a real side effect.
         format!("{}/{}/{}", id.as_str().len(), id.as_str(), step_key) + &format!("/{attempt_class}")
+    }
+
+    /// Records a D10 adjudication for one exact effect attempt.
+    pub fn adjudicate_effect(
+        &mut self,
+        effect_key: &str,
+        outcome: orxnud_store::task_repo::AdjudicationOutcome,
+        rationale: &str,
+        operator: &str,
+        evidence_refs: &[String],
+        now_ms: i64,
+    ) -> Result<orxnud_store::task_repo::Adjudication, EngineError> {
+        self.repo()
+            .adjudicate_effect(
+                effect_key,
+                outcome,
+                rationale,
+                operator,
+                evidence_refs,
+                now_ms,
+            )
+            .map_err(EngineError::from)
+    }
+
+    /// Adjudications waiting for an audit event to be linked.
+    pub fn pending_adjudication_audits(
+        &self,
+    ) -> Result<Vec<orxnud_store::task_repo::Adjudication>, EngineError> {
+        self.repo_ref()
+            .pending_adjudication_audits()
+            .map_err(EngineError::from)
+    }
+
+    /// Reads one adjudication by sequence.
+    pub fn adjudication(
+        &self,
+        seq: u64,
+    ) -> Result<Option<orxnud_store::task_repo::Adjudication>, EngineError> {
+        self.repo_ref().adjudication(seq).map_err(EngineError::from)
+    }
+
+    /// Links an adjudication to its committed audit event.
+    pub fn attach_adjudication_audit(
+        &mut self,
+        seq: u64,
+        audit_seq: u64,
+    ) -> Result<(), EngineError> {
+        self.repo()
+            .attach_adjudication_audit(seq, audit_seq)
+            .map_err(EngineError::from)
     }
 
     // ---------------------------------------------------------- approvals
@@ -1463,6 +1514,7 @@ mod tests {
             params: "{}".into(),
             issued_at_ms: NOW,
             expires_at_ms: expires,
+            proposal_id: None,
             consumed_at_ms: None,
         }
     }

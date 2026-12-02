@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The deterministic dispatcher: the only route from an authorised intent to an
 //! executed effect.
 //!
@@ -541,6 +542,20 @@ pub trait ExecutionBackend: Send + Sync {
     /// Consulted *before* execution so the dispatcher can refuse early, but the
     /// backend remains the authority: a `true` here does not permit a later `Err`.
     fn can_fulfil(&self, contract: &ExecutionContract) -> bool;
+
+    /// Bind a per-attempt process-control object to the next execution.
+    ///
+    /// The default is a no-op for backends that have no independently controllable
+    /// process scope. A backend that does override this must also clear the control when
+    /// the attempt finishes, so a later execution cannot inherit it.
+    fn prepare_execution_control(
+        &self,
+        _control: std::sync::Arc<orxnud_platform_sandbox::AttemptControl>,
+    ) {
+    }
+
+    /// Drop the per-attempt control after the execution has finished.
+    fn clear_execution_control(&self) {}
 }
 
 /// Maps a backend report onto the existing execution outcome model.

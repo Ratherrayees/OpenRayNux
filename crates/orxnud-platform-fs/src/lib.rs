@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Filesystem adapter: bounded reads, atomic writes, and a rooted jail.
 //!
 //! # This is the only place `cfg(target_os)` may appear
@@ -48,6 +49,7 @@ mod windows;
 
 #[cfg(unix)]
 mod descriptor;
+pub mod instance_lock;
 mod state_root;
 
 pub use state_root::{

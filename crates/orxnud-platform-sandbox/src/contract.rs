@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The portable execution contract: **what** isolation is required, never **how**.
 //!
 //! # Three independent guarantees, deliberately not conflated
@@ -585,6 +586,20 @@ pub trait SandboxRunner: Send + Sync {
     /// Never. A runner that panics would take the daemon with it, and ADR-0009's
     /// whole premise is that a faulty integration cannot do that.
     fn run(&self, spec: &SandboxSpec) -> Result<ExecutionResult, SandboxUnavailable>;
+
+    /// Runs one attempt under a per-attempt control object.
+    ///
+    /// The default ignores the control and calls [`Self::run`]; a runner that supports
+    /// per-attempt ownership overrides this so its cancellation and launch gate are
+    /// scoped to that one attempt. Ignoring the control is safe only because the default
+    /// never reads a shared cancellation state.
+    fn run_with_control(
+        &self,
+        spec: &SandboxSpec,
+        _control: &crate::execution_control::AttemptControl,
+    ) -> Result<ExecutionResult, SandboxUnavailable> {
+        self.run(spec)
+    }
 
     /// Requests cancellation of a running execution.
     ///

@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! The engine: evaluate an action, and produce the only authorisation proof.
 
 use orxnud_audit::{AuditChain, AuditOutcome, OutcomeKind, RecordError};
@@ -473,16 +474,33 @@ impl PolicyEngine {
             // caller: the durable record is the authority on which step is authorised,
             // and a caller-chosen step would let an approval minted for one step be
             // presented as authorisation for another.
-            let recomputed = digest_for(
-                &record.approver,
-                actor,
-                &request.capability,
-                target,
-                params,
-                record.issued_at_ms,
-                record.expires_at_ms,
-                record.step_no,
-            );
+            // A v4 record is proposal-bound: recompute over the exact recorded proposal
+            // id, never over one supplied by the caller. A legacy/standalone v3 record
+            // remains content-bound only. There is no fallback from a failed v4 check to
+            // v3: the version is chosen by the durable record, not by the verifier.
+            let recomputed = match record.proposal_id.as_deref() {
+                Some(id) => crate::digest::digest_for_v4(
+                    &record.approver,
+                    actor,
+                    &request.capability,
+                    target,
+                    params,
+                    record.issued_at_ms,
+                    record.expires_at_ms,
+                    record.step_no,
+                    id,
+                ),
+                None => digest_for(
+                    &record.approver,
+                    actor,
+                    &request.capability,
+                    target,
+                    params,
+                    record.issued_at_ms,
+                    record.expires_at_ms,
+                    record.step_no,
+                ),
+            };
             if recomputed != record.digest {
                 return Ok(Decision::Deny {
                     reason: DenialReason::ApprovalDigestMismatch,
@@ -1039,6 +1057,7 @@ mod tests {
             expires_at_ms: expires,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest: digest_for(
                 actor,
                 actor,
@@ -1375,6 +1394,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest,
         };
         let d = e
@@ -1419,6 +1439,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 2,
+            proposal_id: None,
             digest: digest_for(
                 &human(),
                 &human(),
@@ -1495,6 +1516,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest,
         };
         let d = e
@@ -1538,6 +1560,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest,
         };
         let other = NormalizedParams::canonical("{\"to\":\"bob\"}");
@@ -1582,6 +1605,7 @@ mod tests {
             expires_at_ms: 1_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest,
         };
         let d = e
@@ -1868,6 +1892,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest: digest_for(&ai, &ai, &cap(), Some("alice"), &params(), 900, 2_000, 1),
         };
         let e = engine_with(
@@ -1907,6 +1932,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest: digest_for(
                 &other_human(),
                 &ai,
@@ -1955,6 +1981,7 @@ mod tests {
             expires_at_ms: 2_000,
             risk: RiskClass::High,
             step_no: 1,
+            proposal_id: None,
             digest: digest_for(
                 &human(),
                 &ai,
@@ -1989,5 +2016,60 @@ mod tests {
             Decision::Gate { approver, .. } => assert_eq!(approver.label(), "human"),
             other => panic!("expected a satisfied gate, got {other:?}"),
         }
+    }
+
+    /// A v4 approval travels with a proposal id; dispatch recomputes over that id.
+    #[test]
+    fn a_v4_approval_authorises_only_its_recorded_proposal() {
+        let e = engine_with(
+            high_decl(),
+            low_policy(),
+            BudgetLedger::empty().with_global(100),
+        );
+        let actor = human();
+        let issued = crate::digest::issue_approval(
+            &actor,
+            &actor,
+            &cap(),
+            Some("alice"),
+            &params(),
+            900,
+            2_000,
+            RiskClass::High,
+            1,
+            Some("proposal-one"),
+        );
+        let ok = e
+            .evaluate(
+                &request(DataClass::Personal, DataClass::Personal),
+                &actor,
+                Some("alice"),
+                &params(),
+                Some(&issued),
+                NOW,
+            )
+            .expect("evaluate the matching proposal");
+        assert!(
+            !ok.is_denied(),
+            "the exact proposal must be authorised: {ok:?}"
+        );
+
+        let mut relabelled = issued.clone();
+        relabelled.proposal_id = Some("proposal-two".to_owned());
+        let denied = e
+            .evaluate(
+                &request(DataClass::Personal, DataClass::Personal),
+                &actor,
+                Some("alice"),
+                &params(),
+                Some(&relabelled),
+                NOW,
+            )
+            .expect("evaluate the mismatched proposal");
+        assert_eq!(
+            denied.denial().map(|r| r.code()),
+            Some("approval_digest_mismatch"),
+            "a changed proposal id must fail as a digest mismatch, never fall back to v3: {denied:?}"
+        );
     }
 }

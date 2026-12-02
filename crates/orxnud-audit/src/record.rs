@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! An audit record: the five questions, as data.
 
 use serde::{Deserialize, Serialize};
@@ -115,11 +116,64 @@ pub struct AuditRecord {
     /// treats a legacy record as unsettleable rather than silently ignoring it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settles: Option<u64>,
+    /// Whether the canonical representation uses the v2 detail segment.
+    ///
+    /// Historical records leave this false and hash exactly as they always did. New
+    /// records that carry security-relevant detail opt in so that detail becomes
+    /// hash-covered without rewriting old history.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detail_v2: bool,
+    /// Exact logical step, when the event describes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_no: Option<u32>,
+    /// Exact attempt within the step, when the event describes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_no: Option<u32>,
+    /// Exact claim generation, when the event describes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_generation: Option<i64>,
+    /// Exact proposal identity, when the event describes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    /// Exact per-attempt effect key, when the event describes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_key: Option<String>,
     /// The outcome half of the record.
     pub outcome: AuditOutcome,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl AuditRecord {
+    /// Opt this record into hash-covered outcome detail (v2 canonical format).
+    #[must_use]
+    pub fn with_v2_detail(mut self) -> Self {
+        self.detail_v2 = true;
+        self
+    }
+
+    /// Bind an event to the exact execution identities that were available at its
+    /// creation point. Values are never inferred; `None` stays visibly absent.
+    #[must_use]
+    pub fn with_execution_correlation(
+        mut self,
+        step_no: Option<u32>,
+        attempt_no: Option<u32>,
+        claim_generation: Option<i64>,
+        proposal_id: Option<String>,
+        effect_key: Option<String>,
+    ) -> Self {
+        self.step_no = step_no;
+        self.attempt_no = attempt_no;
+        self.claim_generation = claim_generation;
+        self.proposal_id = proposal_id;
+        self.effect_key = effect_key;
+        self.detail_v2 = true;
+        self
+    }
+
     /// Builds an `Authorised` record. Called by policy **before** dispatch.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -139,6 +193,12 @@ impl AuditRecord {
         Self {
             seq: 0, // assigned by the chain
             authority_root: actor.authority_root().map(ToString::to_string),
+            detail_v2: false,
+            step_no: None,
+            attempt_no: None,
+            claim_generation: None,
+            proposal_id: None,
+            effect_key: None,
             actor,
             capability: capability.into(),
             target,
@@ -271,6 +331,58 @@ impl AuditRecord {
         if let Some(seq) = self.settles {
             s.push_str(&format!("|settles={seq}"));
         }
+        // v2: the outcome detail was previously excluded from the hash. Records that
+        // carry security-relevant detail opt in explicitly, with a length prefix so a
+        // delimiter inside the text cannot shift field boundaries. Historical records
+        // leave the flag false and keep their original bytes.
+        if self.detail_v2 {
+            let detail = match &self.outcome {
+                AuditOutcome::Authorised { .. } => "",
+                AuditOutcome::Finished { detail, .. } => detail.as_deref().unwrap_or(""),
+            };
+            s.push_str("|v2|");
+            s.push_str(&detail.len().to_string());
+            s.push(':');
+            s.push_str(detail);
+            // Exact execution correlation, with length-prefixed strings so a value
+            // containing delimiters cannot shift field boundaries.
+            s.push_str("|corr|");
+            s.push_str(
+                &self
+                    .step_no
+                    .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+            );
+            s.push('|');
+            s.push_str(
+                &self
+                    .attempt_no
+                    .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+            );
+            s.push('|');
+            s.push_str(
+                &self
+                    .claim_generation
+                    .map_or_else(|| "-".to_owned(), |v| v.to_string()),
+            );
+            s.push('|');
+            match self.proposal_id.as_deref() {
+                None => s.push('-'),
+                Some(value) => {
+                    s.push_str(&value.len().to_string());
+                    s.push(':');
+                    s.push_str(value);
+                }
+            }
+            s.push('|');
+            match self.effect_key.as_deref() {
+                None => s.push('-'),
+                Some(value) => {
+                    s.push_str(&value.len().to_string());
+                    s.push(':');
+                    s.push_str(value);
+                }
+            }
+        }
         s.into_bytes()
     }
 }
@@ -319,6 +431,83 @@ mod tests {
             0,
         );
         assert_eq!(sys.authority_root, None);
+    }
+
+    #[test]
+    fn execution_correlation_fields_are_exact_and_distinct_from_sequence() {
+        let event = rec()
+            .with_execution_correlation(
+                Some(4),
+                Some(2),
+                Some(17),
+                Some("p-1".to_owned()),
+                Some("effect-key".to_owned()),
+            )
+            .finished(OutcomeKind::Completed, 2_000, None);
+        assert_eq!(event.step_no, Some(4));
+        assert_eq!(event.attempt_no, Some(2));
+        assert_eq!(event.claim_generation, Some(17));
+        assert_eq!(event.proposal_id.as_deref(), Some("p-1"));
+        assert_eq!(event.effect_key.as_deref(), Some("effect-key"));
+        assert_eq!(event.seq, 0, "chain position is assigned separately");
+        assert_ne!(
+            event.effect_key.as_deref(),
+            Some(event.seq.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn v2_execution_correlation_is_hash_covered() {
+        let base = rec().with_execution_correlation(
+            Some(2),
+            Some(3),
+            Some(9),
+            Some("proposal-1".to_owned()),
+            Some("effect-key".to_owned()),
+        );
+        let mut changed = base.clone();
+        changed.effect_key = Some("other-key".to_owned());
+        assert_ne!(
+            base.canonical_bytes(),
+            changed.canonical_bytes(),
+            "the effect key must be covered by the hash"
+        );
+        let mut changed_step = base.clone();
+        changed_step.step_no = Some(4);
+        assert_ne!(base.canonical_bytes(), changed_step.canonical_bytes());
+
+        let legacy = rec();
+        assert!(
+            !legacy.canonical_bytes().windows(5).any(|w| w == b"|corr|"),
+            "legacy records must keep their original byte format"
+        );
+    }
+
+    #[test]
+    fn v2_detail_is_hash_covered_without_changing_legacy_bytes() {
+        let base = rec().finished(OutcomeKind::Completed, 2_000, Some("alpha".into()));
+        let legacy = base.clone();
+        let mut legacy_changed = legacy.clone();
+        if let AuditOutcome::Finished { detail, .. } = &mut legacy_changed.outcome {
+            *detail = Some("beta".into());
+        }
+        assert_eq!(
+            legacy.canonical_bytes(),
+            legacy_changed.canonical_bytes(),
+            "historical records must keep their original hash input"
+        );
+
+        let v2 = base.clone().with_v2_detail();
+        let mut v2_changed = v2.clone();
+        if let AuditOutcome::Finished { detail, .. } = &mut v2_changed.outcome {
+            *detail = Some("beta".into());
+        }
+        assert_ne!(
+            v2.canonical_bytes(),
+            v2_changed.canonical_bytes(),
+            "v2 detail is security-relevant and must be hash-covered"
+        );
+        assert_ne!(legacy.canonical_bytes(), v2.canonical_bytes());
     }
 
     #[test]

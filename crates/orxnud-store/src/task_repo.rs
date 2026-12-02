@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Task persistence: the SQL, and the transaction boundaries around it.
 //!
 //! # One writer, one transaction per transition
@@ -762,6 +763,11 @@ pub struct ApprovalRow {
     pub expires_at_ms: i64,
     /// When it was consumed, if it has been.
     pub consumed_at_ms: Option<i64>,
+    /// The exact proposal this approval authorises, when it was issued from one.
+    ///
+    /// NULL means a legacy content-bound approval. It must never be read as evidence
+    /// that a particular proposal was approved.
+    pub proposal_id: Option<String>,
 }
 
 impl ApprovalRow {
@@ -1068,6 +1074,9 @@ impl From<rusqlite::Error> for TaskRepoError {
 
 type Taken = (String, String, i64, i64, i64);
 
+/// The durable row behind a claim-authority decision.
+type ClaimAuthorityRow = (String, Option<String>, Option<i64>, i64, u32);
+
 /// Takes the lease, for either entry point.
 ///
 /// `target` of `None` means "whichever task the queue picks"; `Some(id)` means
@@ -1201,15 +1210,31 @@ fn step_no_in(tx: &Transaction<'_>, task_id: &str) -> Result<u32, TaskRepoError>
     Ok((completed as u32).saturating_add(1))
 }
 
-fn commit_claim(
-    tx: Transaction<'_>,
-    id: &str,
-    kind: &str,
+/// The immutable values committed with one execution attempt.
+///
+/// Grouped so the whole claim-authority tuple travels as one value: these fields are
+/// bound together in `task_attempts` by a single transaction, and separating them
+/// into a long positional argument list invites a partial or reordered binding.
+struct ClaimCommit<'a> {
+    id: &'a str,
+    kind: &'a str,
     attempts: i64,
     step_no: u32,
-    worker: &str,
+    worker: &'a str,
+    claim_generation: i64,
     now_ms: i64,
-) -> Result<u32, TaskRepoError> {
+}
+
+fn commit_claim(tx: Transaction<'_>, claim: ClaimCommit<'_>) -> Result<u32, TaskRepoError> {
+    let ClaimCommit {
+        id,
+        kind,
+        attempts,
+        step_no,
+        worker,
+        claim_generation,
+        now_ms,
+    } = claim;
     let task_id = TaskId::new(id);
     let attempt_no = u32::try_from(attempts).unwrap_or(u32::MAX);
 
@@ -1218,9 +1243,19 @@ fn commit_claim(
     faults::maybe_crash(FaultPoint::ClaimAfterTakeBeforeAttempt);
 
     tx.execute(
-        "INSERT INTO task_attempts (task_id, step_no, attempt_no, worker, started_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5);",
-        rusqlite::params![task_id.as_str(), step_no, attempt_no, worker, now_ms],
+        "INSERT INTO task_attempts
+            (task_id, step_no, attempt_no, worker, started_at_ms,
+             claim_generation, proposal_id, authorization_source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7);",
+        rusqlite::params![
+            task_id.as_str(),
+            step_no,
+            attempt_no,
+            worker,
+            now_ms,
+            claim_generation,
+            AuthorizationSource::TaskClaim.as_str(),
+        ],
     )?;
     log(
         &tx,
@@ -1235,6 +1270,87 @@ fn commit_claim(
     )?;
     tx.commit()?;
     Ok(attempt_no)
+}
+
+/// The three D10 adjudication outcomes for one effect attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdjudicationOutcome {
+    /// The operator concludes the specific effect occurred.
+    Observed,
+    /// The operator concludes the specific effect attempt did not occur.
+    NotPerformed,
+    /// The evidence does not establish either conclusion.
+    Unknown,
+}
+
+impl AdjudicationOutcome {
+    /// The persisted spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::NotPerformed => "not-performed",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parses a wire spelling, refusing anything else.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "observed" => Some(Self::Observed),
+            "not-performed" => Some(Self::NotPerformed),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// One durable, append-only operator adjudication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adjudication {
+    /// Chain position of this adjudication.
+    pub seq: u64,
+    /// The exact effect-record identity adjudicated.
+    pub effect_key: String,
+    /// The task the effect belongs to.
+    pub task_id: TaskId,
+    /// The step number, when reliably recorded.
+    pub step_no: Option<u32>,
+    /// The attempt number.
+    pub attempt_no: u32,
+    /// The operator conclusion.
+    pub outcome: AdjudicationOutcome,
+    /// The operator rationale.
+    pub rationale: String,
+    /// The authenticated operator identity.
+    pub operator: String,
+    /// References to evidence the operator inspected.
+    pub evidence_refs: Vec<String>,
+    /// When the adjudication was recorded.
+    pub recorded_at_ms: i64,
+    /// The audit event sequence, when one was appended.
+    pub audit_seq: Option<u64>,
+}
+
+/// The authoritative outcome of an execution-scoped claim renewal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimRenewal {
+    /// The exact claim was renewed in this transaction.
+    Valid,
+    /// Authoritative state proves the exact claim is gone (replaced or revoked).
+    Lost,
+    /// The claim could not be confirmed or refuted. Never a basis for termination.
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimAuthority {
+    Current,
+    Replaced,
+    Revoked,
+    Expired,
+    Missing,
 }
 
 impl<'a> TaskRepository<'a> {
@@ -1326,6 +1442,10 @@ impl<'a> TaskRepository<'a> {
         if is_unique_violation(&n) {
             return Err(TaskRepoError::AlreadyExists(task.id.to_string()));
         }
+        // `max_steps` is an execution bound, not an explicit accepted plan. This build
+        // has no authoritative accepted-step source at enqueue, so no synthetic
+        // obligations are created here. A task with no obligation rows is indeterminate,
+        // never "all obligations fulfilled".
         log(
             &tx,
             Some(&task.id),
@@ -1816,12 +1936,15 @@ impl<'a> TaskRepository<'a> {
 
         let attempt_no = commit_claim(
             tx,
-            &taken_id,
-            &kind,
-            attempts,
-            steps_completed + 1,
-            worker,
-            now_ms,
+            ClaimCommit {
+                id: &taken_id,
+                kind: &kind,
+                attempts,
+                step_no: steps_completed + 1,
+                worker,
+                claim_generation,
+                now_ms,
+            },
         )?;
         let row = self
             .get(&TaskId::new(&taken_id))?
@@ -2148,7 +2271,18 @@ impl<'a> TaskRepository<'a> {
         };
 
         let step_no = step_no_in(&tx, &id)?;
-        let attempt_no = commit_claim(tx, &id, &kind, attempts, step_no, worker, now_ms)?;
+        let attempt_no = commit_claim(
+            tx,
+            ClaimCommit {
+                id: &id,
+                kind: &kind,
+                attempts,
+                step_no,
+                worker,
+                claim_generation,
+                now_ms,
+            },
+        )?;
         let row = self
             .get(&TaskId::new(&id))?
             .ok_or_else(|| TaskRepoError::NotFound(id.clone()))?;
@@ -2253,7 +2387,18 @@ impl<'a> TaskRepository<'a> {
         };
 
         let step_no = step_no_in(&tx, &taken_id)?;
-        let attempt_no = commit_claim(tx, &taken_id, &kind, attempts, step_no, worker, now_ms)?;
+        let attempt_no = commit_claim(
+            tx,
+            ClaimCommit {
+                id: &taken_id,
+                kind: &kind,
+                attempts,
+                step_no,
+                worker,
+                claim_generation,
+                now_ms,
+            },
+        )?;
         let row = self
             .get(&TaskId::new(&taken_id))?
             .ok_or_else(|| TaskRepoError::NotFound(taken_id.clone()))?;
@@ -2617,6 +2762,100 @@ impl<'a> TaskRepository<'a> {
         F: FnOnce() -> i64,
     {
         self.heartbeat_impl(id, worker, claim_generation, lease_ms, now)
+    }
+
+    /// Renews one exact execution claim, fenced by the original immutable context.
+    ///
+    /// A zero-row update is *not* treated as proof of ownership loss on its own: the
+    /// claim is re-read authoritatively and only a replacement or revocation of the
+    /// exact `(worker, attempt, generation)` becomes [`ClaimRenewal::Lost`]. A busy
+    /// database, an I/O error, or an expired-but-unreplaced lease is `Uncertain`, so a
+    /// temporary failure can never trigger process termination.
+    pub fn renew_claim_exact(
+        &mut self,
+        task_id: &TaskId,
+        worker: &str,
+        claim_generation: i64,
+        attempt_no: u32,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> ClaimRenewal {
+        let tx = match self.tx() {
+            Ok(tx) => tx,
+            Err(_) => return ClaimRenewal::Uncertain,
+        };
+        let changed = tx.execute(
+            "UPDATE tasks
+                SET lease_expires_at_ms = ?6, updated_at_ms = ?5
+              WHERE id = ?1
+                AND state = 'running'
+                AND lease_holder = ?2
+                AND attempts = ?3
+                AND claim_generation = ?4
+                AND lease_expires_at_ms IS NOT NULL
+                AND lease_expires_at_ms > ?5;",
+            rusqlite::params![
+                task_id.as_str(),
+                worker,
+                attempt_no,
+                claim_generation,
+                now_ms,
+                now_ms.saturating_add(lease_ms),
+            ],
+        );
+        let changed = match changed {
+            Ok(n) => n,
+            Err(_) => return ClaimRenewal::Uncertain,
+        };
+        if changed == 1 {
+            return match tx.commit() {
+                Ok(()) => ClaimRenewal::Valid,
+                Err(_) => ClaimRenewal::Uncertain,
+            };
+        }
+        // A zero-row conditional update is ambiguous until the authoritative row says
+        // what changed. Commit the read view, then inspect it with a fresh read.
+        let _ = tx.commit();
+        match self.claim_authority(task_id, worker, claim_generation, attempt_no, now_ms) {
+            Ok(ClaimAuthority::Replaced) | Ok(ClaimAuthority::Revoked) => ClaimRenewal::Lost,
+            Ok(ClaimAuthority::Current) | Ok(ClaimAuthority::Expired) => ClaimRenewal::Uncertain,
+            Ok(ClaimAuthority::Missing) | Err(_) => ClaimRenewal::Uncertain,
+        }
+    }
+
+    fn claim_authority(
+        &self,
+        task_id: &TaskId,
+        worker: &str,
+        claim_generation: i64,
+        attempt_no: u32,
+        now_ms: i64,
+    ) -> Result<ClaimAuthority, TaskRepoError> {
+        let row: Option<ClaimAuthorityRow> = self
+            .conn
+            .query_row(
+                "SELECT state, lease_holder, lease_expires_at_ms, claim_generation, attempts
+                   FROM tasks WHERE id = ?1;",
+                rusqlite::params![task_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((state, holder, expires, generation, attempts)) = row else {
+            return Ok(ClaimAuthority::Missing);
+        };
+        if holder.as_deref() != Some(worker)
+            || generation != claim_generation
+            || attempts != attempt_no
+        {
+            return Ok(ClaimAuthority::Replaced);
+        }
+        if state != TaskState::Running.as_wire_str() {
+            return Ok(ClaimAuthority::Revoked);
+        }
+        if expires.is_none_or(|e| e <= now_ms) {
+            return Ok(ClaimAuthority::Expired);
+        }
+        Ok(ClaimAuthority::Current)
     }
 
     fn heartbeat_impl<F>(
@@ -3289,40 +3528,57 @@ impl<'a> TaskRepository<'a> {
     ) -> Result<ExecutionClaim, TaskRepoError> {
         let tx = self.tx()?;
 
-        let proposal: Option<(String, String, u32, u32)> = tx
+        // Read the whole proposal inside the transaction. The old code read four fields
+        // here and re-read the row after commit to build `ExecutionClaim`; that second read
+        // could fail after the authorization was already spent, leaving the caller unable
+        // to tell whether execution had begun. Constructing the value from this read makes
+        // the commit the only point of no return.
+        let proposal: Option<ProposalRow> = tx
             .query_row(
-                "SELECT task_id, status, attempt_no, step_no
+                "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
+                        proposer, authority_root, created_at_ms, status, decided_at_ms
                    FROM task_proposals WHERE proposal_id = ?1;",
                 rusqlite::params![proposal_id],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get::<_, i64>(2)? as u32,
-                        r.get::<_, i64>(3)? as u32,
-                    ))
+                    Ok(ProposalRow {
+                        proposal_id: r.get(0)?,
+                        task_id: TaskId::new(r.get::<_, String>(1)?.as_str()),
+                        attempt_no: r.get::<_, i64>(2)? as u32,
+                        step_no: r.get::<_, i64>(3)? as u32,
+                        capability: r.get(4)?,
+                        target: r.get(5)?,
+                        params: r.get(6)?,
+                        proposer_json: r.get(7)?,
+                        authority_root: r.get(8)?,
+                        created_at_ms: r.get(9)?,
+                        status: r.get(10)?,
+                        decided_at_ms: r.get(11)?,
+                    })
                 },
             )
             .optional()?;
-        let Some((task_id, status, attempt, step_no)) = proposal else {
+        let Some(proposal) = proposal else {
             return Err(TaskRepoError::NoSuchProposal(proposal_id.to_owned()));
         };
-        if status != "approved" {
+        if proposal.status != "approved" {
             return Err(TaskRepoError::ProposalNotInState {
                 id: proposal_id.to_owned(),
-                status,
+                status: proposal.status.clone(),
                 expected: "approved",
             });
         }
 
-        let task = TaskId::new(task_id.as_str());
+        let task = proposal.task_id.clone();
+        let task_id = task.clone();
+        let attempt = proposal.attempt_no;
+        let step_no = proposal.step_no;
         let from: String = tx.query_row(
             "SELECT state FROM tasks WHERE id = ?1;",
             rusqlite::params![task_id.as_str()],
             |r| r.get(0),
         )?;
         let state = TaskState::from_wire_str(&from)
-            .ok_or_else(|| unknown_state(task_id.clone(), from.clone()))?;
+            .ok_or_else(|| unknown_state(task_id.to_string(), from.clone()))?;
         if state != TaskState::WaitingForUser {
             return Err(TaskRepoError::ProposalNotInState {
                 id: proposal_id.to_owned(),
@@ -3335,11 +3591,15 @@ impl<'a> TaskRepository<'a> {
         // every other conditional mutation in this file, so "no row" cannot read as
         // "spent successfully" -- which is the failure this whole operation exists to
         // prevent.
+        // A proposal-bound (v4) approval can only spend itself on that exact proposal.
+        // A legacy row has no proposal id and keeps its content-bound semantics; it is
+        // never promoted to an exact binding by this fence.
         let consumed = tx.execute(
             "UPDATE task_approvals SET consumed_at_ms = ?4
               WHERE task_id = ?1 AND step_no = ?2 AND attempt_no = ?3
-                AND consumed_at_ms IS NULL;",
-            rusqlite::params![task_id.as_str(), step_no, attempt, now_ms],
+                AND consumed_at_ms IS NULL
+                AND (proposal_id IS NULL OR proposal_id = ?5);",
+            rusqlite::params![task_id.as_str(), step_no, attempt, now_ms, proposal_id,],
         )?;
         if consumed == 0 {
             return Err(TaskRepoError::NotFound(format!(
@@ -3374,6 +3634,32 @@ impl<'a> TaskRepository<'a> {
             });
         };
 
+        // Bind the attempt that the earlier claim created to the exact proposal and the
+        // generation that authorizes *this* dispatch. Both the claim and the approval
+        // were taken under an earlier generation, so leaving the attempt unbound would
+        // make the dispatch unattributable. The row-count fence means an attempt that is
+        // missing or claimed by a different worker refuses the whole transaction: approval
+        // consumption and the generation change roll back with it.
+        let bound = tx.execute(
+            "UPDATE task_attempts
+                SET claim_generation = ?1, proposal_id = ?2, authorization_source = ?3
+              WHERE task_id = ?4 AND step_no = ?5 AND attempt_no = ?6 AND worker = ?7;",
+            rusqlite::params![
+                claim_generation,
+                proposal_id,
+                AuthorizationSource::ApprovedProposal.as_str(),
+                task_id.as_str(),
+                step_no,
+                attempt,
+                worker,
+            ],
+        )?;
+        if bound == 0 {
+            return Err(TaskRepoError::NotFound(format!(
+                "{task_id} step {step_no} attempt {attempt} has no attempt record to bind to proposal {proposal_id}"
+            )));
+        }
+
         log(
             &tx,
             Some(&task),
@@ -3386,9 +3672,6 @@ impl<'a> TaskRepository<'a> {
             Some(proposal_id),
         )?;
         tx.commit()?;
-        let proposal = self
-            .proposal_by_id(proposal_id)?
-            .ok_or_else(|| TaskRepoError::NoSuchProposal(proposal_id.to_owned()))?;
         Ok(ExecutionClaim {
             proposal,
             claim_generation,
@@ -4275,8 +4558,8 @@ impl<'a> TaskRepository<'a> {
             let changed = tx.execute(
                 "INSERT INTO task_approvals
                     (task_id, attempt_no, step_no, digest, capability, target, params,
-                     issued_at_ms, expires_at_ms, consumed_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL);",
+                     issued_at_ms, expires_at_ms, consumed_at_ms, proposal_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10);",
                 rusqlite::params![
                     approval.task_id.as_str(),
                     approval.attempt_no,
@@ -4287,6 +4570,7 @@ impl<'a> TaskRepository<'a> {
                     approval.params,
                     approval.issued_at_ms,
                     approval.expires_at_ms,
+                    approval.proposal_id,
                 ],
             )?;
             // A concurrent insert for the same attempt can only have appeared between the
@@ -4345,7 +4629,8 @@ impl<'a> TaskRepository<'a> {
                     params         = ?7,
                     issued_at_ms   = ?8,
                     expires_at_ms  = ?9,
-                    consumed_at_ms = NULL
+                    consumed_at_ms = NULL,
+                    proposal_id    = ?11
               WHERE task_id = ?1 AND step_no = ?2 AND attempt_no = ?3
                 AND consumed_at_ms IS NULL
                 AND expires_at_ms <= ?10;",
@@ -4360,6 +4645,7 @@ impl<'a> TaskRepository<'a> {
                 approval.issued_at_ms,
                 approval.expires_at_ms,
                 now_ms,
+                approval.proposal_id,
             ],
         )?;
         if replaced == 0 {
@@ -4398,7 +4684,7 @@ impl<'a> TaskRepository<'a> {
             .conn
             .query_row(
                 "SELECT task_id, attempt_no, hex(digest), step_no, capability, target, params,
-                        issued_at_ms, expires_at_ms, consumed_at_ms
+                        issued_at_ms, expires_at_ms, consumed_at_ms, proposal_id
                    FROM task_approvals
                   WHERE task_id = ?1 AND step_no = ?2 AND attempt_no = ?3;",
                 rusqlite::params![task_id.as_str(), step_no, attempt_no],
@@ -4549,10 +4835,21 @@ impl<'a> TaskRepository<'a> {
     pub fn attempts_for(&self, task_id: &TaskId) -> Result<Vec<TaskAttemptRow>, TaskRepoError> {
         let mut stmt = self.conn.prepare(
             "SELECT task_id, step_no, attempt_no, worker, started_at_ms, finished_at_ms,
-                    outcome, error
+                    outcome, error, claim_generation, proposal_id, authorization_source
                FROM task_attempts WHERE task_id = ?1 ORDER BY step_no, attempt_no;",
         )?;
         let rows = stmt.query_map([task_id.as_str()], |r| {
+            let source: Option<String> = r.get(10)?;
+            let authorization_source = match source.as_deref() {
+                None => None,
+                Some(raw) => Some(AuthorizationSource::parse(raw).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        10,
+                        rusqlite::types::Type::Text,
+                        format!("unrecognised authorization source: {raw}").into(),
+                    )
+                })?),
+            };
             Ok(TaskAttemptRow {
                 task_id: TaskId::new(r.get::<_, String>(0)?),
                 step_no: r.get(1)?,
@@ -4562,6 +4859,9 @@ impl<'a> TaskRepository<'a> {
                 finished_at_ms: r.get(5)?,
                 outcome: r.get(6)?,
                 error: r.get(7)?,
+                claim_generation: r.get(8)?,
+                proposal_id: r.get(9)?,
+                authorization_source,
             })
         })?;
         let mut out = Vec::new();
@@ -4569,6 +4869,329 @@ impl<'a> TaskRepository<'a> {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Records the accepted-plan obligations for a newly accepted task.
+    ///
+    /// In this build task acceptance is enqueue, and the accepted plan's stable step bound
+    /// is `max_steps`. Historical tasks have no rows and are indeterminate; nothing is
+    /// inferred or backfilled.
+    pub fn record_accepted_plan_obligations(
+        &mut self,
+        task_id: &TaskId,
+        max_steps: u32,
+        now_ms: i64,
+    ) -> Result<(), TaskRepoError> {
+        let tx = self.tx()?;
+        for step in 1..=max_steps {
+            tx.execute(
+                "INSERT INTO task_plan_obligations (task_id, step_no, accepted_at_ms)
+                 VALUES (?1, ?2, ?3);",
+                rusqlite::params![task_id.as_str(), step, now_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether this task still has an unresolved effect on any step or attempt.
+    ///
+    /// This deliberately does not filter by the task's current step or attempt: an older
+    /// unresolved effect remains unresolved even after a newer attempt exists.
+    #[must_use]
+    pub fn has_unresolved_effects(&self, task_id: &TaskId) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM task_effects
+                                  WHERE task_id = ?1
+                                    AND status NOT IN ('not-performed','observed'));",
+                rusqlite::params![task_id.as_str()],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Steps whose accepted-plan obligation is not fulfilled by durable effect evidence.
+    ///
+    /// A legacy task without an accepted-plan snapshot returns an empty list: its
+    /// obligations are indeterminate, and this method never fabricates them.
+    pub fn unfulfilled_obligations(&self, task_id: &TaskId) -> Result<Vec<u32>, TaskRepoError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.step_no FROM task_plan_obligations o
+              WHERE o.task_id = ?1
+                AND NOT EXISTS (SELECT 1 FROM task_effects e
+                                 WHERE e.task_id = o.task_id
+                                   AND e.step_no = o.step_no
+                                   AND e.status = 'observed'
+                                   AND e.resolved_at_ms IS NOT NULL)
+              ORDER BY o.step_no;",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![task_id.as_str()], |r| r.get::<_, u32>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(TaskRepoError::from)
+    }
+
+    /// Records one D10 adjudication about an exact effect attempt.
+    ///
+    /// The outcome, rationale, operator identity and evidence references are persisted in
+    /// an append-only table in the same immediate transaction as the effect transition.
+    /// `operator` must come from the daemon's trusted authentication context; this method
+    /// never derives identity from request data.
+    pub fn adjudicate_effect(
+        &mut self,
+        effect_key: &str,
+        outcome: AdjudicationOutcome,
+        rationale: &str,
+        operator: &str,
+        evidence_refs: &[String],
+        now_ms: i64,
+    ) -> Result<Adjudication, TaskRepoError> {
+        if rationale.trim().is_empty() || operator.trim().is_empty() {
+            return Err(TaskRepoError::NotFound(
+                "an adjudication requires a non-empty rationale and operator".to_owned(),
+            ));
+        }
+        if evidence_refs.iter().any(|r| r.trim().is_empty()) {
+            return Err(TaskRepoError::NotFound(
+                "an evidence reference must be non-empty".to_owned(),
+            ));
+        }
+        let refs_json = serde_json::to_string(evidence_refs).map_err(|e| {
+            TaskRepoError::Corrupt(Box::new(CorruptRowDetail {
+                id: effect_key.to_owned(),
+                reason: format!("evidence references are not serialisable: {e}"),
+            }))
+        })?;
+        let tx = self.tx()?;
+        let target: Option<(String, u32, Option<u32>, String)> = tx
+            .query_row(
+                "SELECT task_id, attempt_no, step_no, status
+                   FROM task_effects WHERE idempotency_key = ?1;",
+                rusqlite::params![effect_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((task_id, attempt_no, step_no, status)) = target else {
+            return Err(TaskRepoError::NotFound(format!(
+                "no effect with id {effect_key}"
+            )));
+        };
+        if status == "pending" && outcome == AdjudicationOutcome::Unknown {
+            // An unresolved effect stays unresolved, but an explicit Unknown conclusion
+            // is still a recorded adjudication. It must not silently become resolved.
+        }
+        let changed = tx.execute(
+            "UPDATE task_effects SET status = ?2, resolved_at_ms = ?3
+              WHERE idempotency_key = ?1;",
+            rusqlite::params![effect_key, outcome.as_str(), now_ms],
+        )?;
+        if changed != 1 {
+            return Err(TaskRepoError::Corrupt(Box::new(CorruptRowDetail {
+                id: effect_key.to_owned(),
+                reason: format!("adjudication matched {changed} effect rows"),
+            })));
+        }
+        tx.execute(
+            "INSERT INTO effect_adjudications
+                (effect_key, task_id, step_no, attempt_no, outcome, rationale, operator,
+                 evidence_refs, recorded_at_ms, audit_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL);",
+            rusqlite::params![
+                effect_key,
+                task_id,
+                step_no,
+                attempt_no,
+                outcome.as_str(),
+                rationale,
+                operator,
+                refs_json,
+                now_ms,
+            ],
+        )?;
+        let seq = tx.last_insert_rowid() as u64;
+        tx.commit()?;
+        Ok(Adjudication {
+            seq,
+            effect_key: effect_key.to_owned(),
+            task_id: TaskId::new(&task_id),
+            step_no,
+            attempt_no,
+            outcome,
+            rationale: rationale.to_owned(),
+            operator: operator.to_owned(),
+            evidence_refs: evidence_refs.to_vec(),
+            recorded_at_ms: now_ms,
+            audit_seq: None,
+        })
+    }
+
+    /// Whether this task has any authoritative accepted-plan obligation rows.
+    ///
+    /// `false` means indeterminate, not "no obligations required".
+    #[must_use]
+    pub fn plan_obligations_known(&self, task_id: &TaskId) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM task_plan_obligations WHERE task_id = ?1);",
+                rusqlite::params![task_id.as_str()],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
+    /// Effect keys whose settlement is not established, regardless of idempotency.
+    pub fn unsettled_effect_keys(&self, task_id: &TaskId) -> Result<Vec<String>, TaskRepoError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT idempotency_key FROM task_effects
+              WHERE task_id = ?1 AND status NOT IN ('not-performed','observed')
+              ORDER BY idempotency_key;",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![task_id.as_str()], |r| {
+            r.get::<_, String>(0)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(TaskRepoError::from)
+    }
+
+    /// Adjudications whose required audit event has not been linked yet.
+    pub fn pending_adjudication_audits(&self) -> Result<Vec<Adjudication>, TaskRepoError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, effect_key, task_id, step_no, attempt_no, outcome, rationale,
+                    operator, evidence_refs, recorded_at_ms, audit_seq
+               FROM effect_adjudications WHERE audit_seq IS NULL ORDER BY seq;",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let outcome = AdjudicationOutcome::parse(&r.get::<_, String>(5)?)
+                .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
+            let refs: Vec<String> = serde_json::from_str(&r.get::<_, String>(8)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            Ok(Adjudication {
+                seq: r.get::<_, i64>(0)? as u64,
+                effect_key: r.get(1)?,
+                task_id: TaskId::new(&r.get::<_, String>(2)?),
+                step_no: r.get(3)?,
+                attempt_no: r.get(4)?,
+                outcome,
+                rationale: r.get(6)?,
+                operator: r.get(7)?,
+                evidence_refs: refs,
+                recorded_at_ms: r.get(9)?,
+                audit_seq: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(TaskRepoError::from)
+    }
+
+    /// Attaches an audit sequence to an already recorded adjudication.
+    pub fn attach_adjudication_audit(
+        &mut self,
+        seq: u64,
+        audit_seq: u64,
+    ) -> Result<(), TaskRepoError> {
+        let tx = self.tx()?;
+        let changed = tx.execute(
+            "UPDATE effect_adjudications SET audit_seq = ?2 WHERE seq = ?1 AND audit_seq IS NULL;",
+            rusqlite::params![seq as i64, audit_seq as i64],
+        )?;
+        if changed != 1 {
+            return Err(TaskRepoError::NotFound(format!("adjudication {seq}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads one adjudication by its sequence.
+    pub fn adjudication(&self, seq: u64) -> Result<Option<Adjudication>, TaskRepoError> {
+        self.conn
+            .query_row(
+                "SELECT seq, effect_key, task_id, step_no, attempt_no, outcome, rationale,
+                        operator, evidence_refs, recorded_at_ms, audit_seq
+                   FROM effect_adjudications WHERE seq = ?1;",
+                rusqlite::params![seq as i64],
+                |r| {
+                    let outcome = AdjudicationOutcome::parse(&r.get::<_, String>(5)?)
+                        .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
+                    let refs: Vec<String> = serde_json::from_str(&r.get::<_, String>(8)?)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    Ok(Adjudication {
+                        seq: r.get::<_, i64>(0)? as u64,
+                        effect_key: r.get(1)?,
+                        task_id: TaskId::new(&r.get::<_, String>(2)?),
+                        step_no: r.get(3)?,
+                        attempt_no: r.get(4)?,
+                        outcome,
+                        rationale: r.get(6)?,
+                        operator: r.get(7)?,
+                        evidence_refs: refs,
+                        recorded_at_ms: r.get(9)?,
+                        audit_seq: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                    })
+                },
+            )
+            .optional()
+            .map_err(TaskRepoError::from)
+    }
+
+    /// Looks up an already committed attempt by its execution context.
+    ///
+    /// Read-only by design: an ambiguous commit response can be investigated without
+    /// consuming an approval again, creating another attempt, or dispatching anything.
+    /// More than one matching row is ambiguous and is reported as corrupt rather than
+    /// silently choosing one.
+    pub fn attempt_for_execution(
+        &self,
+        task_id: &TaskId,
+        proposal_id: &str,
+        worker: &str,
+        claim_generation: i64,
+    ) -> Result<Option<TaskAttemptRow>, TaskRepoError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT task_id, step_no, attempt_no, worker, started_at_ms, finished_at_ms,
+                    outcome, error, claim_generation, proposal_id, authorization_source
+               FROM task_attempts
+              WHERE task_id = ?1 AND proposal_id = ?2 AND worker = ?3
+                AND claim_generation = ?4;",
+        )?;
+        let mut rows = stmt.query_map(
+            rusqlite::params![task_id.as_str(), proposal_id, worker, claim_generation],
+            |r| {
+                let source: Option<String> = r.get(10)?;
+                let authorization_source = match source.as_deref() {
+                    None => None,
+                    Some(raw) => Some(AuthorizationSource::parse(raw).ok_or_else(|| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            10,
+                            rusqlite::types::Type::Text,
+                            format!("unrecognised authorization source: {raw}").into(),
+                        )
+                    })?),
+                };
+                Ok(TaskAttemptRow {
+                    task_id: TaskId::new(r.get::<_, String>(0)?),
+                    step_no: r.get(1)?,
+                    attempt_no: r.get(2)?,
+                    worker: r.get(3)?,
+                    started_at_ms: r.get(4)?,
+                    finished_at_ms: r.get(5)?,
+                    outcome: r.get(6)?,
+                    error: r.get(7)?,
+                    claim_generation: r.get(8)?,
+                    proposal_id: r.get(9)?,
+                    authorization_source,
+                })
+            },
+        )?;
+        let first = rows.next().transpose()?;
+        if first.is_some() && rows.next().transpose()?.is_some() {
+            return Err(TaskRepoError::Corrupt(Box::new(CorruptRowDetail {
+                id: task_id.to_string(),
+                reason: format!(
+                    "more than one attempt for proposal {proposal_id} under generation {claim_generation}"
+                ),
+            })));
+        }
+        Ok(first)
     }
 }
 
@@ -4652,6 +5275,48 @@ pub struct TaskAttemptRow {
     pub outcome: Option<String>,
     /// Why, if it failed.
     pub error: Option<String>,
+    /// The claim generation that authorized this attempt's dispatch, when recorded.
+    ///
+    /// Historical attempts may lack it; they are indeterminate, not generation zero.
+    pub claim_generation: Option<i64>,
+    /// The proposal executed by this attempt, when the execution came from a proposal.
+    pub proposal_id: Option<String>,
+    /// Where the execution authority came from, when recorded.
+    pub authorization_source: Option<AuthorizationSource>,
+}
+
+/// Where an attempt's authority to execute came from.
+///
+/// This is not a grant or a role. It records which existing execution path produced the
+/// attempt, so a historical attempt cannot be mistaken for one authorized by a different
+/// mechanism.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationSource {
+    /// A claim taken directly by a worker (`take_lease` / `claim_next_step`).
+    TaskClaim,
+    /// An approved proposal executed through `execute_proposal`.
+    ApprovedProposal,
+}
+
+impl AuthorizationSource {
+    /// The persisted spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TaskClaim => "task-claim",
+            Self::ApprovedProposal => "approved-proposal",
+        }
+    }
+
+    /// Parses the persisted spelling, refusing unrecognised values.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "task-claim" => Some(Self::TaskClaim),
+            "approved-proposal" => Some(Self::ApprovedProposal),
+            _ => None,
+        }
+    }
 }
 
 /// How a side effect turned out.
@@ -4780,7 +5445,7 @@ fn decode_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskEvent> {
     let from_raw: Option<String> = r.get(4)?;
     let to_raw: Option<String> = r.get(5)?;
     Ok(TaskEvent {
-        seq: r.get(0)?,
+        seq: r.get::<_, i64>(0)?,
         task_id: task_raw.map(TaskId::new),
         at_ms: r.get(2)?,
         kind: r.get(3)?,
@@ -4808,6 +5473,7 @@ fn decode_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
         issued_at_ms: r.get(7)?,
         expires_at_ms: r.get(8)?,
         consumed_at_ms: r.get(9)?,
+        proposal_id: r.get(10)?,
     })
 }
 
@@ -4879,8 +5545,8 @@ fn insert_approval(
     let result = tx.execute(
         "INSERT INTO task_approvals
             (task_id, attempt_no, step_no, digest, capability, target, params,
-             issued_at_ms, expires_at_ms, consumed_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL);",
+             issued_at_ms, expires_at_ms, consumed_at_ms, proposal_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10);",
         rusqlite::params![
             approval.task_id.as_str(),
             approval.attempt_no,
@@ -4891,6 +5557,7 @@ fn insert_approval(
             approval.params,
             approval.issued_at_ms,
             approval.expires_at_ms,
+            approval.proposal_id,
         ],
     );
     match result {
@@ -6634,6 +7301,7 @@ mod tests {
             params: "{\"a\":1}".into(),
             issued_at_ms: NOW,
             expires_at_ms: expires,
+            proposal_id: None,
             consumed_at_ms: None,
         }
     }
@@ -6662,6 +7330,7 @@ mod tests {
         /// An approval whose digest is `tag`, so a replacement is visible as a new digest.
         fn with_digest(tag: &str, expires: i64) -> ApprovalRow {
             ApprovalRow {
+                proposal_id: None,
                 digest_hex: tag.repeat(32),
                 expires_at_ms: expires,
                 ..approval("t", 1, expires)
@@ -7272,6 +7941,7 @@ mod tests {
                 params: "{}".to_owned(),
                 issued_at_ms: NOW,
                 expires_at_ms: NOW + 60_000,
+                proposal_id: None,
                 consumed_at_ms: None,
             })
             .expect_err("must be refused");
@@ -7321,6 +7991,285 @@ mod tests {
                 "{label} must produce a typed refusal, got {err:?}"
             );
         }
+    }
+
+    // --------------------------------------------- Package 1: attempt identity
+
+    /// A task-claim attempt records the generation that granted it and no proposal.
+    #[test]
+    fn a_task_claim_attempt_records_its_execution_context() {
+        let mut c = mem();
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+            panic!("expected a claim");
+        };
+        let attempts = repo.attempts_for(&tid("t")).expect("attempts");
+        assert_eq!(attempts.len(), 1, "one claim, one attempt record");
+        let attempt = &attempts[0];
+        assert_eq!(attempt.claim_generation, Some(cl.claim_generation));
+        assert_eq!(attempt.proposal_id, None, "no proposal was involved");
+        assert_eq!(
+            attempt.authorization_source,
+            Some(AuthorizationSource::TaskClaim)
+        );
+        assert_eq!(attempt.worker, "w");
+        assert_eq!(attempt.attempt_no, cl.attempt_no);
+    }
+
+    /// The approved path binds the already-claimed attempt to the exact proposal and
+    /// the generation that authorizes dispatch, and the read-only lookup finds it.
+    #[test]
+    fn approved_execution_binds_the_attempt_to_the_proposal_and_generation() {
+        let mut c = mem();
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+            panic!("expected a claim");
+        };
+        let ap = ApprovalRow {
+            attempt_no: cl.attempt_no,
+            ..approval("t", cl.attempt_no, NOW + LEASE)
+        };
+        repo.record_approval(&ap).expect("record approval");
+        repo.propose_action(
+            "p1",
+            &tid("t"),
+            "w",
+            cl.claim_generation,
+            "cap",
+            Some("a.txt"),
+            "{}",
+            "{}",
+            None,
+            1,
+            NOW,
+        )
+        .expect("propose");
+        repo.decide_proposal("p1", "approved", NOW)
+            .expect("approve");
+
+        let began = repo
+            .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+            .expect("begin execution");
+        let attempts = repo.attempts_for(&tid("t")).expect("attempts");
+        assert_eq!(
+            attempts.len(),
+            1,
+            "binding must not create a second attempt"
+        );
+        let attempt = &attempts[0];
+        assert_eq!(attempt.claim_generation, Some(began.claim_generation));
+        assert_eq!(attempt.proposal_id.as_deref(), Some("p1"));
+        assert_eq!(
+            attempt.authorization_source,
+            Some(AuthorizationSource::ApprovedProposal)
+        );
+        assert_eq!(attempt.worker, "w");
+
+        let found = repo
+            .attempt_for_execution(&tid("t"), "p1", "w", began.claim_generation)
+            .expect("lookup")
+            .expect("attempt found");
+        assert_eq!(found.attempt_no, attempt.attempt_no);
+        assert!(
+            repo.attempt_for_execution(&tid("t"), "p1", "w", began.claim_generation + 1)
+                .expect("lookup")
+                .is_none()
+        );
+    }
+
+    /// A missing attempt row is a refusal inside the transaction: approval consumption
+    /// and the generation change roll back with it, leaving nothing authoritative.
+    #[test]
+    fn an_unbindable_attempt_rolls_back_approval_and_generation() {
+        let mut c = mem();
+        let (claim_generation, attempt_no) = {
+            let mut repo = TaskRepository::new(&mut c);
+            insert(&mut repo, "t", TaskKind::Workflow);
+            let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                panic!("expected a claim");
+            };
+            (cl.claim_generation, cl.attempt_no)
+        };
+        // Remove the attempt the claim created. The approved path must not fabricate one
+        // after the fact, and must not leave the claim authoritative.
+        c.execute("DELETE FROM task_attempts WHERE task_id = 't';", [])
+            .expect("remove attempt");
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            let ap = ApprovalRow {
+                attempt_no,
+                ..approval("t", attempt_no, NOW + LEASE)
+            };
+            repo.record_approval(&ap).expect("record approval");
+            repo.propose_action(
+                "p1",
+                &tid("t"),
+                "w",
+                claim_generation,
+                "cap",
+                Some("a.txt"),
+                "{}",
+                "{}",
+                None,
+                1,
+                NOW,
+            )
+            .expect("propose");
+            repo.decide_proposal("p1", "approved", NOW)
+                .expect("approve");
+            let err = repo
+                .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+                .expect_err("an unbindable attempt must refuse");
+            assert!(
+                matches!(err, TaskRepoError::NotFound(_)),
+                "expected a typed not-found refusal, got {err:?}"
+            );
+        }
+        let generation: i64 = c
+            .query_row(
+                "SELECT claim_generation FROM tasks WHERE id = 't';",
+                [],
+                |r| r.get(0),
+            )
+            .expect("generation");
+        assert_eq!(
+            generation, claim_generation,
+            "the generation change must roll back"
+        );
+        // The approval is still present and unconsumed.
+        let repo = TaskRepository::new(&mut c);
+        let ap = repo
+            .approval_for_attempt(&tid("t"), 1, 1)
+            .expect("read approval")
+            .expect("approval still present");
+        assert!(ap.consumed_at_ms.is_none(), "consumption must roll back");
+        assert!(
+            repo.attempts_for(&tid("t")).expect("attempts").is_empty(),
+            "no partial attempt may remain"
+        );
+    }
+
+    /// A second begin request cannot spend the same approval again or add an attempt.
+    #[test]
+    fn a_second_begin_request_cannot_create_another_success() {
+        let mut c = mem();
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+            panic!("expected a claim");
+        };
+        let ap = ApprovalRow {
+            attempt_no: cl.attempt_no,
+            ..approval("t", cl.attempt_no, NOW + LEASE)
+        };
+        repo.record_approval(&ap).expect("record approval");
+        repo.propose_action(
+            "p1",
+            &tid("t"),
+            "w",
+            cl.claim_generation,
+            "cap",
+            None,
+            "{}",
+            "{}",
+            None,
+            1,
+            NOW,
+        )
+        .expect("propose");
+        repo.decide_proposal("p1", "approved", NOW)
+            .expect("approve");
+        let _ = repo
+            .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+            .expect("first begin");
+        assert!(
+            repo.begin_execution_spending_approval("p1", "w", NOW, LEASE)
+                .is_err(),
+            "the task is no longer waiting, so a repeat must refuse"
+        );
+        assert_eq!(
+            repo.attempts_for(&tid("t")).expect("attempts").len(),
+            1,
+            "no second attempt"
+        );
+    }
+
+    /// Package 2. A newly recorded approval persists its exact proposal, and a stored
+    /// proposal id that does not match the executing proposal refuses consumption.
+    #[test]
+    fn an_approval_is_bound_to_its_stored_proposal_at_consumption() {
+        let mut c = mem();
+        let claim_generation;
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            insert(&mut repo, "t", TaskKind::Workflow);
+            let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                panic!("expected a claim");
+            };
+            claim_generation = cl.claim_generation;
+            let ap = ApprovalRow {
+                attempt_no: cl.attempt_no,
+                proposal_id: Some("p1".to_owned()),
+                ..approval("t", cl.attempt_no, NOW + LEASE)
+            };
+            repo.record_approval(&ap).expect("record approval");
+            repo.propose_action(
+                "p1",
+                &tid("t"),
+                "w",
+                cl.claim_generation,
+                "cap",
+                None,
+                "{}",
+                "{}",
+                None,
+                1,
+                NOW,
+            )
+            .expect("propose");
+            repo.decide_proposal("p1", "approved", NOW)
+                .expect("approve");
+        }
+        {
+            let repo = TaskRepository::new_readonly(&c);
+            let ap = repo
+                .approval_for_attempt(&tid("t"), 1, 1)
+                .expect("read")
+                .expect("present");
+            assert_eq!(ap.proposal_id.as_deref(), Some("p1"));
+        }
+        // Tamper the stored binding: the approval must not spend on a different proposal.
+        c.execute(
+            "UPDATE task_approvals SET proposal_id = 'p2' WHERE task_id = 't';",
+            [],
+        )
+        .expect("tamper stored binding");
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            let err = repo
+                .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+                .expect_err("a proposal mismatch must refuse");
+            assert!(
+                matches!(err, TaskRepoError::NotFound(_)),
+                "expected a typed refusal, got {err:?}"
+            );
+        }
+        let generation: i64 = c
+            .query_row(
+                "SELECT claim_generation FROM tasks WHERE id = 't';",
+                [],
+                |r| r.get(0),
+            )
+            .expect("generation");
+        assert_eq!(generation, claim_generation, "no partial claim transition");
+        let repo = TaskRepository::new(&mut c);
+        let ap = repo
+            .approval_for_attempt(&tid("t"), 1, 1)
+            .expect("read")
+            .expect("present");
+        assert!(ap.consumed_at_ms.is_none(), "approval was not consumed");
     }
 }
 /// Stage 3b: the repository side of bounded linear composition.
@@ -7643,6 +8592,7 @@ mod composition_tests {
             params: "{}".into(),
             issued_at_ms: NOW,
             expires_at_ms: NOW + 60_000,
+            proposal_id: None,
             consumed_at_ms: None,
         })
         .expect("record");
@@ -7873,6 +8823,7 @@ mod composition_tests {
             params: "{}".into(),
             issued_at_ms: NOW,
             expires_at_ms: NOW + 60_000,
+            proposal_id: None,
             consumed_at_ms: None,
         });
         assert!(
@@ -9659,6 +10610,7 @@ mod next_step_claim_tests {
                 params: "{}".into(),
                 issued_at_ms: NOW,
                 expires_at_ms: NOW + LEASE,
+                proposal_id: None,
                 consumed_at_ms: None,
             })
             .expect("approval");
@@ -9747,6 +10699,7 @@ mod next_step_claim_tests {
                 params: "{}".into(),
                 issued_at_ms: NOW,
                 expires_at_ms: NOW + LEASE,
+                proposal_id: None,
                 consumed_at_ms: None,
             })
             .expect("record approval 1");
@@ -9822,6 +10775,7 @@ mod next_step_claim_tests {
                 params: "{}".into(),
                 issued_at_ms: NOW,
                 expires_at_ms: NOW + LEASE,
+                proposal_id: None,
                 consumed_at_ms: None,
             })
             .expect("record approval 2");
@@ -9865,6 +10819,362 @@ mod next_step_claim_tests {
                 .expect("consume step 2's"),
             "step 2's approval must not have been consumed by step 1's"
         );
+    }
+
+    // ------------------------------------------ Package 4: exact claim renewal
+
+    #[test]
+    fn an_exact_claim_renews_only_under_its_original_context() {
+        let mut c = mem();
+        let mut repo = TaskRepository::new(&mut c);
+        repo.insert(&NewTask::new(tid("t"), TaskKind::Workflow, NOW), NOW)
+            .expect("insert");
+        let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+            panic!("expected a claim");
+        };
+        assert_eq!(
+            repo.renew_claim_exact(
+                &tid("t"),
+                "w",
+                cl.claim_generation,
+                cl.attempt_no,
+                NOW + 1,
+                LEASE
+            ),
+            ClaimRenewal::Valid
+        );
+        // A different worker can never renew this generation.
+        assert_eq!(
+            repo.renew_claim_exact(
+                &tid("t"),
+                "other",
+                cl.claim_generation,
+                cl.attempt_no,
+                NOW + 2,
+                LEASE
+            ),
+            ClaimRenewal::Lost,
+            "the authoritative row shows the original worker was replaced"
+        );
+        // The original context is still current, so its renewal remains valid.
+        assert_eq!(
+            repo.renew_claim_exact(
+                &tid("t"),
+                "w",
+                cl.claim_generation,
+                cl.attempt_no,
+                NOW + 3,
+                LEASE
+            ),
+            ClaimRenewal::Valid
+        );
+    }
+
+    #[test]
+    fn a_replaced_generation_is_authoritative_loss() {
+        let mut c = mem();
+        let cl = {
+            let mut repo = TaskRepository::new(&mut c);
+            repo.insert(&NewTask::new(tid("t"), TaskKind::Workflow, NOW), NOW)
+                .expect("insert");
+            let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                panic!("expected a claim");
+            };
+            cl
+        };
+        c.execute(
+            "UPDATE tasks SET claim_generation = claim_generation + 1 WHERE id = 't';",
+            [],
+        )
+        .expect("simulate a newer claim");
+        let mut repo = TaskRepository::new(&mut c);
+        assert_eq!(
+            repo.renew_claim_exact(
+                &tid("t"),
+                "w",
+                cl.claim_generation,
+                cl.attempt_no,
+                NOW + 1,
+                LEASE
+            ),
+            ClaimRenewal::Lost
+        );
+    }
+
+    #[test]
+    fn an_expired_but_unreplaced_lease_is_uncertain_not_loss() {
+        let mut c = mem();
+        let cl = {
+            let mut repo = TaskRepository::new(&mut c);
+            repo.insert(&NewTask::new(tid("t"), TaskKind::Workflow, NOW), NOW)
+                .expect("insert");
+            let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                panic!("expected a claim");
+            };
+            cl
+        };
+        c.execute(
+            "UPDATE tasks SET lease_expires_at_ms = ?1 WHERE id = 't';",
+            rusqlite::params![NOW - 1],
+        )
+        .expect("expire the lease without replacing the owner");
+        let mut repo = TaskRepository::new(&mut c);
+        assert_eq!(
+            repo.renew_claim_exact(
+                &tid("t"),
+                "w",
+                cl.claim_generation,
+                cl.attempt_no,
+                NOW,
+                LEASE
+            ),
+            ClaimRenewal::Uncertain,
+            "an expired lease alone is not proof of ownership loss"
+        );
+    }
+
+    // -------------------------------------------- Package 5: obligations/adjudication
+
+    #[test]
+    fn a_failed_adjudication_transaction_leaves_no_partial_delivery() {
+        let mut c = mem();
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            repo.insert(&NewTask::new(tid("failed"), TaskKind::Workflow, NOW), NOW)
+                .expect("insert");
+            let outcome = repo.claim("w", NOW, LEASE).expect("claim");
+            let generation = match outcome {
+                ClaimOutcome::Claimed(cl) => cl.claim_generation,
+                other => panic!("expected claim: {other:?}"),
+            };
+            repo.reserve_effect(
+                "failed-e",
+                &tid("failed"),
+                "w",
+                generation,
+                1,
+                1,
+                "cap",
+                false,
+                NOW,
+            )
+            .expect("reserve");
+        }
+        // Force the adjudication insert to fail after the status update in the same
+        // transaction by removing its target table.
+        c.execute("DROP TABLE effect_adjudications;", [])
+            .expect("drop");
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            assert!(
+                repo.adjudicate_effect(
+                    "failed-e",
+                    AdjudicationOutcome::Unknown,
+                    "rationale",
+                    "operator-1",
+                    &[],
+                    NOW + 1,
+                )
+                .is_err(),
+                "the transaction must fail"
+            );
+        }
+        let status: String = c
+            .query_row(
+                "SELECT status FROM task_effects WHERE idempotency_key = 'failed-e';",
+                [],
+                |r| r.get(0),
+            )
+            .expect("effect row");
+        assert_eq!(status, "pending", "the effect status update must roll back");
+    }
+
+    #[test]
+    fn max_steps_does_not_fabricate_accepted_obligations() {
+        let mut c = mem();
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            let mut task = NewTask::new(tid("planned"), TaskKind::Workflow, NOW);
+            task.max_steps = 3;
+            repo.insert(&task, NOW).expect("insert");
+        }
+        let repo = TaskRepository::new_readonly(&c);
+        assert!(
+            !repo.plan_obligations_known(&tid("planned")),
+            "max_steps is an execution bound, not an authoritative accepted plan"
+        );
+        assert!(
+            repo.unfulfilled_obligations(&tid("planned"))
+                .expect("obligations")
+                .is_empty(),
+            "no fabricated obligations"
+        );
+    }
+
+    #[test]
+    fn idempotent_pending_and_unknown_effects_are_unsettled() {
+        let mut c = mem();
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            repo.insert(&NewTask::new(tid("idem"), TaskKind::Workflow, NOW), NOW)
+                .expect("insert");
+            let outcome = repo.claim("w", NOW, LEASE).expect("claim");
+            let generation = match outcome {
+                ClaimOutcome::Claimed(cl) => cl.claim_generation,
+                other => panic!("expected claim: {other:?}"),
+            };
+            repo.reserve_effect(
+                "i-pending",
+                &tid("idem"),
+                "w",
+                generation,
+                1,
+                1,
+                "cap",
+                true,
+                NOW,
+            )
+            .expect("reserve pending");
+            repo.reserve_effect(
+                "i-unknown",
+                &tid("idem"),
+                "w",
+                generation,
+                1,
+                2,
+                "cap",
+                true,
+                NOW,
+            )
+            .expect("reserve unknown");
+            repo.resolve_effect("i-unknown", EffectStatus::Unknown, None, NOW + 1)
+                .expect("resolve unknown");
+        }
+        let repo = TaskRepository::new_readonly(&c);
+        assert!(repo.has_unresolved_effects(&tid("idem")));
+        let keys = repo.unsettled_effect_keys(&tid("idem")).expect("keys");
+        assert_eq!(keys, vec!["i-pending".to_owned(), "i-unknown".to_owned()]);
+    }
+
+    #[test]
+    fn an_unresolved_earlier_effect_blocks_even_after_a_later_step() {
+        let mut c = mem();
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            let mut task = NewTask::new(tid("t"), TaskKind::Workflow, NOW);
+            task.max_steps = 2;
+            repo.insert(&task, NOW).expect("insert");
+            let outcome = repo.claim("w", NOW, LEASE).expect("claim");
+            let generation = match outcome {
+                ClaimOutcome::Claimed(cl) => cl.claim_generation,
+                other => panic!("expected claim: {other:?}"),
+            };
+            repo.reserve_effect(
+                "old-unknown",
+                &tid("t"),
+                "w",
+                generation,
+                1,
+                1,
+                "cap",
+                false,
+                NOW,
+            )
+            .expect("reserve old effect");
+            repo.resolve_effect("old-unknown", EffectStatus::Unknown, None, NOW + 1)
+                .expect("resolve old effect as unknown");
+        }
+        {
+            let repo = TaskRepository::new(&mut c);
+            assert!(
+                repo.has_unresolved_effects(&tid("t")),
+                "an earlier unknown effect must remain unresolved"
+            );
+        }
+        // Complete step 1 through the direct transition used by recovery tests.
+        c.execute(
+            "UPDATE tasks SET steps_completed = 1, state = 'awaiting-next-step' WHERE id = 't';",
+            [],
+        )
+        .expect("advance step");
+        let repo = TaskRepository::new_readonly(&c);
+        assert!(
+            repo.has_unresolved_effects(&tid("t")),
+            "a later step cannot hide an earlier unresolved effect"
+        );
+    }
+
+    #[test]
+    fn adjudication_targets_one_exact_effect_and_preserves_history() {
+        let mut c = mem();
+        let evidence = vec!["audit:42".to_owned(), "file:a.txt".to_owned()];
+        {
+            let mut repo = TaskRepository::new(&mut c);
+            repo.insert(&NewTask::new(tid("adj"), TaskKind::Workflow, NOW), NOW)
+                .expect("insert");
+            let outcome = repo.claim("w", NOW, LEASE).expect("claim");
+            let generation = match outcome {
+                ClaimOutcome::Claimed(cl) => cl.claim_generation,
+                other => panic!("expected claim: {other:?}"),
+            };
+            repo.reserve_effect("e-1", &tid("adj"), "w", generation, 1, 1, "cap", false, NOW)
+                .expect("reserve");
+            let first = repo
+                .adjudicate_effect(
+                    "e-1",
+                    AdjudicationOutcome::Unknown,
+                    "no conclusive evidence",
+                    "operator-1",
+                    &evidence,
+                    NOW + 1,
+                )
+                .expect("first adjudication");
+            assert_eq!(first.outcome, AdjudicationOutcome::Unknown);
+            assert_eq!(first.evidence_refs, evidence);
+            let second = repo
+                .adjudicate_effect(
+                    "e-1",
+                    AdjudicationOutcome::Observed,
+                    "reviewed audit entry 42",
+                    "operator-1",
+                    &evidence,
+                    NOW + 2,
+                )
+                .expect("second adjudication");
+            assert!(second.seq > first.seq, "adjudications are append-only");
+            assert_eq!(
+                repo.adjudication(first.seq)
+                    .expect("read first")
+                    .unwrap()
+                    .outcome,
+                AdjudicationOutcome::Unknown,
+                "the earlier decision remains preserved"
+            );
+            assert!(
+                repo.adjudicate_effect(
+                    "missing",
+                    AdjudicationOutcome::Observed,
+                    "rationale",
+                    "operator-1",
+                    &[],
+                    NOW,
+                )
+                .is_err(),
+                "an unknown target must be rejected"
+            );
+            assert!(
+                repo.adjudicate_effect(
+                    "e-1",
+                    AdjudicationOutcome::Observed,
+                    "   ",
+                    "operator-1",
+                    &[],
+                    NOW,
+                )
+                .is_err(),
+                "an empty rationale must be rejected"
+            );
+        }
     }
 
     fn row_of_id(c: &Connection, id: &str) -> (String, i64, i64, i64, Option<String>, Option<i64>) {

@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! Stage 4c: handing an approved, verified observation to the next proposal.
 //!
 //! # The gap this closes
@@ -990,6 +991,12 @@ impl DisclosureRecord {
             // `unresolved_authorisations`' settled set. That is why no separate
             // "settles nothing" flag is needed.
             settles: None,
+            detail_v2: false,
+            step_no: None,
+            attempt_no: None,
+            claim_generation: None,
+            proposal_id: None,
+            effect_key: None,
             outcome: AuditOutcome::Finished {
                 kind: OutcomeKind::Completed,
                 at_ms: self.at_ms,

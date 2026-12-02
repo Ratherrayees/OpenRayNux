@@ -1,3 +1,4 @@
+// Modified by OpenRayNux contributors.
 //! V-97: one execution identity, one proposal, one approval.
 //!
 //! # The defect this file exists to prevent
@@ -241,6 +242,7 @@ fn the_two_unique_keys_produce_two_different_refusals() {
             params: "{}".to_owned(),
             issued_at_ms: NOW + 2,
             expires_at_ms: NOW + 200_000,
+            proposal_id: None,
             consumed_at_ms: None,
         })
         .expect("record approval");
@@ -500,6 +502,7 @@ fn one_identity_cannot_hold_two_proposals_for_an_approval_to_choose_between() {
             params: "{}".to_owned(),
             issued_at_ms: NOW + 2,
             expires_at_ms: NOW + 200_000,
+            proposal_id: None,
             consumed_at_ms: None,
         })
         .expect("record approval");
