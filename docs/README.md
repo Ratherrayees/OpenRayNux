@@ -1,3 +1,4 @@
+<!-- Modified by OpenRayNux contributors. -->
 # OpenRayNux — Documentation Index
 
 Status: **Stages 1–4c delivered. Both 4c wirings are in production: the continuation loop
@@ -453,6 +454,8 @@ directory.
 | **13** | [Phase 1 Contract](13-phase-1-contract.md) | **Historical.** The agreement Phase 1 was measured against. |
 | **14** | [Phase 2 Contract & Delivery Record](14-phase-2-contract.md) | **Historical.** Durability, the engine, measured `synchronous = FULL`. |
 | **15** | [Phase 4a Record](15-phase-4a-record.md) | **Historical.** The verified execution boundary, including the V-45 measurement correction. |
+| **19** | [Owner Decision Register](19-owner-decisions.md) | Final owner selections for v0.5.0 and future v1.0.0 scope and governance (`OD-*` IDs), with historical aliases and mandatory engineering invariants kept separate. |
+| **20** | [Remediation Register](20-remediation-register.md) | Canonical index of `REM-001`…`REM-023`, with evidence provenance, classification provenance and current v1.0.0 applicability. |
 | **sources.md** | [Sources](sources.md) | Version claims with URLs and access dates. |
 
 ## The decisions at a glance
@@ -473,6 +476,8 @@ directory.
 | Determinism | **Model proposes; engine disposes** | [0012](09-decisions.md#adr-0012) |
 | Authority | **`CapabilityInvocation` is not deserialisable** | [0034](09-decisions.md#adr-0034) |
 | Tier-1 execution | **PID namespace + `PDEATHSIG`**, and what it does not do | [0035](09-decisions.md#adr-0035) |
+| Release target | **Current: v0.5.0 Linux MVP / Early Access**; v1.0.0 is a future, more complete cross-platform target | [OD-025](19-owner-decisions.md) |
+| License | **Apache License 2.0** for OpenRayNux code and distributed archives; third-party dependency licenses and attributions are collected in `THIRD-PARTY-LICENSES` | [OD-026](19-owner-decisions.md) |
 | Tree lifetime | **The PID namespace is load-bearing; `cgroup.kill` is a backstop** | [0036](09-decisions.md#adr-0036) |
 | Approvals | **An approval names its approver**, and the digest binds them | [0037](09-decisions.md#adr-0037) |
 | Proposals | **Durable before approved**; a lease never grants authority | [0038](09-decisions.md#adr-0038) |
@@ -491,6 +496,7 @@ The full table of all 58 primary ADRs is in [09-decisions.md](09-decisions.md).
 |----|----------|--------|
 | 🔴 [Q-OPEN-01](10-open-questions.md) | **Telegram ToS §1.5** — legal review | **Open, deliberately not blocking.** No messaging code exists; the boundary it would protect is enforced at the read layer instead. |
 | 🟡 [Q-OPEN-21](10-open-questions.md) | Do TS6 and `--tsgo` diagnostics agree? | Open; a frontend deliverable, and there is no frontend yet |
+| 🟡 [Q-OPEN-22](10-open-questions.md) | v1.0.0 specification for retention, notifications, configuration and observability | Technical specification question; D4 scope already selected |
 | 🟡 [Q-OPEN-05](10-open-questions.md) | Model cost ceiling: per-provider or per-user? | Open — one provider ships, so the question is not yet forced |
 | ✅ [Q-OPEN-17](10-open-questions.md) | Is `synchronous = FULL` affordable? | **RESOLVED** — ~2.3 ms/commit. [V-30](12-verification-register.md) |
 

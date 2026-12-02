@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "orxnu-tui"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "crossterm",
  "orxnuctl",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "orxnuctl"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "orxnud-domain",
  "orxnud-platform-ipc",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-audit"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "orxnud-domain",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-capability"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "orxnud-audit",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-config"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "orxnud-domain",
  "proptest",
@@ -1753,9 +1753,10 @@ dependencies = [
 
 [[package]]
 name = "orxnud-daemon"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
+ "libc",
  "orxnud-audit",
  "orxnud-capability",
  "orxnud-config",
@@ -1788,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-domain"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1800,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-obs"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "orxnud-domain",
  "proptest",
@@ -1810,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-platform-fs"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "orxnud-domain",
@@ -1823,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-platform-ipc"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -1832,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-platform-notify"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "orxnud-domain",
  "proptest",
@@ -1842,14 +1843,14 @@ dependencies = [
 
 [[package]]
 name = "orxnud-platform-sandbox"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "orxnud-platform-secrets"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "keyring",
  "orxnud-domain",
@@ -1861,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-policy"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "orxnud-audit",
@@ -1875,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-protocol"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "orxnud-domain",
  "proptest",
@@ -1886,7 +1887,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-store"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "libsqlite3-sys",
  "orxnud-domain",
@@ -1900,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "orxnud-task"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "croner",
