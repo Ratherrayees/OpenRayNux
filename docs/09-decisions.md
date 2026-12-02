@@ -1,3 +1,4 @@
+<!-- Modified by OpenRayNux contributors. -->
 # 09 — Architecture Decision Records
 
 Status: **Draft v0.4** · Adopted 2026-09-30 · index and metadata reconciled
@@ -1931,6 +1932,25 @@ cause of a Windows port that is really a rewrite. **Linux-only CI with a
 
 **Revisit conditions.** Revisit the CI breadth if Windows build times dominate
 the pipeline; consider a tiered schedule (per-PR vs nightly) for mature crates.
+
+> **AMENDED 2026-11-27 — v1.0.0 release scope (owner decision D1 / OD-001).**
+> The owner selected **Linux only for official v1.0.0 support**. This supersedes
+> the Windows first-class commitment **for the first release only**. The original
+> Context, Problem, Decision, Why, Trade-offs and Consequences above are preserved
+> as the historical record and are not rewritten. Official first-release support
+> does not authorize deleting Windows code, crates, tests or CI support, and
+> future Windows support remains possible. Windows-specific remediation is out of
+> v1.0.0 scope (see `docs/19-owner-decisions.md` OD-001 and
+> `docs/20-remediation-register.md` REM-003).
+
+> **AMENDED 2026-12-02 — release strategy (owner decision D12 / OD-025).**
+> The current Linux MVP is released as **v0.5.0 Linux MVP / Early Access**, not as
+> v1.0.0. This supersedes only the version-specific platform assumption above:
+> future v1.0.0 is intended to support Linux and Windows, and Windows must be
+> genuinely implemented and qualified before it is called supported. The original
+> ADR and the 2026-11-27 amendment are preserved; Windows code continues to be
+> preserved and no Windows implementation is part of v0.5.0. See
+> `docs/19-owner-decisions.md` OD-025.
 
 ---
 

@@ -1,3 +1,4 @@
+<!-- Modified by OpenRayNux contributors. -->
 # 12 — Verification Register & Freshness Policy
 
 Status: **Draft v0.5** · Adopted 2026-09-30 · last full reconciliation **2026-10-10**
@@ -561,8 +562,11 @@ and this row is not evidence of containment.** **There is also no user-reachable
 the exception:** the configuration key and environment variable that were briefly added have
 been removed, and the one remaining route (a flag used by suites that spawn the real binary) is
 compiled out of release builds. Granting it therefore requires a source-level decision, which is
-*not* the plan's bounded owner approval — that mechanism does not exist, and the open owner
-decision is recorded in this register (V-67, R-1).
+*not* the plan's bounded owner approval — that mechanism does not exist. The owner decision is
+**already recorded** in ADR-0055's owner-decision block (`docs/09-decisions.md:5822-5828`):
+**keep credential-bearing Tier-1 capabilities prohibited**, authorize no generic credential
+channel, and keep S-02's default refusal, F-10 and R-1 in force. This sentence records that
+decision; it does not close V-67 or R-1, and it does not mark REM-001 resolved.
 
 **Evidence.** `a_fully_approved_write_is_refused_by_default_and_writes_nothing` drives propose →
 **real human approval** → execute against a daemon in the shipped default posture and asserts

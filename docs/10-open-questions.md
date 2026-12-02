@@ -1,3 +1,4 @@
+<!-- Modified by OpenRayNux contributors. -->
 # 10 — Open Questions
 
 Status: **Draft v0.4** · Reconciled **2026-10-09** against `HEAD` (`c5934970`).
@@ -446,6 +447,17 @@ system *present* that to a user who may not remember the context?
 > **Still open (this question):** how a user is *shown* it and what the three
 > choices do. The state exists; the affordance does not.
 
+> **Reconciled 2026-11-27 — owner scope answered (D10 / OD-011); engineering
+> specification still open.** The owner selected **minimal evidence-backed
+> operator adjudication**. Permitted recorded conclusions are `Observed`,
+> `Not performed` and `Unknown`; each requires an operator rationale and an audit
+> record, and `Unknown` must remain `Unknown` unless sufficient evidence supports
+> another conclusion. This answers the owner-facing scope question without
+> implying implementation: the adjudication affordance, its typed representation
+> and its audit format remain a technical specification under
+> `docs/20-remediation-register.md` REM-004. The backend/user-facing split above
+> and its evidence constraints are preserved.
+
 **Interim position.** The task record shows the exact action that may have
 succeeded, with the target, parameters, and timestamp, and offers three explicit
 choices: *assume it succeeded and continue* · *retry* · *verify externally first*.
@@ -520,6 +532,30 @@ divergence as a bug to understand, not noise to suppress.
 
 **What settles it.** A Phase 6 comparison run. **Owner:** implementer.
 **Blocks:** nothing; it is a Phase 6 deliverable.
+
+---
+
+## Q-OPEN-22 — v1.0.0 specification for retention, notifications, configuration and observability 🟡
+
+**Status.** TECHNICAL SPECIFICATION question. **Not** an unresolved owner scope decision: the owner selected all four capabilities in D4 / OD-005 of the Owner Decision Register (`docs/19-owner-decisions.md`) on 2026-11-27. Q-OPEN-19 is a separate accessibility/observation question and is unchanged.
+
+> **Reconciled 2026-12-02.** Under OD-025 / D12 the current release is v0.5.0 Linux
+> MVP / Early Access. This question concerns the future v1.0.0 target and is not a
+> mandatory v0.5.0 release gate; the owner selections above remain unchanged.
+
+**Question.** What exactly must each of the four selected operational capabilities do for v1.0.0, and what evidence proves it?
+
+**A. Retention.** Define cleanup eligibility and schedule. Audit records (`audit_log`), spent approvals (`spent_approvals`) and unresolved effect rows must be explicitly protected; current state is retention strings only at `crates/orxnud-store/src/region.rs:147-205`. Do not invent retention periods.
+
+**B. Notifications.** Distinguish notification creation from actual delivery. Specify transports, delivery evidence, retry behaviour, failures and user-visible status. `NullNotifier` (`crates/orxnud-platform-notify/src/lib.rs:60-70`) has no daemon production caller; its existence does not establish delivery.
+
+**C. Configuration.** Distinguish values that are stored or parsed from settings that actually affect daemon behaviour. `LayeredConfig` is held at `crates/orxnud-daemon/src/lib.rs:972-983` but is not consumed for behaviour. Specify supported values, defaults, validation and failure behaviour.
+
+**D. Observability.** Distinguish local tracing/logging from external telemetry transport. `TracingPlan::default` sets `otlp_enabled: false` (`crates/orxnud-obs/src/lib.rs:243, 254`) with a feature gate at `:301`. Specify which capabilities are necessary in v1.0.0; do not imply external OTLP export is enabled.
+
+**What settles it.** Four separately verifiable acceptance criteria, one per capability, with source-level evidence. These need not form one tightly coupled implementation package.
+
+**Related.** D4 / OD-005; REM-011 and REM-016 in `docs/20-remediation-register.md`.
 
 ## Appendix A — Questions explicitly *not* asked (and why)
 
