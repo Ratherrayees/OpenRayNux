@@ -126,11 +126,11 @@ pub struct AttemptControl {
     child_gate: Mutex<ChildGate>,
     /// Narrow test seam: makes the next process-scope registration fail so the
     /// registration-failure cleanup path can be exercised with a real child.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fail_next_registration: AtomicBool,
     /// Narrow test seam: holds the child gate closed even when the runner requests
     /// release, so a test can observe the pre-release state deterministically.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     hold_release: AtomicBool,
 }
 
@@ -143,9 +143,9 @@ impl AttemptControl {
             gate: std::sync::Arc::new(Gate::default()),
             scope: Mutex::new(None),
             child_gate: Mutex::new(ChildGate::default()),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             fail_next_registration: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             hold_release: AtomicBool::new(false),
         }
     }
@@ -201,7 +201,7 @@ impl AttemptControl {
         if gate.cancelled || self.cancel.load(Ordering::SeqCst) {
             return false;
         }
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if self.hold_release.load(Ordering::SeqCst) {
             // The runner believes it released, but the child stays gated. A test uses
             // `permit_child_release_for_test` to finish the handshake.
@@ -242,7 +242,7 @@ impl AttemptControl {
     /// Returns `false` when no scope was registered. The caller must then abort the
     /// launch without releasing the child-side gate.
     pub(crate) fn register_scope(&self, scope: ProcessScope) -> bool {
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         if self.fail_next_registration.swap(false, Ordering::SeqCst) {
             return false;
         }
@@ -251,19 +251,19 @@ impl AttemptControl {
     }
 
     /// Force the next registration to fail. Test-only seam, not present in production.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn fail_next_registration_for_test(&self) {
         self.fail_next_registration.store(true, Ordering::SeqCst);
     }
 
     /// Hold the child gate closed after the runner requests release. Test-only.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn hold_child_release_for_test(&self) {
         self.hold_release.store(true, Ordering::SeqCst);
     }
 
     /// Finish a held release by creating the gate file. Test-only.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn permit_child_release_for_test(&self) {
         self.hold_release.store(false, Ordering::SeqCst);
         let gate = self.child_gate.lock().expect("child gate poisoned");
@@ -412,6 +412,7 @@ impl OwnedProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::Arc;
 
     #[test]
@@ -488,6 +489,7 @@ mod tests {
         assert!(control.scope().is_none());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_owned_process_cannot_signal_after_it_is_reaped() {
         let raw = std::process::Command::new("/bin/sh")
@@ -506,6 +508,7 @@ mod tests {
         assert!(!scope.is_still_this_process());
     }
 
+    #[cfg(unix)]
     #[test]
     fn concurrent_termination_and_reap_remain_safe() {
         let raw = std::process::Command::new("/bin/sh")
