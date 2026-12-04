@@ -123,17 +123,11 @@ pub const MAX_CREDENTIAL_BYTES: usize = 4096;
 /// into a terminal, a log or a CI transcript through us. Redacting the whole message is
 /// the blunt version and is right here: a user whose platform store is broken needs a
 /// working keyring, not a precise diagnosis of it.
-fn redact_store_error(error: &dyn std::fmt::Display) -> String {
-    let rendered = error.to_string();
-    let lower = rendered.to_ascii_lowercase();
-    if ["bearer", "sk-", "api_key", "apikey", "token=", "password"]
-        .iter()
-        .any(|needle| lower.contains(needle))
-    {
-        "<redacted: the store's own error may have contained the credential>".to_owned()
-    } else {
-        rendered
-    }
+fn redact_store_error(_error: &dyn std::fmt::Display) -> String {
+    // Structural isolation, not prefix recognition: a store error is never printed,
+    // whatever it contains. The operator learns that the store refused the action;
+    // the precise backend text belongs in a keyring diagnostic, not a terminal or CI log.
+    "<redacted: the store's own diagnostic may contain credential material>".to_owned()
 }
 
 /// Runs the command.
@@ -182,6 +176,7 @@ pub fn run<S: SecretsContract>(command: &CredentialCommand, secrets: &S) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orxnud_domain::platform::SecretLookup;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -220,6 +215,57 @@ mod tests {
                 err.contains("stdin"),
                 "the refusal must say where the value does belong: {err}"
             );
+        }
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("store failed: {0}")]
+    struct LeakyError(String);
+
+    struct LeakyStore(&'static str);
+
+    impl SecretsContract for LeakyStore {
+        type Error = LeakyError;
+
+        fn get(&self, _r: &SecretRef) -> Result<SecretLookup, Self::Error> {
+            Err(LeakyError(self.0.to_owned()))
+        }
+        fn set(&self, _r: &SecretRef, _v: &str) -> Result<(), Self::Error> {
+            Err(LeakyError(self.0.to_owned()))
+        }
+        fn delete(&self, _r: &SecretRef) -> Result<(), Self::Error> {
+            Err(LeakyError(self.0.to_owned()))
+        }
+        fn is_available(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn credential_store_errors_never_quote_unknown_secret_shapes() {
+        const SENTINELS: [&str; 4] = [
+            "gsk_SYNTHETIC-SENTINEL-DO-NOT-USE",
+            "sk-SYNTHETIC-SENTINEL-DO-NOT-USE",
+            "ghp_SYNTHETIC-SENTINEL-DO-NOT-USE",
+            "unmarked-synthetic-sentinel-do-not-use",
+        ];
+        for sentinel in SENTINELS {
+            let store = LeakyStore(sentinel);
+            for command in [
+                CredentialCommand::Set,
+                CredentialCommand::Delete,
+                CredentialCommand::Status,
+            ] {
+                let rendered = match run(&command, &store) {
+                    Ok(value) => value,
+                    Err(error) => error,
+                };
+                assert!(
+                    !rendered.contains("SYNTHETIC-SENTINEL")
+                        && !rendered.contains("unmarked-synthetic"),
+                    "credential CLI output exposed the sentinel"
+                );
+            }
         }
     }
 

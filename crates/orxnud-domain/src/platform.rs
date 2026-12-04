@@ -508,7 +508,7 @@ pub trait FilesystemIdentity: FilesystemPrivacy {
 }
 
 /// Outcome of a secret lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SecretLookup {
     /// Found. The value is wrapped so it can be zeroed on drop.
     Found(zeroize::Zeroizing<String>),
@@ -517,6 +517,22 @@ pub enum SecretLookup {
     Absent,
     /// The store is unavailable on this host.
     Unavailable(String),
+}
+
+/// Redacting `Debug` for a value-bearing lookup.
+///
+/// `Zeroizing<String>` derives `Debug`: it zeroes memory on drop, but its formatter prints
+/// the inner string. A derived `Debug` here would therefore put a credential into any log
+/// line that prints a lookup. The backend diagnostic in `Unavailable` is treated the same
+/// way: a store error can quote the value it failed on, so only its category is safe.
+impl std::fmt::Debug for SecretLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Found(_) => f.write_str("Found(<redacted>)"),
+            Self::Absent => f.write_str("Absent"),
+            Self::Unavailable(_) => f.write_str("Unavailable(<redacted: store diagnostic>)"),
+        }
+    }
 }
 
 /// A notification the product would like to show.
@@ -650,6 +666,24 @@ mod tests {
         // store need different user-facing messages, and conflating them is
         // how users end up debugging the wrong thing.
         assert_ne!(SecretLookup::Absent, SecretLookup::Unavailable("x".into()));
+    }
+
+    #[test]
+    fn secret_lookup_debug_never_renders_the_value() {
+        const GROQ_SENTINEL: &str = "gsk_SYNTHETIC-SENTINEL-DO-NOT-USE";
+        let rendered = format!(
+            "{:?}",
+            SecretLookup::Found(zeroize::Zeroizing::new(GROQ_SENTINEL.to_owned()))
+        );
+        assert!(
+            !rendered.contains("gsk_SYNTHETIC"),
+            "SecretLookup Debug exposed the secret"
+        );
+        let unavailable = format!("{:?}", SecretLookup::Unavailable(GROQ_SENTINEL.to_owned()));
+        assert!(
+            !unavailable.contains("gsk_SYNTHETIC"),
+            "SecretLookup Unavailable Debug exposed the backend diagnostic"
+        );
     }
 
     #[test]

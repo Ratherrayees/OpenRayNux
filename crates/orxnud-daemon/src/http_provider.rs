@@ -260,10 +260,12 @@ impl<S: SecretsContract + Send + Sync> OpenAiCompatibleProvider<S> {
                 "no credential is stored at {}",
                 self.config.api_key.name
             )),
-            Ok(SecretLookup::Unavailable(why)) => {
-                crate::transport::CredentialState::StoreUnavailable(why)
+            Ok(SecretLookup::Unavailable(_)) => {
+                crate::transport::CredentialState::StoreUnavailable(redacted_store_diagnostic())
             }
-            Err(e) => crate::transport::CredentialState::StoreUnavailable(e.to_string()),
+            Err(_) => {
+                crate::transport::CredentialState::StoreUnavailable(redacted_store_diagnostic())
+            }
         }
     }
 
@@ -289,13 +291,12 @@ impl<S: SecretsContract + Send + Sync> OpenAiCompatibleProvider<S> {
             Ok(SecretLookup::Absent) => Err(ProviderError::CredentialAbsent(
                 self.config.api_key.name.clone(),
             )),
-            Ok(SecretLookup::Unavailable(why)) => {
-                Err(ProviderError::CredentialStore(sanitise(&why)))
+            Ok(SecretLookup::Unavailable(_)) => {
+                Err(ProviderError::CredentialStore(redacted_store_diagnostic()))
             }
-            // The store's error is quoted only through `sanitise`, which drops anything
-            // that looks like a credential: a store that fails by including the value it
-            // could not handle must not launder it into a daemon log through us.
-            Err(e) => Err(ProviderError::CredentialStore(sanitise(&e.to_string()))),
+            // The store's diagnostic is never propagated: a store that fails by quoting
+            // the value it could not handle must not launder it into a log through us.
+            Err(_) => Err(ProviderError::CredentialStore(redacted_store_diagnostic())),
         }
     }
 
@@ -826,27 +827,14 @@ fn parse_response(raw: &[u8]) -> Result<String, ProviderError> {
     Ok(content.to_owned())
 }
 
-/// Drops anything that looks like a credential from a third-party error string.
+/// A fixed, value-agnostic replacement for a third-party error string.
 ///
-/// A secret store, a TLS stack or a socket error that quotes the value it was handling
-/// must not reach a log through our error type. Deliberately crude: it is a last line of
-/// defence, not a scrubber.
-fn sanitise(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for token in input.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        let lower = token.to_ascii_lowercase();
-        let looks_secret = lower.starts_with("bearer")
-            || lower.starts_with("sk-")
-            || lower.contains("apikey")
-            || lower.contains("api_key")
-            || lower.contains("token=")
-            || lower.contains("password");
-        out.push_str(if looks_secret { "<redacted>" } else { token });
-    }
-    out
+/// The backend text is discarded rather than inspected: a store error can quote the very
+/// value it failed on, and no prefix list covers every provider format. What survives is
+/// only the category — the store refused the operation — which is what an operator can act
+/// on. This is structural isolation, not a scrubber.
+fn redacted_store_diagnostic() -> String {
+    "<redacted: backend diagnostic may contain a credential>".to_owned()
 }
 
 /// Builds a provider from the three settings a deployment supplies.
@@ -1545,13 +1533,27 @@ mod tests {
     }
 
     #[test]
-    fn sanitise_drops_credential_shaped_tokens() {
-        let cleaned = sanitise("connect failed: Bearer sk-live-abc123 token=xyz");
-        assert!(!cleaned.contains("sk-live"), "{cleaned}");
-        assert!(!cleaned.contains("xyz"), "{cleaned}");
+    fn redacted_diagnostic_drops_all_backend_text() {
+        let cleaned = redacted_store_diagnostic();
         assert!(
-            cleaned.contains("connect"),
-            "context must survive: {cleaned}"
+            !cleaned.contains("SYNTHETIC-SENTINEL"),
+            "the fixed diagnostic exposed the sentinel"
+        );
+        assert!(
+            !cleaned.contains("sk-live"),
+            "the fixed diagnostic emitted an OpenAI-shaped token"
+        );
+        assert!(
+            !cleaned.contains("xyz"),
+            "the fixed diagnostic emitted backend text"
+        );
+        assert!(
+            cleaned.contains("<redacted"),
+            "a fixed diagnostic category must remain visible"
+        );
+        assert!(
+            !cleaned.contains("connect"),
+            "backend text must not be echoed"
         );
     }
 
@@ -1580,7 +1582,10 @@ mod tests {
             Fixed,
         );
         let rendered = format!("{provider:?}");
-        assert!(!rendered.contains("sk-live"), "{rendered}");
-        assert!(rendered.contains("redacted"), "{rendered}");
+        assert!(!rendered.contains("sk-live"), "Debug emitted a token");
+        assert!(
+            rendered.contains("redacted"),
+            "Debug omitted the redaction marker"
+        );
     }
 }

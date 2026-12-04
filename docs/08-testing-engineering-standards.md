@@ -288,7 +288,13 @@ recorded as redundant rather than artificially isolated.
 
 - **No production data in tests.** Synthetic fixtures with realistic *shapes*.
 - **No real credentials, ever.** A `.env` with real keys must be structurally
-  impossible to commit (CI grep + pre-commit hook).
+  impossible to commit (CI grep). No repository hook is installed.
+- **Never inspect a real credential to diagnose the credential path.** Use
+  `orxnuctl provider credential status` and synthetic sentinel values. External
+  keyring listing commands such as `secret-tool search` or `secret-tool lookup`
+  can print stored item secrets and must not be used in tickets, transcripts or CI
+  logs. Boundary redaction is structural: secret-bearing diagnostics are replaced
+  with fixed categories, not matched against a prefix allow-list.
 - **Deterministic time.** A `Clock` trait so DST and time-travel tests are exact.
 - **Deterministic IDs.** A seeded ID generator, so golden tests are stable.
 - **Golden files** for provider request/response pairs, versioned, with a

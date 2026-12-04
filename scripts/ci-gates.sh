@@ -886,27 +886,28 @@ gate_G9() {
 # *shape* of an actual credential.
 gate_G10() {
   banner G10
-  local ok_all=1 hits
+  local ok_all=1 hits root
+  root="$(gate_root)"
 
-  hits="$(git grep -InE '-----BEGIN (RSA |EC |OPENSSH |PGP |DSA )?PRIVATE KEY-----' -- . 2>/dev/null || true)"
+  hits="$(git -C "$root" grep -InE '-----BEGIN (RSA |EC |OPENSSH |PGP |DSA )?PRIVATE KEY-----' -- . 2>/dev/null | cut -d: -f1,2 || true)"
   if [ -z "$hits" ]; then
     ok "no PEM private key"
   else
-    printf '%s\n' "$hits" | sed 's/^/     /'
+    printf '%s\n' "$hits" | cut -d: -f1,2 | sed 's/^/     /'
     fail_gate "a PEM private key is committed"
     ok_all=0
   fi
 
-  hits="$(git grep -InE '(sk-[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{30,})' -- . 2>/dev/null || true)"
+  hits="$(git -C "$root" grep -InE '(sk-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,}|AIza[0-9A-Za-z_-]{30,})' -- . 2>/dev/null | cut -d: -f1,2 || true)"
   if [ -z "$hits" ]; then
     ok "no provider token patterns"
   else
-    printf '%s\n' "$hits" | sed 's/^/     /'
+    printf '%s\n' "$hits" | cut -d: -f1,2 | sed 's/^/     /'
     fail_gate "what looks like a provider token is committed"
     ok_all=0
   fi
 
-  hits="$(git ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' | grep -vE '\.env\.(example|sample|template|dist)$' || true)"
+  hits="$(git -C "$root" ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' | grep -vE '\.env\.(example|sample|template|dist)$' || true)"
   if [ -z "$hits" ]; then
     ok "no committed .env file"
   else

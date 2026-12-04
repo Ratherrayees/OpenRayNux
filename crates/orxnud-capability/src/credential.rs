@@ -131,18 +131,17 @@ impl<'s, S: SecretsContract> CredentialBroker<'s, S> {
     /// Never. A credential is exactly the place where a panic would leak a secret
     /// through its own message.
     pub fn resolve(&self, reference: &SecretRef) -> Result<CredentialHandle, CredentialError> {
+        const REDACTED: &str = "<redacted: credential store diagnostic omitted>";
         match self
             .store
             .get(reference)
-            .map_err(|e| CredentialError::Unavailable(e.to_string()))?
+            .map_err(|_| CredentialError::Unavailable(REDACTED.to_owned()))?
         {
             SecretLookup::Found(value) => Ok(CredentialHandle::new(value, reference)),
             SecretLookup::Absent => Err(CredentialError::Absent(reference.label())),
-            // `Unavailable(String)` from the domain type may carry a backend
-            // message. It is a store diagnostic, not a secret, but it is passed
-            // through rather than formatted with the reference's value -- and the
-            // reference is a *name*, so this cannot leak the value either way.
-            SecretLookup::Unavailable(why) => Err(CredentialError::Unavailable(why)),
+            // The domain variant may carry a backend message which can quote the value
+            // it failed on. Only the category is reported; the diagnostic is discarded.
+            SecretLookup::Unavailable(_) => Err(CredentialError::Unavailable(REDACTED.to_owned())),
         }
     }
 }
@@ -256,6 +255,35 @@ mod tests {
     }
 
     #[test]
+    fn broker_resolve_errors_never_quote_store_secrets() {
+        struct LeakySecrets(&'static str);
+        impl SecretsContract for LeakySecrets {
+            type Error = std::io::Error;
+            fn get(&self, _r: &SecretRef) -> Result<SecretLookup, Self::Error> {
+                Err(std::io::Error::other(self.0))
+            }
+            fn set(&self, _r: &SecretRef, _v: &str) -> Result<(), Self::Error> {
+                Err(std::io::Error::other(self.0))
+            }
+            fn delete(&self, _r: &SecretRef) -> Result<(), Self::Error> {
+                Err(std::io::Error::other(self.0))
+            }
+            fn is_available(&self) -> bool {
+                false
+            }
+        }
+        const GROQ: &str = "gsk_SYNTHETIC-SENTINEL-DO-NOT-USE";
+        let err = CredentialBroker::new(&LeakySecrets(GROQ))
+            .resolve(&ref_for())
+            .expect_err("store failure must refuse resolution");
+        let rendered = format!("{err} / {err:?}");
+        assert!(
+            !rendered.contains("SYNTHETIC-SENTINEL"),
+            "CredentialBroker resolve error exposed the sentinel"
+        );
+    }
+
+    #[test]
     fn a_handle_never_prints_its_value() {
         let store = FakeSecrets::new(false).with("test-service", "default", SECRET);
         let h = CredentialBroker::new(&store)
@@ -304,10 +332,7 @@ mod tests {
         let _ = writeln!(sink, "failed: {h:?}");
         let _ = writeln!(sink, "handle at {}", h.expose().len());
         let _ = writeln!(sink, "ref {}", h.reference());
-        assert!(
-            !sink.contains(SECRET),
-            "a secret escaped into a message: {sink}"
-        );
+        assert!(!sink.contains(SECRET), "a secret escaped into a message");
     }
 
     #[test]

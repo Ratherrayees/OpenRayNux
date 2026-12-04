@@ -2578,6 +2578,36 @@ def run_g11_case(tmp: str, case: dict[str, object]) -> tuple[bool, str]:
     return True, ""
 
 
+def run_g10_case(tmp: str, name: str, token: str, expect_fail: bool) -> tuple[bool, str]:
+    """Drive the real G10 over a temporary git repository with a synthetic token."""
+    root = os.path.join(tmp, "g10-" + name.replace(" ", "-"))
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(root, exist_ok=True)
+    subprocess.run(["git", "init", "-q", root], check=True)
+    with open(os.path.join(root, "cred.txt"), "w", encoding="utf-8") as fh:
+        fh.write(token + "\n")
+    subprocess.run(["git", "-C", root, "add", "cred.txt"], check=True)
+    env = dict(os.environ, ORXNUD_GATE_ROOT=root)
+    result = subprocess.run(
+        ["bash", GATE, "G10"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=root,
+        check=False,
+    )
+    rejected = result.returncode != 0
+    rendered = result.stdout + result.stderr
+    leaked = token in rendered
+    detail = (
+        f"{name}: expected the gate to "
+        f"{'REJECT' if expect_fail else 'ACCEPT'}, got "
+        f"{'REJECT' if rejected else 'ACCEPT'}"
+        + ("; the gate echoed the synthetic token" if leaked else "")
+    )
+    return rejected == expect_fail and not leaked, detail
+
+
 def main() -> int:
     failures: list[str] = []
     total = 0
@@ -2885,6 +2915,21 @@ def main() -> int:
             ok, detail = run_coverage_case(
                 tmp, name, expect_ok=expect_ok, args=args, output=output
             )
+            if ok:
+                print(f"  ok    {name}")
+            else:
+                print(f"  FAIL  {name}")
+                failures.append(detail)
+
+        # G10 must reject Groq-shaped material without reproducing the value.
+        # Built at runtime so the synthetic token is not itself committed as a literal.
+        gsk_token = "gsk_" + "SYNTHETICSENTINEL" + "0123456789abcdef"
+        for name, token, expect_fail in [
+            ("G10 rejects gsk-shaped tokens", gsk_token, True),
+            ("G10 accepts benign source", "let version = 1;", False),
+        ]:
+            total += 1
+            ok, detail = run_g10_case(tmp, name, token, expect_fail)
             if ok:
                 print(f"  ok    {name}")
             else:

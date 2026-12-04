@@ -10,7 +10,7 @@
 //! because it did not.
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use orxnud_daemon::http_provider::{OpenAiCompatibleProvider, ProviderConfig};
 use orxnud_daemon::proposer::ProposalProvider;
@@ -103,6 +103,32 @@ enum StoreError {
     NotFound,
 }
 
+/// A store whose backend failure deliberately quotes a synthetic secret.
+struct LeakyStore(&'static str);
+
+impl fmt::Debug for LeakyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LeakyStore(<redacted>)")
+    }
+}
+
+impl SecretsContract for LeakyStore {
+    type Error = std::io::Error;
+
+    fn get(&self, _r: &SecretRef) -> Result<SecretLookup, Self::Error> {
+        Err(std::io::Error::other(self.0))
+    }
+    fn set(&self, _r: &SecretRef, _v: &str) -> Result<(), Self::Error> {
+        Err(std::io::Error::other(self.0))
+    }
+    fn delete(&self, _r: &SecretRef) -> Result<(), Self::Error> {
+        Err(std::io::Error::other(self.0))
+    }
+    fn is_available(&self) -> bool {
+        false
+    }
+}
+
 /// A store that hands back a credential unconditionally, standing in for a server that
 /// rejects it. The third state has to come from the far side.
 struct RejectingStore;
@@ -177,15 +203,24 @@ fn no_provider_refusal_contains_the_credential() {
 #[test]
 fn the_providers_debug_never_renders_the_credential() {
     let rendered = format!("{:?}", provider(RecordingStore::holding(SENTINEL)));
-    assert!(!rendered.contains("SENTINEL"), "{rendered}");
-    assert!(rendered.contains("redacted"), "{rendered}");
+    assert!(
+        !rendered.contains("SENTINEL"),
+        "a boundary emitted the sentinel"
+    );
+    assert!(
+        rendered.contains("redacted"),
+        "a boundary omitted the redaction marker"
+    );
 }
 
 /// The store's own `Debug` cannot print it either.
 #[test]
 fn the_stores_debug_never_renders_the_credential() {
     let rendered = format!("{:?}", RecordingStore::holding(SENTINEL));
-    assert!(!rendered.contains("SENTINEL"), "{rendered}");
+    assert!(
+        !rendered.contains("SENTINEL"),
+        "a boundary emitted the sentinel"
+    );
 }
 
 /// The three credential states are three reasons, and none collapses into another.
@@ -213,7 +248,10 @@ fn the_three_credential_states_are_distinguishable() {
     assert_eq!(ready, CredentialState::Ready);
 
     let rendered = format!("{absent:?} {blank:?} {unavailable:?} {ready:?}");
-    assert!(!rendered.contains("SENTINEL"), "{rendered}");
+    assert!(
+        !rendered.contains("SENTINEL"),
+        "a boundary emitted the sentinel"
+    );
 }
 
 /// A store that hands back a credential the far side will reject produces the third
@@ -425,4 +463,153 @@ fn a_selected_provider_failure_names_only_the_selected_provider() {
             "the refusal suggests a second attempt: {rendered}"
         );
     }
+}
+
+#[test]
+fn credential_state_never_quotes_store_error_secrets() {
+    const SENTINELS: [&str; 4] = [
+        "gsk_SYNTHETIC-SENTINEL-DO-NOT-USE",
+        "sk-SYNTHETIC-SENTINEL-DO-NOT-USE",
+        "ghp_SYNTHETIC-SENTINEL-DO-NOT-USE",
+        "unmarked-synthetic-sentinel-do-not-use",
+    ];
+    for sentinel in SENTINELS {
+        let state = provider(LeakyStore(sentinel)).credential_state();
+        let rendered = format!("{state:?}");
+        assert!(
+            !rendered.contains("SYNTHETIC-SENTINEL") && !rendered.contains("unmarked-synthetic"),
+            "credential_state exposed the sentinel"
+        );
+    }
+}
+
+#[test]
+fn provider_errors_never_quote_store_error_secrets() {
+    const GROQ: &str = "gsk_SYNTHETIC-SENTINEL-DO-NOT-USE";
+    let err = provider(LeakyStore(GROQ))
+        .complete(&ctx())
+        .expect_err("store failure must refuse the request");
+    let rendered = format!("{err} / {err:?}");
+    assert!(
+        !rendered.contains("SYNTHETIC-SENTINEL"),
+        "provider error exposed the sentinel"
+    );
+}
+
+/// Captures one tracing event through a real `Subscriber` into memory.
+///
+/// A thread-local default subscriber is used rather than a global one so parallel tests
+/// cannot see each other's events. Each call gets its own buffer, which is what lets the
+/// positive control below prove capture works before the leak assertions are trusted.
+/// Implementing `Subscriber` here keeps the test on the `tracing` dependency the daemon
+/// already has — no new dependency and no subscriber installed behind the application's
+/// back (the rule in `orxnud-obs`'s module docs).
+fn render_tracing_event<F: FnOnce()>(emit: F) -> String {
+    use std::fmt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct Capture {
+        lines: Arc<Mutex<Vec<String>>>,
+        next_id: Arc<AtomicUsize>,
+    }
+
+    struct FieldVisitor<'a>(&'a mut String);
+
+    impl tracing::field::Visit for FieldVisitor<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={:?} ", field.name(), value);
+        }
+    }
+
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() <= &tracing::Level::TRACE
+        }
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::span::Id::from_u64(n as u64)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            let mut visitor = FieldVisitor(&mut line);
+            event.record(&mut visitor);
+            self.lines.lock().expect("log buffer").push(line);
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    let capture = Capture::default();
+    let lines = Arc::clone(&capture.lines);
+    tracing::subscriber::with_default(capture, emit);
+    lines.lock().expect("log buffer").join("\n")
+}
+
+/// A credential must not reach an emitted tracing event through `Debug` (`?`), the
+/// `Redacted` wrapper, or the provider's own formatter.
+///
+/// The sentinel is Groq-shaped but does not match G10's token regex, so the fixture cannot
+/// flag its own source. Every assertion names only the boundary, never the value.
+#[test]
+fn tracing_events_never_emit_credential_material() {
+    const TRACE_SENTINEL: &str = "gsk_SYNTHETIC-TRACE-SENTINEL-DO-NOT-USE";
+    const MARKER: &str = "SYNTHETIC-TRACE-SENTINEL";
+
+    // Positive control. Without it, "the log did not contain the sentinel" could pass
+    // because nothing was captured at all — the vacuous-suite failure mode this
+    // repository has already hit twice (AGENTS.md §3). It uses the same `?` Debug path as
+    // the assertions below, so a broken visitor cannot make them pass silently.
+    let control = render_tracing_event(|| {
+        tracing::error!(plain = ?TRACE_SENTINEL, "capture control");
+    });
+    assert!(
+        control.contains(MARKER),
+        "the tracing capture did not record a Debug field"
+    );
+
+    let found = render_tracing_event(|| {
+        tracing::error!(
+            lookup = ?SecretLookup::Found(Zeroizing::new(TRACE_SENTINEL.to_owned())),
+            "resolved credential"
+        );
+    });
+    assert!(
+        !found.contains(MARKER),
+        "a tracing event emitted a resolved credential"
+    );
+
+    let unavailable = render_tracing_event(|| {
+        tracing::error!(
+            lookup = ?SecretLookup::Unavailable(TRACE_SENTINEL.to_owned()),
+            "store diagnostic"
+        );
+    });
+    assert!(
+        !unavailable.contains(MARKER),
+        "a tracing event emitted a store diagnostic"
+    );
+
+    let redacted = render_tracing_event(|| {
+        tracing::error!(
+            api_key = ?orxnud_obs::Redacted::new(TRACE_SENTINEL.to_owned()),
+            "redacted field"
+        );
+    });
+    assert!(
+        !redacted.contains(MARKER),
+        "the Redacted wrapper emitted its value in a tracing event"
+    );
+
+    let provider_rendered = render_tracing_event(|| {
+        let p = provider(RecordingStore::holding(TRACE_SENTINEL));
+        tracing::error!(provider = ?p, "configured provider");
+    });
+    assert!(
+        !provider_rendered.contains(MARKER),
+        "a tracing event emitted a configured credential"
+    );
 }
