@@ -169,6 +169,10 @@ impl SecretsContract for LeakySecrets {
 enum Reply {
     /// A well-formed OpenAI-compatible response carrying this content.
     Content(String),
+    /// A valid JSON response carried in `Transfer-Encoding: chunked` framing, split
+    /// across two chunks with an extension and a trailer. The body is good; only the HTTP
+    /// framing is different, which is the case a real hosted provider produces.
+    Chunked(String),
     /// Bytes sent verbatim, so a test can express a malformed response exactly.
     Raw(&'static str),
     /// Accept the request and then say nothing at all.
@@ -242,6 +246,32 @@ async fn serve_once(reply: Reply) -> (String, tokio::task::JoinHandle<Seen>) {
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+            Reply::Chunked(content) => {
+                let body = serde_json::json!({
+                    "id": "chatcmpl-fake",
+                    "object": "chat.completion",
+                    "model": "fake-model-1",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": content },
+                        "finish_reason": "stop",
+                    }],
+                })
+                .to_string();
+                let mid = body.len() / 2;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                     {:X};tag=first\r\n{}\r\n\
+                     {:X}\r\n{}\r\n\
+                     0\r\nX-Trace: synthetic\r\n\r\n",
+                    mid,
+                    &body[..mid],
+                    body.len() - mid,
+                    &body[mid..]
                 );
                 let _ = stream.write_all(response.as_bytes()).await;
             }
@@ -544,7 +574,7 @@ fn an_oversized_response_is_refused() {
     let (address, server) = rt.block_on(serve_once(Reply::Flood));
     let p = plaintext_provider(&address, FixedSecrets::holding("sk-test-key"));
     let err = p.complete(&ctx()).expect_err("too large");
-    assert_eq!(err.reason(), "provider-response-malformed");
+    assert_eq!(err.reason(), "provider-http-framing-invalid");
     assert!(
         err.to_string().contains("limit"),
         "the refusal must say it was too large: {err}"
@@ -1581,4 +1611,23 @@ fn a_provider_failure_leaves_the_task_executable_by_nobody() {
         let _ = task.await;
         let _ = std::fs::remove_dir_all(&root);
     });
+}
+
+/// A chunked response carries valid JSON underneath HTTP framing. The framing must be
+/// decoded before `serde_json` sees the bytes; a chunk-size prefix in the body is a
+/// transport bug, not a malformed model answer.
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "loopback TCP fixture: the daemon's IPC refuses plaintext on Windows"
+)]
+#[test]
+fn a_chunked_openai_compatible_response_is_parsed() {
+    let rt = rt();
+    let (address, server) = rt.block_on(serve_once(Reply::Chunked("chunked-answer".to_owned())));
+    let p = plaintext_provider(&address, FixedSecrets::holding("sk-test-key"));
+    assert_eq!(
+        p.complete(&ctx()).expect("the JSON body must be readable"),
+        "chunked-answer"
+    );
+    server.abort();
 }

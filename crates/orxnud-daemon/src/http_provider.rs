@@ -31,12 +31,11 @@
 //! real local server and usable against a local or self-hosted OpenAI-compatible
 //! endpoint.
 //!
-//! `https://` is **refused**, not downgraded: [`ProviderError::TransportUnsupported`].
+//! `https://` is TLS or nothing: there is no downgrade and no redirect following (V-78).
 //! Silently dropping TLS would turn a configured `https://` endpoint into a plaintext
 //! attempt at the same host and a credential sent in the clear, and nobody reviewing a
-//! log would notice. The refusal is recorded as V-78. It is the only thing standing
-//! between this adapter and a hosted endpoint, and adding it does not touch anything
-//! above this module.
+//! log would notice. Both `Transfer-Encoding: chunked` and `Content-Length` bodies are
+//! decoded before the JSON parser sees them; ambiguous framing is refused.
 //!
 //! # Secrets
 //!
@@ -373,12 +372,17 @@ impl<S: SecretsContract + Send + Sync> OpenAiCompatibleProvider<S> {
 /// deadline, and a TLS peer that closes without `close_notify` looks like a truncation
 /// error — which is a fact about the peer's manners, not about the response we received.
 ///
-/// So the headers are read first, and a `Content-Length` body is read to exactly its
-/// declared length. Only a response with no declared length falls back to read-until-EOF,
-/// and there a transport-level end is accepted once the headers are complete.
+/// The framing is decided by the headers, never guessed from the bytes: `Content-Length`
+/// is read to exactly its declared length, `Transfer-Encoding: chunked` is decoded into
+/// the application body, and only a response with no framing at all falls back to
+/// read-until-EOF. Chunk framing is HTTP, not JSON; feeding the size prefixes to
+/// `serde_json` is what made a perfectly good answer look malformed.
 ///
-/// Every read is bounded by [`MAX_RESPONSE_BYTES`]: at most one byte past the ceiling is
-/// ever taken, which is enough to know the body is too large and stops there.
+/// Ambiguous or contradictory framing is refused rather than resolved by preference.
+/// A proxy that sends both `Content-Length` and `Transfer-Encoding`, or two of either, is
+/// describing a request-smuggling situation; choosing one is a guess with security
+/// consequences. Unsupported codings, invalid sizes and missing terminators are refusals
+/// too. Every limit is on both the wire bytes and the decoded body.
 async fn read_http_response(
     stream: &mut (impl tokio::io::AsyncRead + Unpin + ?Sized),
 ) -> Result<Vec<u8>, ProviderError> {
@@ -393,69 +397,320 @@ async fn read_http_response(
             break at + 4;
         }
         if raw.len() >= MAX_RESPONSE_BYTES {
-            return Err(ProviderError::MalformedResponse(
+            return Err(ProviderError::Framing(
                 "the response headers exceeded the size limit".to_owned(),
             ));
         }
         let read = stream.read(&mut chunk).await.map_err(io_error)?;
         if read == 0 {
-            return Err(ProviderError::MalformedResponse(
+            return Err(ProviderError::Framing(
                 "the response ended before its headers were complete".to_owned(),
             ));
         }
         raw.extend_from_slice(&chunk[..read]);
     };
 
-    // Phase two: the body, as long as the framing says.
-    if let Some(length) = declared_body_length(&raw[..header_end]) {
-        while raw.len() < header_end + length {
+    // Phase two: the body, as the headers say. A read that overshoots a framed body is
+    // fine — the leftover bytes stay in `raw` and are handed to the chunk decoder.
+    match framing(&raw[..header_end])? {
+        Framing::NoBody => {
+            // RFC 9112 §6.3: a 1xx, 204 or 304 response ends at the blank line after the
+            // headers, whatever framing headers it carries. Reading a body here would
+            // desynchronise a reused connection and could hand a forged body to the JSON
+            // parser. This client never reuses a connection, but it must not accept one.
+            Ok(raw[..header_end].to_vec())
+        }
+        Framing::ContentLength(length) => {
+            if length > MAX_RESPONSE_BYTES {
+                return Err(ProviderError::Framing(format!(
+                    "the declared response body exceeded the {MAX_RESPONSE_BYTES}-byte limit"
+                )));
+            }
+            let target = header_end + length;
+            while raw.len() < target {
+                if raw.len() > MAX_RESPONSE_BYTES {
+                    return Err(ProviderError::Framing(format!(
+                        "the response exceeded the {MAX_RESPONSE_BYTES}-byte limit"
+                    )));
+                }
+                let read = stream.read(&mut chunk).await.map_err(io_error)?;
+                if read == 0 {
+                    return Err(ProviderError::Framing(format!(
+                        "the response ended after {} of {length} declared body bytes",
+                        raw.len() - header_end
+                    )));
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            }
+            Ok(raw)
+        }
+        Framing::UntilEof => {
+            while raw.len() <= MAX_RESPONSE_BYTES {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(read) => raw.extend_from_slice(&chunk[..read]),
+                    // A TLS peer closing without `close_notify` arrives here. The headers
+                    // are already complete, so the body is as long as it will ever be.
+                    Err(e) if is_unexpected_eof(&e) => break,
+                    Err(e) => return Err(io_error(e)),
+                }
+            }
             if raw.len() > MAX_RESPONSE_BYTES {
-                return Err(ProviderError::MalformedResponse(format!(
+                return Err(ProviderError::Framing(format!(
                     "the response exceeded the {MAX_RESPONSE_BYTES}-byte limit"
                 )));
             }
-            let read = stream.read(&mut chunk).await.map_err(io_error)?;
-            if read == 0 {
-                return Err(ProviderError::MalformedResponse(format!(
-                    "the response ended after {} of {length} declared body bytes",
-                    raw.len() - header_end
-                )));
-            }
-            raw.extend_from_slice(&chunk[..read]);
+            Ok(raw)
         }
-    } else {
-        while raw.len() <= MAX_RESPONSE_BYTES {
-            match stream.read(&mut chunk).await {
-                Ok(0) => break,
-                Ok(read) => raw.extend_from_slice(&chunk[..read]),
-                // A TLS peer closing without `close_notify` arrives here. The headers are
-                // already complete, so the body is as long as it will ever be.
-                Err(e) if is_unexpected_eof(&e) => break,
-                Err(e) => return Err(io_error(e)),
-            }
-        }
-        if raw.len() > MAX_RESPONSE_BYTES {
-            return Err(ProviderError::MalformedResponse(format!(
-                "the response exceeded the {MAX_RESPONSE_BYTES}-byte limit"
-            )));
+        Framing::Chunked => {
+            let reader = BodyReader::new(stream, &raw[header_end..]);
+            let mut reader = reader;
+            let body = decode_chunked(&mut reader).await?;
+            // `parse_response` still sees a complete HTTP message: the original headers
+            // and only the *decoded* body. No chunk size, extension or trailer reaches it.
+            let mut out = Vec::with_capacity(header_end + body.len());
+            out.extend_from_slice(&raw[..header_end]);
+            out.extend_from_slice(&body);
+            Ok(out)
         }
     }
-
-    Ok(raw)
 }
 
-/// The `Content-Length` of a response's headers, if it declares one.
-fn declared_body_length(headers: &[u8]) -> Option<usize> {
+/// The body framing declared by a response's headers.
+enum Framing {
+    /// 1xx, 204 and 304: the message ends with the header block (RFC 9112 §6.3).
+    NoBody,
+    ContentLength(usize),
+    Chunked,
+    UntilEof,
+}
+
+/// Decides framing from the header block alone.
+///
+/// Duplicates are refused rather than deduplicated: two different values for the same
+/// framing header mean two components disagree about where the body ends. Folded header
+/// lines are refused for the same reason — a continuation line can hide a second framing
+/// header from a simple parser, and this transport does not need to accept them.
+fn framing(headers: &[u8]) -> Result<Framing, ProviderError> {
     let text = String::from_utf8_lossy(headers);
-    for line in text.lines() {
+    let mut lengths: Vec<&str> = Vec::new();
+    let mut encodings: Vec<&str> = Vec::new();
+    let mut status: Option<u16> = None;
+    for (index, line) in text.lines().enumerate() {
+        if index == 0 {
+            // Kept local to framing: the status is needed only to decide whether a body
+            // is possible at all. `parse_response` still parses it for its own purposes.
+            status = line.split_whitespace().nth(1).and_then(|c| c.parse().ok());
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(ProviderError::Framing(
+                "folded HTTP header fields are not supported".to_owned(),
+            ));
+        }
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            return value.trim().parse::<usize>().ok();
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            lengths.push(value.trim());
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            encodings.push(value.trim());
         }
     }
-    None
+
+    if matches!(status, Some(100..=199 | 204 | 304)) {
+        return Ok(Framing::NoBody);
+    }
+
+    if lengths.len() > 1 || encodings.len() > 1 {
+        return Err(ProviderError::Framing(
+            "ambiguous HTTP response framing".to_owned(),
+        ));
+    }
+    match (encodings.first(), lengths.first()) {
+        (Some(_), Some(_)) => Err(ProviderError::Framing(
+            "conflicting HTTP response framing".to_owned(),
+        )),
+        (Some(encoding), None) => {
+            // Only the identity coding plus `chunked` is representable here. A coding that
+            // needs decompression is refused, never ignored: ignoring it would hand
+            // compressed bytes to `serde_json` and call the result a model failure.
+            if encoding.eq_ignore_ascii_case("chunked") {
+                Ok(Framing::Chunked)
+            } else {
+                Err(ProviderError::Framing(
+                    "unsupported transfer coding".to_owned(),
+                ))
+            }
+        }
+        (None, Some(length)) => length
+            .parse::<usize>()
+            .map(Framing::ContentLength)
+            .map_err(|_| {
+                ProviderError::Framing("an invalid content length was declared".to_owned())
+            }),
+        (None, None) => Ok(Framing::UntilEof),
+    }
+}
+
+/// A byte source over the bytes already read past the headers and then the socket.
+///
+/// Framing needs to read a line at a time and an exact number of bytes at a time, across
+/// arbitrary socket boundaries. This keeps both concerns in one place so the decoder
+/// below never has to know whether a byte came from the read-ahead buffer or the wire.
+struct BodyReader<'a, R: ?Sized> {
+    stream: &'a mut R,
+    pending: &'a [u8],
+    pending_pos: usize,
+    buf: [u8; 8192],
+    buf_len: usize,
+    buf_pos: usize,
+    wire: usize,
+}
+
+impl<'a, R: tokio::io::AsyncRead + Unpin + ?Sized> BodyReader<'a, R> {
+    fn new(stream: &'a mut R, pending: &'a [u8]) -> Self {
+        Self {
+            stream,
+            pending,
+            pending_pos: 0,
+            buf: [0_u8; 8192],
+            buf_len: 0,
+            buf_pos: 0,
+            wire: 0,
+        }
+    }
+
+    async fn byte(&mut self) -> Result<u8, ProviderError> {
+        use tokio::io::AsyncReadExt as _;
+
+        let value = if self.pending_pos < self.pending.len() {
+            let value = self.pending[self.pending_pos];
+            self.pending_pos += 1;
+            value
+        } else if self.buf_pos < self.buf_len {
+            let value = self.buf[self.buf_pos];
+            self.buf_pos += 1;
+            value
+        } else {
+            self.buf_len = self.stream.read(&mut self.buf).await.map_err(io_error)?;
+            self.buf_pos = 0;
+            if self.buf_len == 0 {
+                return Err(ProviderError::Framing(
+                    "the chunked response ended mid-body".to_owned(),
+                ));
+            }
+            let value = self.buf[0];
+            self.buf_pos = 1;
+            value
+        };
+        self.wire += 1;
+        if self.wire > MAX_RESPONSE_BYTES {
+            return Err(ProviderError::Framing(format!(
+                "the response exceeded the {MAX_RESPONSE_BYTES}-byte limit"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// Reads one CRLF-terminated line, without the terminator.
+    ///
+    /// A bare LF is refused: accepting it would let two parsers disagree about where a
+    /// line ends, which is the same class of ambiguity as conflicting framing headers.
+    async fn line(&mut self) -> Result<Vec<u8>, ProviderError> {
+        let mut line = Vec::new();
+        let mut previous_was_cr = false;
+        loop {
+            let value = self.byte().await?;
+            if value == b'\n' {
+                if !previous_was_cr {
+                    return Err(ProviderError::Framing(
+                        "an invalid line ending appeared in the chunked framing".to_owned(),
+                    ));
+                }
+                line.pop(); // the CR, kept only to check the LF
+                return Ok(line);
+            }
+            line.push(value);
+            previous_was_cr = value == b'\r';
+            if line.len() > 8192 {
+                return Err(ProviderError::Framing(
+                    "a chunked framing line was too long".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+/// Parses a chunk size, including hex digits and optional `;`-prefixed extensions.
+fn parse_chunk_size(line: &[u8]) -> Result<usize, ProviderError> {
+    let mut end = line.iter().position(|&b| b == b';').unwrap_or(line.len());
+    while end > 0 && (line[end - 1] == b' ' || line[end - 1] == b'\t') {
+        end -= 1;
+    }
+    let digits = &line[..end];
+    if digits.is_empty() {
+        return Err(ProviderError::Framing("a chunk had no size".to_owned()));
+    }
+    let mut size: usize = 0;
+    for &digit in digits {
+        let value = match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            b'A'..=b'F' => digit - b'A' + 10,
+            _ => {
+                return Err(ProviderError::Framing(
+                    "a chunk size was not hexadecimal".to_owned(),
+                ));
+            }
+        };
+        size = size
+            .checked_mul(16)
+            .and_then(|n| n.checked_add(usize::from(value)))
+            .ok_or_else(|| ProviderError::Framing("a chunk size overflowed".to_owned()))?;
+    }
+    Ok(size)
+}
+
+/// Decodes a chunked body into the application bytes.
+///
+/// Trailers are read and discarded: they are HTTP metadata, not model text, and quoting
+/// them into an error would put provider-controlled bytes into a log. The terminating
+/// zero chunk is the only end of the body; EOF before it is a truncation, not success.
+async fn decode_chunked<R: tokio::io::AsyncRead + Unpin + ?Sized>(
+    reader: &mut BodyReader<'_, R>,
+) -> Result<Vec<u8>, ProviderError> {
+    let mut body = Vec::new();
+    loop {
+        let size = parse_chunk_size(&reader.line().await?)?;
+        if size == 0 {
+            loop {
+                if reader.line().await?.is_empty() {
+                    return Ok(body);
+                }
+            }
+        }
+        if body
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > MAX_RESPONSE_BYTES)
+        {
+            return Err(ProviderError::Framing(format!(
+                "the decoded response body exceeded the {MAX_RESPONSE_BYTES}-byte limit"
+            )));
+        }
+        for _ in 0..size {
+            body.push(reader.byte().await?);
+        }
+        // Each chunk is followed by CRLF. `line` consumes it and requires it to be empty;
+        // anything else means the size and the data did not agree.
+        if !reader.line().await?.is_empty() {
+            return Err(ProviderError::Framing(
+                "a chunk was not followed by an empty CRLF line".to_owned(),
+            ));
+        }
+    }
 }
 
 /// Whether a read error is the peer closing a TLS connection without `close_notify`.
@@ -1587,5 +1842,220 @@ mod tests {
             rendered.contains("redacted"),
             "Debug omitted the redaction marker"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTP framing, decoded before any application parser sees the bytes.
+    // -----------------------------------------------------------------------
+
+    /// Feeds one response through the real reader on an in-memory duplex socket.
+    /// Dropping the writer gives EOF, which is what a truncated response looks like.
+    async fn framed(raw: &[u8]) -> Result<Vec<u8>, ProviderError> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut writer, mut reader) = tokio::io::duplex(raw.len() + 1);
+        writer.write_all(raw).await.expect("fixture write");
+        drop(writer);
+        read_http_response(&mut reader).await
+    }
+
+    fn json_body(content: &str) -> String {
+        serde_json::json!({ "choices": [{ "message": { "content": content } }] }).to_string()
+    }
+
+    /// A chunked response with two chunks, an extension, a trailer and a real JSON body.
+    fn chunked(status: &str, body: &str) -> String {
+        let mid = body.len() / 2;
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             {:X};tag=first\r\n{}\r\n\
+             {:X}\r\n{}\r\n\
+             0\r\nX-Trace: synthetic\r\n\r\n",
+            mid,
+            &body[..mid],
+            body.len() - mid,
+            &body[mid..]
+        )
+    }
+
+    #[tokio::test]
+    async fn content_length_response_still_decodes_unchanged() {
+        let body = json_body("length-answer");
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let decoded = framed(raw.as_bytes()).await.expect("readable");
+        assert_eq!(parse_response(&decoded).expect("json"), "length-answer");
+    }
+
+    #[tokio::test]
+    async fn chunked_response_is_decoded_before_json_parsing() {
+        let raw = chunked("200 OK", &json_body("chunked-answer"));
+        let decoded = framed(raw.as_bytes()).await.expect("readable");
+        assert!(
+            !decoded.windows(3).any(|w| w == b"tag="),
+            "chunk framing reached the application parser"
+        );
+        assert_eq!(parse_response(&decoded).expect("json"), "chunked-answer");
+    }
+
+    #[tokio::test]
+    async fn one_byte_socket_fragments_are_reassembled() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let raw = chunked("200 OK", &json_body("fragments"));
+        let (mut writer, mut reader) = tokio::io::duplex(raw.len() + 1);
+        for byte in raw.as_bytes() {
+            writer.write_all(&[*byte]).await.expect("fixture write");
+        }
+        drop(writer);
+        let decoded = read_http_response(&mut reader).await.expect("readable");
+        assert_eq!(parse_response(&decoded).expect("json"), "fragments");
+    }
+
+    #[tokio::test]
+    async fn a_terminating_zero_chunk_returns_without_waiting_for_eof() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let raw = chunked("200 OK", &json_body("end"));
+        let (mut writer, mut reader) = tokio::io::duplex(raw.len() + 1);
+        writer
+            .write_all(raw.as_bytes())
+            .await
+            .expect("fixture write");
+        // The socket stays open: a correct decoder stops at the zero chunk instead of
+        // waiting for the peer to close, which is the bug this reader used to have.
+        let decoded =
+            tokio::time::timeout(Duration::from_millis(500), read_http_response(&mut reader))
+                .await
+                .expect("the decoder waited for the socket to close")
+                .expect("readable");
+        assert_eq!(parse_response(&decoded).expect("json"), "end");
+        drop(writer);
+    }
+
+    async fn refused_reason(raw: &str) -> &'static str {
+        framed(raw.as_bytes())
+            .await
+            .expect_err("malformed framing must be refused")
+            .reason()
+    }
+
+    #[tokio::test]
+    async fn a_truncated_chunked_response_is_a_framing_error() {
+        let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab";
+        assert_eq!(refused_reason(raw).await, "provider-http-framing-invalid");
+    }
+
+    #[tokio::test]
+    async fn a_missing_terminating_chunk_is_a_framing_error() {
+        let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n";
+        assert_eq!(refused_reason(raw).await, "provider-http-framing-invalid");
+    }
+
+    #[tokio::test]
+    async fn invalid_chunk_sizes_are_framing_errors() {
+        for size in ["ZZ", "", "1G", "FFFFFFFFFFFFFFFFFFFFFFFF"] {
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\nx\r\n0\r\n\r\n"
+            );
+            assert_eq!(
+                refused_reason(&raw).await,
+                "provider-http-framing-invalid",
+                "size {size:?} must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_line_feeds_are_framing_errors() {
+        let raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\nx\r\n0\n\n";
+        assert_eq!(refused_reason(raw).await, "provider-http-framing-invalid");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_and_conflicting_framing_is_refused() {
+        let cases = [
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n folded: value\r\n\r\n",
+        ];
+        for raw in cases {
+            assert_eq!(
+                refused_reason(raw).await,
+                "provider-http-framing-invalid",
+                "ambiguous framing must be refused: {raw:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_chunk_is_refused_before_its_body_is_read() {
+        let oversized = format!("{:X}", MAX_RESPONSE_BYTES + 1);
+        let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{oversized}\r\n");
+        assert_eq!(refused_reason(&raw).await, "provider-http-framing-invalid");
+    }
+
+    #[tokio::test]
+    async fn malformed_json_after_valid_decoding_is_not_a_framing_error() {
+        let raw = chunked("200 OK", "not json");
+        let decoded = framed(raw.as_bytes()).await.expect("framing is valid");
+        let err = parse_response(&decoded).expect_err("body is not json");
+        assert_eq!(err.reason(), "provider-response-malformed");
+        assert!(
+            err.to_string().contains("not JSON"),
+            "the JSON error must say what failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_auth_status_after_valid_decoding_is_not_a_framing_error() {
+        let raw = chunked("401 Unauthorized", &json_body("never read"));
+        let decoded = framed(raw.as_bytes()).await.expect("framing is valid");
+        assert_eq!(
+            parse_response(&decoded).expect_err("status").reason(),
+            "provider-authentication-failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn trailers_are_never_returned_as_application_body() {
+        const TRAILER_MARKER: &str = "SYNTHETIC-TRAILER-MARKER";
+        let raw = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+             2\r\n{{}}\r\n0\r\nX-Note: {TRAILER_MARKER}\r\n\r\n"
+        );
+        let decoded = framed(raw.as_bytes()).await.expect("readable");
+        let rendered = String::from_utf8_lossy(&decoded);
+        assert!(
+            !rendered.contains(TRAILER_MARKER),
+            "a trailer reached the application body"
+        );
+    }
+
+    #[tokio::test]
+    async fn bodiless_statuses_do_not_consume_a_forged_body() {
+        for status in ["100 Continue", "204 No Content", "304 Not Modified"] {
+            let raw = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                 Content-Length: 41\r\nConnection: close\r\n\r\n\
+                 {{\"choices\":[{{\"message\":{{\"content\":\"forged\"}}}}]}}"
+            );
+            let decoded = framed(raw.as_bytes()).await.expect("headers are readable");
+            assert!(
+                !decoded.windows(5).any(|w| w == b"forged"),
+                "a body was accepted on a response that cannot carry one: {status}"
+            );
+            assert!(
+                parse_response(&decoded).is_err(),
+                "a bodiless status must not produce a proposal: {status}"
+            );
+        }
     }
 }

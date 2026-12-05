@@ -3335,6 +3335,18 @@ truncation error. The reader now delimits the body by HTTP framing — `Content-
 declared — so the end of a response is a fact about the response rather than about the peer's
 manners.
 
+**Amendment: chunked framing, still no new dependency.** The reader now also decodes
+`Transfer-Encoding: chunked`, which hosted OpenAI-compatible endpoints use. Framing is
+decided from the headers and decoded in place on the existing `tokio` stream; the decoded
+body — never the wire bytes with their size prefixes and trailers — is what reaches
+`serde_json`. This adds no HTTP client or parser dependency and does not change the TLS
+chain, hostname verification or the request deadline. Ambiguous framing (two
+`Content-Length` or two `Transfer-Encoding` headers, both headers at once, folded fields),
+unsupported codings, invalid or overflowing chunk sizes, bare LF, truncated bodies and
+decoded bodies over the ceiling are refused with the distinct reason
+`provider-http-framing-invalid`, not reported as a malformed model answer or an
+authentication failure. Cites V-112.
+
 `OpenAiCompatibleProvider<S>` speaks
 OpenAI-compatible `chat/completions` over HTTP/1.1, is injected per `Runtime`, resolves its
 credential through `SecretsContract`, and returns text only. `ProviderError` grew from one

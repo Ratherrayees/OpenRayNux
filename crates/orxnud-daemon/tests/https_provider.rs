@@ -128,6 +128,15 @@ struct TlsServer {
 
 impl TlsServer {
     async fn start(pki: Pki, body: String) -> Self {
+        Self::start_framed(pki, body, false).await
+    }
+
+    /// The same TLS server, but with the JSON body carried in chunked HTTP framing.
+    async fn start_chunked(pki: Pki, body: String) -> Self {
+        Self::start_framed(pki, body, true).await
+    }
+
+    async fn start_framed(pki: Pki, body: String, chunked: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("a loopback port");
@@ -162,11 +171,26 @@ impl TlsServer {
                     return;
                 }
             }
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let response = if chunked {
+                let mid = body.len() / 2;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                     {:X};tag=tls\r\n{}\r\n\
+                     {:X}\r\n{}\r\n\
+                     0\r\n\r\n",
+                    mid,
+                    &body[..mid],
+                    body.len() - mid,
+                    &body[mid..]
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;
         });
@@ -246,6 +270,24 @@ fn https_succeeds_and_carries_the_credential() {
     let provider = tls_provider(&server.address, ca);
     let text = provider.complete(&ctx()).expect("an encrypted response");
     assert_eq!(text, proposal);
+}
+
+/// The chunk decoder runs on the same stream as TLS, not beside it: encrypted bytes are
+/// decrypted first, then dechunked, then parsed. The certificate and hostname checks are
+/// unchanged by the framing.
+#[test]
+fn https_chunked_response_is_decoded() {
+    let rt = rt();
+    let pki = Pki::for_ip();
+    let proposal = r#"{"capability":"filesystem/write-text","target":"final.txt","params":{"path":"final.txt","contents":"hello"}}"#;
+    let ca = pki.ca_der.clone();
+    let server = rt.block_on(TlsServer::start_chunked(pki, body_for(proposal)));
+    let provider = tls_provider(&server.address, ca);
+    let text = provider
+        .complete(&ctx())
+        .expect("an encrypted chunked response");
+    assert_eq!(text, proposal);
+    server.abort();
 }
 
 // ---------------------------------------------------------------------------

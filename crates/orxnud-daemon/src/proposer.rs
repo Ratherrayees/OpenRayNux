@@ -56,6 +56,15 @@ pub enum ProviderError {
     /// error might quote the value it failed to handle.
     #[error("the credential store is unavailable: {0}")]
     CredentialStore(String),
+    /// The HTTP response was framed incorrectly: bad chunk sizes, contradictory headers,
+    /// truncation, or a body over the bound.
+    ///
+    /// Distinct from [`Self::MalformedResponse`] on purpose. A framing failure says the
+    /// transport was broken before the application body was known; a malformed response
+    /// says the body arrived and was not the expected JSON. A caller chooses a different
+    /// next step for each, and must not have to parse English to tell them apart.
+    #[error("invalid HTTP response framing: {0}")]
+    Framing(String),
     /// The provider was asked and could not be reached at all: no route, refused
     /// connection, DNS failure.
     ///
@@ -149,6 +158,7 @@ impl ProviderError {
                 StatusKind::Server => "provider-server-error",
                 StatusKind::Other => "provider-http-error",
             },
+            Self::Framing(_) => "provider-http-framing-invalid",
             Self::MalformedResponse(_) => "provider-response-malformed",
             Self::RequestTooLarge { .. } => "provider-request-too-large",
             Self::TransportUnsupported(_) => "provider-transport-unsupported",
