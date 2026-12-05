@@ -30,6 +30,7 @@ pub mod client;
 pub mod provider;
 pub mod schedule;
 pub mod task;
+pub mod workflow;
 
 use orxnud_protocol::{PROTOCOL_VERSION, RpcErrorCode};
 use task::TaskCommand;

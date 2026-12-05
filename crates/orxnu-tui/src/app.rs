@@ -267,6 +267,15 @@ impl<R: Rpc> App<R> {
         }
     }
 
+    /// The client this surface uses, shared with the conversational workflow facade.
+    ///
+    /// Read-only: workflow calls go through the same transport and version negotiation
+    /// as the line-oriented actions, never through a second implementation.
+    #[must_use]
+    pub fn client(&self) -> &R {
+        &self.client
+    }
+
     /// The endpoint this surface talks to.
     #[must_use]
     pub fn endpoint(&self) -> &Path {

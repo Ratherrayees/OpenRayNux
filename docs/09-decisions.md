@@ -7481,3 +7481,33 @@ The slice now covers creating and claiming a one-step task, requesting an AI pro
 reviewing and approving it, executing it, completing it, and cancelling it. Multi-step
 continuation, proposal listing, execution history, provider credential setup, full CLI parity
 and unresolved-effect adjudication remain out of scope and are decided separately.
+
+### Amendment — 2026-12-05: conversational normal mode (P2)
+
+This amendment adds a normal mode; it does not rewrite the decision or the earlier
+amendment. The line-oriented surface above remains available as advanced mode.
+
+Normal mode composes the existing RPCs through a thin shared facade,
+`orxnuctl::workflow`, so task ids, worker labels, claim generations, proposal ids and
+method names are generated or retained internally rather than typed by a person. The
+TUI still names no domain, store, task-engine, policy, capability or daemon type; it
+renders daemon replies and keeps only transient presentation state. The facade adds no
+new protocol method and no daemon-side workflow object, so the daemon stays the sole
+authority for task transitions, approvals and verdicts.
+
+The full staged approval workflow from the earlier amendment is unchanged and is
+reused, not reimplemented: a model-initiated read still needs a fresh challenge-bearing
+preview and an explicit decision, the review card is still gated by terminal geometry,
+and decline remains available when confirmation does not fit. Conversational words are
+never treated as approval. One request completes one governed step; an
+`awaiting-next-step` boundary is reported and not crossed automatically (ADR-0047).
+
+Cancellation now implements OD-007: one key records a submitted request and sends no
+RPC; a second explicit key submits `task/cancel`. The three outcomes stay distinct, and
+"execution actually stopped" has no producer because no `task/cancel` reply carries
+process-control evidence. This closes REM-005's UI half without changing its invariant.
+
+Still out of scope and not claimed: persistent sessions or history RPCs, proposal
+listing, execution-history queries, human adjudication, provider setup in the TUI,
+automatic multi-step continuation and any background driver. ADR-0060's revisit
+condition applies if another client adopts the facade.

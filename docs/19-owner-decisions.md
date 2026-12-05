@@ -92,7 +92,7 @@
 - **Required distinctions.** Cancellation request submitted; cancellation confirmed by the server; execution actually stopped. Never claim execution stopped without evidence.
 - **Owner rationale.** Truthful reporting of uncertain execution state.
 - **Related packages.** REM-005.
-- **Technical specification status.** SPECIFICATION PENDING for exact UI flow/assertions.
+- **Technical specification status.** SPECIFICATION PENDING historically; the exact UI flow is now implemented in P2 (V-113). The first key records a submitted request without sending an RPC; the second explicit key sends `task/cancel`; a lost response stays unknown; "execution stopped" is never claimed without process evidence, which this route does not provide.
 - **Evidence.** `crates/orxnu-tui/src/main.rs:106`; `crates/orxnu-tui/src/app.rs:1216-1255`.
 - **Decision date.** 2026-11-27. **Status.** SELECTED.
 

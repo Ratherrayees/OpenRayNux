@@ -52,7 +52,7 @@ Owner decisions referenced below are recorded in `docs/19-owner-decisions.md` wi
 - **B. Evidence provenance.** Source: `crates/orxnu-tui/src/main.rs:106` (bare `'c'` → cancel); `crates/orxnu-tui/src/app.rs:1216-1255`. Tests exist in `app.rs`; not executed here.
 - **C. Classification provenance.** CONFIRMED ACTIONABLE DEFECT / P1; mandatory.
 - **D. v1.0.0 applicability.** MANDATORY under OD-007 two-step confirmation with truthful status. Not active-execution interruption (OD-012…015).
-- **E. Verification and closure.** Acceptance: key-event matrix for selected contract, confirm/reject paths, review-overlay guard, truthful request-vs-confirmed status. Residual: exact UI semantics specification pending. **Source VERIFIED; NOT IMPLEMENTED.**
+- **E. Verification and closure.** Acceptance: key-event matrix for selected contract, confirm/reject paths, review-overlay guard, truthful request-vs-confirmed status. `orxnuctl::workflow::cancel` now requires two explicit presses, sends no RPC on the first, treats a lost response as unknown, distinguishes daemon confirmation from the unproven "execution stopped" state, and `abandon_cancel` closes an unsubmitted confirmation on Escape. Key and fake-RPC tests cover all of these. **IMPLEMENTED in P2; V-113.**
 
 ## REM-006 — CLI exit semantics
 

@@ -26,5 +26,7 @@
 #![deny(missing_docs)]
 
 pub mod app;
+pub mod conversation;
 
 pub use app::{App, Input, Notice};
+pub use conversation::{Composer, Conversation};

@@ -3,14 +3,19 @@
 use std::io::{self, Stdout};
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use orxnu_tui::app::ReviewGeometry;
+use orxnu_tui::app::{MIN_REVIEW_PANE_WIDTH, ReviewGeometry, Rpc};
+use orxnu_tui::conversation::{self, Conversation};
 use orxnu_tui::{App, Input};
 use orxnuctl::approval::{safe_recipient, safe_text};
 use orxnuctl::task::{disclosure_prose_complete, safe_disclosure_prose};
+use orxnuctl::workflow::{self, CancelStage};
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -22,42 +27,86 @@ use ratatui::{
 };
 use serde_json::Value;
 
+/// Restores the terminal even when the event loop unwinds.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
+    }
+}
+
 fn main() -> io::Result<()> {
     let mut app = App::new();
     app.refresh();
 
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
-    let result = run(&mut terminal, &mut app);
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let mut conversation = Conversation::new();
+    let result = run(&mut terminal, &mut app, &mut conversation);
     terminal.show_cursor()?;
     result
 }
 
-fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
+fn run(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    conversation: &mut Conversation,
+) -> io::Result<()> {
     loop {
-        terminal.draw(|frame| draw(frame, app))?;
+        if conversation.advanced() {
+            terminal.draw(|frame| draw(frame, app))?;
+        } else {
+            terminal.draw(|frame| {
+                conversation::render(frame, frame.area(), conversation, app.status.as_ref())
+            })?;
+        }
         let size = terminal.size()?;
         let screen = Rect::new(0, 0, size.width, size.height);
-        if let Some(review) = app.review.as_ref() {
-            debug_assert_eq!(
-                review_fits(screen, review),
-                review_geometry(screen, review).fits()
-            );
-            app.set_review_geometry(review_geometry(screen, review));
+        if conversation.advanced() {
+            if let Some(review) = app.review.as_ref() {
+                debug_assert_eq!(
+                    review_fits(screen, review),
+                    review_geometry(screen, review).fits()
+                );
+                app.set_review_geometry(review_geometry(screen, review));
+            }
+        } else if let Some(review) = conversation.session().review() {
+            // Fail closed: a card whose disclosure prose is incomplete can never fit.
+            let required =
+                conversation::review_required_height(conversation.session(), screen.width);
+            let fits = disclosure_prose_complete(review.preview())
+                && screen.width >= MIN_REVIEW_PANE_WIDTH
+                && screen.height >= required.saturating_add(8);
+            conversation.set_review_fits(fits);
         }
         if !event::poll(std::time::Duration::from_millis(250))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
+        let incoming = event::read()?;
+        if let Event::Paste(text) = incoming {
+            if !conversation.advanced() {
+                conversation.composer_mut().paste(&text);
+            }
+            continue;
+        }
+        let Event::Key(key) = incoming else {
             continue;
         };
         if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if !conversation.advanced() {
+            let visible = screen.height.saturating_sub(8) as usize;
+            handle_conversation_key(app, conversation, key, visible);
+            if app.should_quit {
+                return Ok(());
+            }
             continue;
         }
 
@@ -111,6 +160,105 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
             return Ok(());
         }
     }
+}
+
+/// Handles one key in normal (conversational) mode.
+///
+/// Command letters are active only while the composer is empty, so ordinary words such
+/// as "c" or "d" can always be typed. Escape is the safe exit from every unsubmitted
+/// state: an open confirmation first, then a nonempty composer, then help/advanced,
+/// then the application itself.
+fn handle_conversation_key<R: Rpc>(
+    app: &mut App<R>,
+    conversation: &mut Conversation,
+    key: crossterm::event::KeyEvent,
+    visible: usize,
+) {
+    use crossterm::event::KeyEventKind;
+
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
+    if conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation
+        && key.code == KeyCode::Esc
+    {
+        workflow::abandon_cancel(conversation.session_mut());
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            if !conversation.composer().is_empty() {
+                conversation.composer_mut().clear();
+            } else if conversation.help() || conversation.advanced() {
+                // Both toggles are presentation-only; turning them off loses no work.
+                if conversation.advanced() {
+                    conversation.toggle_advanced();
+                } else {
+                    conversation.toggle_help();
+                }
+            } else {
+                app.should_quit = true;
+            }
+        }
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            conversation.composer_mut().newline();
+        }
+        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            conversation.composer_mut().newline();
+        }
+        KeyCode::Enter => {
+            let intent = conversation.composer().text();
+            conversation.composer_mut().clear();
+            workflow::submit(app.client(), conversation.session_mut(), &intent);
+            conversation.follow_bottom();
+        }
+        KeyCode::Backspace => conversation.composer_mut().backspace(),
+        KeyCode::Delete => conversation.composer_mut().delete(),
+        KeyCode::Left => conversation.composer_mut().left(),
+        KeyCode::Right => conversation.composer_mut().right(),
+        KeyCode::Up => {
+            if conversation.composer().lines().len() > 1 {
+                conversation.composer_mut().up();
+            } else {
+                conversation.scroll_up();
+            }
+        }
+        KeyCode::Down => {
+            if conversation.composer().lines().len() > 1 {
+                conversation.composer_mut().down();
+            } else {
+                conversation.scroll_down(visible);
+            }
+        }
+        KeyCode::PageUp => conversation.page_up(visible.max(1)),
+        KeyCode::PageDown => conversation.page_down(visible.max(1)),
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            conversation.toggle_advanced();
+        }
+        KeyCode::Char(_) if !conversation.composer().is_empty() => {
+            if let KeyCode::Char(character) = key.code {
+                conversation.composer_mut().insert(character);
+            }
+        }
+        KeyCode::Char('?') if conversation.composer().is_empty() => conversation.toggle_help(),
+        KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::ALT) => {
+            workflow::decide(app.client(), conversation.session_mut(), true)
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
+            workflow::decide(app.client(), conversation.session_mut(), false)
+        }
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::ALT) => {
+            workflow::execute(app.client(), conversation.session_mut())
+        }
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::ALT) => {
+            let confirmed =
+                conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation;
+            workflow::cancel(app.client(), conversation.session_mut(), confirmed);
+        }
+        KeyCode::Char(character) => conversation.composer_mut().insert(character),
+        _ => {}
+    }
+    conversation.follow_bottom();
 }
 
 /// One layout definition shared by rendering and the confirmation gate. If these ever
@@ -561,6 +709,7 @@ mod tests {
     use super::*;
     use orxnuctl::approval::{ApprovalStart, PreviewRequests, begin_approval};
     use orxnuctl::client::ClientError;
+    use orxnuctl::workflow::{CancelStage, Phase};
     use ratatui::backend::TestBackend;
     use serde_json::json;
     use std::sync::Mutex;
@@ -1388,5 +1537,139 @@ mod tests {
             text.contains("q quit"),
             "key hints must survive a long notice: {text}"
         );
+    }
+
+    // ---- P2 conversational input ----
+
+    struct ConversationalFake {
+        calls: std::sync::Mutex<Vec<String>>,
+        replies: std::sync::Mutex<Vec<Result<Value, orxnuctl::client::ClientError>>>,
+    }
+
+    impl ConversationalFake {
+        fn new(replies: Vec<Result<Value, orxnuctl::client::ClientError>>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                replies: std::sync::Mutex::new(replies),
+            }
+        }
+    }
+
+    impl orxnuctl::approval::PreviewRequests for ConversationalFake {
+        fn call(
+            &self,
+            method: &str,
+            _params: Value,
+        ) -> Result<Value, orxnuctl::client::ClientError> {
+            self.calls.lock().unwrap().push(method.to_owned());
+            self.replies.lock().unwrap().remove(0)
+        }
+    }
+
+    impl orxnu_tui::app::Rpc for ConversationalFake {
+        fn negotiate(&self) -> Result<u16, orxnuctl::client::ClientError> {
+            Ok(1)
+        }
+        fn endpoint(&self) -> &std::path::Path {
+            std::path::Path::new("/tmp/orxnu-tui-conversation-test.sock")
+        }
+    }
+
+    fn conversation_replies() -> Vec<Result<Value, orxnuctl::client::ClientError>> {
+        let id = "tui-0000000000000001";
+        vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(json!({
+                "proposal": { "proposal_id": "p-1", "task_id": id, "status": "pending" },
+                "waiting_for": "human-approval"
+            })),
+            Ok(json!({
+                "preview": {
+                    "proposal_id": "p-1",
+                    "task_id": id,
+                    "proposal_kind": "direct-proposal",
+                    "requires_confirmation": false,
+                    "operation": "text/word-count",
+                    "approval_allowed": true
+                }
+            })),
+            Ok(json!({ "approval": { "digest": "a".repeat(64) } })),
+            Ok(json!({
+                "task": { "id": id, "state": "cancelled", "lease_holder": null },
+                "cancelled": true
+            })),
+        ]
+    }
+
+    #[test]
+    fn conversational_cancellation_needs_two_explicit_presses() {
+        let fake = ConversationalFake::new(conversation_replies());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(
+            app.client(),
+            conv.session_mut(),
+            "Count the words in my notes",
+        );
+        assert_eq!(conv.session().phase(), Phase::ReadyToExecute);
+        let press = |code| crossterm::event::KeyEvent::new(code, KeyModifiers::ALT);
+
+        handle_conversation_key(&mut app, &mut conv, press(KeyCode::Char('c')), 20);
+        assert_eq!(
+            conv.session().cancel_stage(),
+            CancelStage::AwaitingConfirmation
+        );
+        let calls = app.client().calls.lock().unwrap().clone();
+        assert!(!calls.contains(&"task/cancel".to_owned()));
+
+        handle_conversation_key(&mut app, &mut conv, press(KeyCode::Esc), 20);
+        assert_eq!(conv.session().cancel_stage(), CancelStage::None);
+        assert!(
+            !app.client()
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"task/cancel".to_owned())
+        );
+
+        handle_conversation_key(&mut app, &mut conv, press(KeyCode::Char('c')), 20);
+        handle_conversation_key(&mut app, &mut conv, press(KeyCode::Char('c')), 20);
+        assert_eq!(
+            app.client()
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "task/cancel")
+                .count(),
+            1
+        );
+        assert!(
+            conv.session()
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("confirmed by the daemon")
+        );
+    }
+
+    #[test]
+    fn ordinary_letters_can_be_typed_into_the_composer() {
+        let fake = ConversationalFake::new(Vec::new());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        for letter in ['c', 'd', 'e', 'y'] {
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                crossterm::event::KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE),
+                20,
+            );
+        }
+        assert_eq!(conv.composer().text(), "cdey");
+        assert!(app.client().calls.lock().unwrap().is_empty());
+        assert_eq!(conv.session().cancel_stage(), CancelStage::None);
     }
 }
