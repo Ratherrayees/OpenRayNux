@@ -762,6 +762,47 @@ impl<S: SecretsContract + Send + Sync> ProposalProvider for OpenAiCompatibleProv
         &self.config.model
     }
 
+    fn status(&self) -> crate::proposer::ProviderStatus {
+        use crate::proposer::ProviderStatus;
+        use crate::transport::CredentialState;
+
+        let identity =
+            crate::observation::ProviderIdentity::new(&self.config.base_url, &self.config.model);
+        let Some(display) = crate::observation::destination_display(&identity) else {
+            // An endpoint that cannot be shown safely is never branded and never has its
+            // raw URL or query echoed back to a client.
+            return ProviderStatus {
+                available: true,
+                configured: true,
+                mode: "remote",
+                provider: "Custom OpenAI-compatible endpoint".to_owned(),
+                model: "(not reported)".to_owned(),
+                credential: "unknown",
+                active: true,
+            };
+        };
+        let provider = match display.host.as_str() {
+            "openrouter.ai" | "api.openrouter.ai" => "OpenRouter",
+            "api.groq.com" => "Groq",
+            "api.openai.com" => "OpenAI",
+            _ => "Custom OpenAI-compatible endpoint",
+        };
+        let credential = match self.credential_state() {
+            CredentialState::Ready => "present",
+            CredentialState::Absent(_) => "missing",
+            CredentialState::StoreUnavailable(_) => "unavailable",
+        };
+        ProviderStatus {
+            available: true,
+            configured: true,
+            mode: "remote",
+            provider: provider.to_owned(),
+            model: display.model.clone(),
+            credential,
+            active: true,
+        }
+    }
+
     fn complete(&self, ctx: &ProposalContext) -> Result<String, ProviderError> {
         let body = self.request_body(ctx)?;
         // `Runtime::ai_propose` is async, so the provider must be too. Rather than make
@@ -2056,6 +2097,64 @@ mod tests {
                 parse_response(&decoded).is_err(),
                 "a bodiless status must not produce a proposal: {status}"
             );
+        }
+    }
+
+    struct StatusSecrets;
+    impl SecretsContract for StatusSecrets {
+        type Error = std::io::Error;
+        fn get(&self, _r: &SecretRef) -> Result<SecretLookup, Self::Error> {
+            Ok(SecretLookup::Found(zeroize::Zeroizing::new(String::new())))
+        }
+        fn set(&self, _r: &SecretRef, _v: &str) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn delete(&self, _r: &SecretRef) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn provider_status_names_known_providers_without_echoing_the_endpoint() {
+        use crate::proposer::ProposalProvider;
+        let provider = OpenAiCompatibleProvider::new(
+            ProviderConfig::new(
+                "https://openrouter.ai/api/v1",
+                "liquid/lfm-3-1.7b:free",
+                SecretRef::new("provider-api-key", "local"),
+            ),
+            StatusSecrets,
+        );
+        let status = provider.status();
+        assert_eq!(status.mode, "remote");
+        assert_eq!(status.provider, "OpenRouter");
+        assert_eq!(status.model, "liquid/lfm-3-1.7b:free");
+        assert_eq!(status.credential, "missing");
+        let rendered = serde_json::to_string(&status).expect("serializable");
+        assert!(!rendered.contains("openrouter.ai"));
+        assert!(!rendered.contains("provider-api-key"));
+    }
+
+    #[test]
+    fn hostile_endpoint_is_never_branded_or_echoed() {
+        use crate::proposer::ProposalProvider;
+        let provider = OpenAiCompatibleProvider::new(
+            ProviderConfig::new(
+                "https://user:synthetic-secret@evil.example/v1?key=synthetic-value",
+                "m",
+                SecretRef::new("provider-api-key", "local"),
+            ),
+            StatusSecrets,
+        );
+        let status = provider.status();
+        assert_eq!(status.provider, "Custom OpenAI-compatible endpoint");
+        assert_eq!(status.model, "(not reported)");
+        let rendered = serde_json::to_string(&status).expect("serializable");
+        for secret in ["synthetic-secret", "synthetic-value", "user:"] {
+            assert!(!rendered.contains(secret), "status leaked endpoint data");
         }
     }
 }

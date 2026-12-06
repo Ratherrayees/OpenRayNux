@@ -1636,6 +1636,16 @@ async fn route<S: SecretsContract>(
             insert_argv_disclosure(&mut reply, status.argv_payload().cloned());
             Ok(reply)
         }
+        Method::ProviderStatus => {
+            // Read-only and deliberately outside the governed mutex: describing the
+            // configured destination and credential category needs no task state, and a
+            // slow provider call must not be able to block a status read.
+            let status = provider.as_ref().map_or_else(
+                crate::proposer::ProviderStatus::not_configured,
+                |proposer| proposer.status(),
+            );
+            Ok(json!(status))
+        }
         Method::DaemonVersion => Ok(json!({
             "current": orxnud_protocol::version::PROTOCOL_VERSION.as_u16(),
             "supported": [orxnud_protocol::version::PROTOCOL_VERSION.as_u16()],

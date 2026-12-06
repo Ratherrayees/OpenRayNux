@@ -35,7 +35,7 @@
 //! real adapter is one implementation of [`ProposalProvider`] away, and it will need
 //! the V-67 protected-parameter channel before it carries anything sensitive.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A provider that cannot be reached.
 #[derive(Debug, thiserror::Error)]
@@ -440,6 +440,58 @@ pub struct ProposalContext {
     pub disclosures: crate::observation::DisclosureBatch,
 }
 
+/// Read-only, non-secret description of the daemon's active provider.
+///
+/// Every field is safe to put on the wire: no credential value, no raw endpoint with
+/// userinfo or query, no challenge and no backend diagnostic text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProviderStatus {
+    /// The status call itself succeeded.
+    pub available: bool,
+    /// The daemon has a provider configured.
+    pub configured: bool,
+    /// `remote`, `scripted` or `not-configured`.
+    pub mode: &'static str,
+    /// Conservative provider label; unknown endpoints are never branded.
+    pub provider: String,
+    /// The configured model identifier, bounded and sanitized.
+    pub model: String,
+    /// `present`, `missing`, `unavailable`, `not-applicable` or `unknown`.
+    pub credential: &'static str,
+    /// Whether this is the daemon's active configuration.
+    pub active: bool,
+}
+
+impl ProviderStatus {
+    /// No provider is configured. A refusal, not a fallback.
+    #[must_use]
+    pub fn not_configured() -> Self {
+        Self {
+            available: true,
+            configured: false,
+            mode: "not-configured",
+            provider: "Not configured".to_owned(),
+            model: "(none)".to_owned(),
+            credential: "not-applicable",
+            active: false,
+        }
+    }
+
+    /// The provider could not describe itself safely.
+    #[must_use]
+    pub fn unavailable() -> Self {
+        Self {
+            available: false,
+            configured: false,
+            mode: "unknown",
+            provider: "Unavailable".to_owned(),
+            model: "(not reported)".to_owned(),
+            credential: "unknown",
+            active: false,
+        }
+    }
+}
+
 /// A source of proposal text.
 ///
 /// The return type is `String` on purpose. Whatever a real provider sends — JSON,
@@ -467,6 +519,12 @@ pub trait ProposalProvider: Send + Sync {
     /// request happens before this trait is touched.
     fn destination(&self) -> Option<crate::observation::ProviderIdentity> {
         None
+    }
+
+    /// Read-only description of this provider. The default is fail-closed: a provider
+    /// that cannot describe itself safely reports `unavailable`, never a guessed brand.
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus::unavailable()
     }
 
     /// Produces proposal text for a task, or fails.
@@ -517,6 +575,18 @@ impl ProposalProvider for ScriptedProvider {
 
     fn model_id(&self) -> &str {
         &self.model
+    }
+
+    fn status(&self) -> ProviderStatus {
+        ProviderStatus {
+            available: true,
+            configured: true,
+            mode: "scripted",
+            provider: "Scripted test provider".to_owned(),
+            model: self.model.clone(),
+            credential: "not-applicable",
+            active: true,
+        }
     }
 
     fn complete(&self, _ctx: &ProposalContext) -> Result<String, ProviderError> {

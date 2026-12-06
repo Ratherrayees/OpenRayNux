@@ -184,6 +184,12 @@ pub struct Conversation {
     review_fits: bool,
     /// Semantic theme used by every widget.
     theme: Theme,
+    /// Last read-only `provider/status` reply, verbatim as non-secret JSON.
+    provider_status: Option<Value>,
+    /// Safe compatibility/availability notice when status cannot be obtained.
+    provider_notice: Option<String>,
+    /// Whether the read-only settings/status view is showing.
+    settings: bool,
     /// Number of workflow events seen on the last event-loop pass. Used to detect new
     /// output without letting an unrelated key press move the reader's position.
     last_event_count: usize,
@@ -210,6 +216,9 @@ impl Conversation {
             advanced: false,
             review_fits: false,
             theme: Theme::detect(),
+            provider_status: None,
+            provider_notice: None,
+            settings: false,
             last_event_count: 0,
             new_output: false,
         }
@@ -349,6 +358,41 @@ impl Conversation {
         self.theme.cycle();
     }
 
+    /// Last provider status reply, if any.
+    #[must_use]
+    pub fn provider_status(&self) -> Option<&Value> {
+        self.provider_status.as_ref()
+    }
+
+    /// Provider status compatibility/availability notice.
+    #[must_use]
+    pub fn provider_notice(&self) -> Option<&str> {
+        self.provider_notice.as_deref()
+    }
+
+    /// Whether the read-only settings view is open.
+    #[must_use]
+    pub const fn settings(&self) -> bool {
+        self.settings
+    }
+
+    /// Toggle the read-only settings view.
+    pub fn toggle_settings(&mut self) {
+        self.settings = !self.settings;
+    }
+
+    /// Records a successful provider status reply.
+    pub fn set_provider_status(&mut self, status: Value) {
+        self.provider_status = Some(status);
+        self.provider_notice = None;
+    }
+
+    /// Records why provider status is unavailable. The text must already be safe.
+    pub fn set_provider_notice(&mut self, notice: impl Into<String>) {
+        self.provider_status = None;
+        self.provider_notice = Some(notice.into());
+    }
+
     /// A cheap fingerprint of everything the renderer draws. The event loop uses it to
     /// redraw only when something actually changed, instead of redrawing at the poll rate.
     #[must_use]
@@ -367,6 +411,12 @@ impl Conversation {
             review: self.session.review().is_some(),
             review_fits: self.review_fits,
             theme: self.theme,
+            settings: self.settings,
+            provider_status: self
+                .provider_status
+                .as_ref()
+                .map_or_else(String::new, Value::to_string),
+            provider_notice: self.provider_notice.clone().unwrap_or_default(),
             composer: self.composer.text(),
             notice: notice.map_or_else(String::new, |n| n.text.clone()),
             connected: status.is_some(),
@@ -386,6 +436,9 @@ pub struct FrameKey {
     review: bool,
     review_fits: bool,
     theme: Theme,
+    settings: bool,
+    provider_status: String,
+    provider_notice: String,
     composer: String,
     notice: String,
     connected: bool,

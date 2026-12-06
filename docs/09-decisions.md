@@ -3347,6 +3347,14 @@ decoded bodies over the ceiling are refused with the distinct reason
 `provider-http-framing-invalid`, not reported as a malformed model answer or an
 authentication failure. Cites V-112.
 
+**Amendment: read-only provider status (P2.2 Phase B).** A closed `provider/status`
+method now reports the daemon's active provider label, model, mode, configuration state
+and a safe credential category. It is additive, read-only and performs no provider
+request. Unknown endpoints are labelled `Custom OpenAI-compatible endpoint`, never
+branded from their URL; no raw endpoint, userinfo, query, challenge or secret value is
+returned. An older daemon without the method yields a compatibility notice in the TUI,
+not a guessed provider. No fallback, switching, catalogue or credential path is added.
+
 `OpenAiCompatibleProvider<S>` speaks
 OpenAI-compatible `chat/completions` over HTTP/1.1, is injected per `Runtime`, resolves its
 credential through `SecretsContract`, and returns text only. `ProviderError` grew from one

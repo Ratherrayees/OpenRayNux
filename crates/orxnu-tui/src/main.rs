@@ -36,6 +36,7 @@ use ratatui::{
 use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
 #[cfg(test)]
 use serde_json::Value;
+use serde_json::json;
 
 /// Restores the terminal even when the event loop unwinds.
 struct TerminalGuard;
@@ -44,6 +45,26 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableBracketedPaste);
+    }
+}
+
+/// Reads the daemon's active provider configuration. This is a local IPC read: no
+/// provider request, no credential value for display and no configuration mutation.
+fn refresh_provider_status<R: Rpc>(app: &App<R>, conversation: &mut Conversation) {
+    match app.client().call("provider/status", json!({})) {
+        Ok(status) => conversation.set_provider_status(status),
+        Err(error) => {
+            let reason = error.structured_reason().unwrap_or_default();
+            let notice = if reason.contains("method-not-found") || reason.contains("unknown-method")
+            {
+                "This daemon does not expose provider status; use daemon startup flags to configure the provider."
+            } else if matches!(error, orxnuctl::client::ClientError::Unavailable { .. }) {
+                "The daemon is unavailable; provider status cannot be reported."
+            } else {
+                "Provider status is unavailable on this daemon."
+            };
+            conversation.set_provider_notice(notice);
+        }
     }
 }
 
@@ -58,6 +79,7 @@ fn main() -> io::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     let mut conversation = Conversation::new();
+    refresh_provider_status(&app, &mut conversation);
     let result = run(&mut terminal, &mut app, &mut conversation);
     terminal.show_cursor()?;
     result
@@ -162,6 +184,8 @@ fn handle_conversation_key<R: Rpc>(
     if key.code == KeyCode::Esc {
         if conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation {
             workflow::abandon_cancel(conversation.session_mut());
+        } else if conversation.settings() {
+            conversation.toggle_settings();
         } else if !conversation.composer().is_empty() {
             conversation.composer_mut().clear();
         } else if conversation.advanced() {
@@ -179,6 +203,10 @@ fn handle_conversation_key<R: Rpc>(
     // is the defect fixed in P2.1.1: previously, with a nonempty composer, Alt+y/d/e/c
     // silently inserted ordinary letters instead of acting.
     match key.code {
+        KeyCode::Char('s') if alt => {
+            conversation.toggle_settings();
+            return;
+        }
         KeyCode::Char('d') if ctrl && !shift && !alt => {
             conversation.toggle_advanced();
             return;
@@ -1849,5 +1877,67 @@ mod tests {
         assert_ne!(conv.theme(), before);
         assert!(app.client().calls.lock().unwrap().is_empty());
         assert!(conv.session().events().is_empty());
+    }
+
+    #[test]
+    fn alt_s_opens_settings_and_escape_closes_it() {
+        let fake = ConversationalFake::new(Vec::new());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Char('s'), KeyModifiers::ALT),
+            20,
+        );
+        assert!(conv.settings());
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Esc, KeyModifiers::NONE),
+            20,
+        );
+        assert!(!conv.settings());
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn old_daemon_status_failure_is_a_compatibility_notice() {
+        let fake = ConversationalFake::new(vec![Err(ClientError::Refused {
+            code: -32601,
+            message: "method not found".to_owned(),
+            reason: Some("method-not-found".to_owned()),
+            detail: None,
+        })]);
+        let app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        refresh_provider_status(&app, &mut conv);
+        assert!(conv.provider_status().is_none());
+        assert!(
+            conv.provider_notice()
+                .unwrap()
+                .contains("does not expose provider status")
+        );
+    }
+
+    #[test]
+    fn provider_status_reply_is_stored_without_a_provider_request() {
+        let fake = ConversationalFake::new(vec![Ok(json!({
+            "available": true,
+            "configured": true,
+            "mode": "remote",
+            "provider": "Groq",
+            "model": "allam-2-7b",
+            "credential": "present",
+            "active": true
+        }))]);
+        let app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        refresh_provider_status(&app, &mut conv);
+        assert_eq!(conv.provider_status().unwrap()["provider"], "Groq");
+        assert_eq!(
+            app.client().calls.lock().unwrap().as_slice(),
+            &["provider/status".to_owned()]
+        );
     }
 }

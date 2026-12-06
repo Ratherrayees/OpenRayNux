@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 pub enum Method {
     /// Liveness and identity. The only method that must always exist.
     DaemonStatus,
+    /// Read-only view of the active AI provider configuration.
+    ///
+    /// Never mutates configuration, credentials, tasks or approvals.
+    ProviderStatus,
     /// The daemon's protocol version range.
     DaemonVersion,
     /// Which capabilities are registered and their health.
@@ -158,8 +162,9 @@ impl Method {
     ///
     /// The single place the set is written down. `all_method_names` reads it, so a
     /// new variant cannot be added without appearing there too.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::DaemonStatus,
+        Self::ProviderStatus,
         Self::DaemonVersion,
         Self::CapabilityList,
         Self::Echo,
@@ -185,6 +190,7 @@ impl Method {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::DaemonStatus => "daemon/status",
+            Self::ProviderStatus => "provider/status",
             Self::DaemonVersion => "daemon/version",
             Self::CapabilityList => "capability/list",
             Self::Echo => "daemon/echo",
@@ -217,6 +223,7 @@ impl Method {
     pub fn from_wire(name: &str) -> Option<Self> {
         match name {
             "daemon/status" => Some(Self::DaemonStatus),
+            "provider/status" => Some(Self::ProviderStatus),
             "daemon/version" => Some(Self::DaemonVersion),
             "capability/list" => Some(Self::CapabilityList),
             "daemon/echo" => Some(Self::Echo),
@@ -325,5 +332,15 @@ mod tests {
         for name in all_method_names() {
             assert!(name.contains('/'), "method {name} is not namespaced");
         }
+    }
+
+    #[test]
+    fn provider_status_is_a_registered_read_only_method() {
+        assert_eq!(Method::ALL.len(), 20);
+        assert_eq!(Method::ProviderStatus.as_str(), "provider/status");
+        assert_eq!(
+            Method::from_wire("provider/status"),
+            Some(Method::ProviderStatus)
+        );
     }
 }

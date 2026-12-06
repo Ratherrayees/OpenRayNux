@@ -52,12 +52,21 @@ pub fn render(
         status.is_some(),
         conv.advanced(),
         theme,
+        conv.provider_status(),
+        area.width,
     ))
     .block(Block::default().borders(Borders::BOTTOM));
     frame.render_widget(header, chunks[0]);
 
     let review_active = conv.session().review().is_some();
-    let mut body = if conv.session().events().is_empty() {
+    let mut body = if conv.settings() {
+        widgets::settings_lines(
+            conv.provider_status(),
+            conv.provider_notice(),
+            conv.advanced(),
+            theme,
+        )
+    } else if conv.session().events().is_empty() {
         widgets::welcome_lines(theme)
     } else {
         widgets::transcript_lines_with_mode(conv.session(), conv.advanced(), theme)
@@ -82,7 +91,7 @@ pub fn render(
             [
                 "  Enter send · Shift+Enter/Ctrl+J newline · ? help · Ctrl+D advanced",
                 "  PageUp/PageDown scroll · End bottom · Alt+y approve · Alt+d decline",
-                "  Alt+e execute · Alt+c cancel twice · Ctrl+T theme · Esc close/quit",
+                "  Alt+e execute · Alt+c cancel twice · Alt+s status/settings · Ctrl+T theme",
                 "  If Alt is intercepted: Ctrl+Shift+y/d/e, Ctrl+Shift+x cancel.",
             ]
             .iter()
@@ -147,6 +156,7 @@ pub fn render(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+    use serde_json::json;
 
     fn rendered(conv: &Conversation, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a test terminal");
@@ -171,7 +181,7 @@ mod tests {
         assert!(small.contains("OpenRayNux") && small.contains("PERSONAL AI WORKSPACE"));
         let large = rendered(&conv, 120, 40);
         assert!(large.contains("PERSONAL AI WORKSPACE"));
-        assert!(large.contains("theme:"));
+        assert!(large.contains("daemon: unavailable"));
     }
 
     #[test]
@@ -197,5 +207,44 @@ mod tests {
             .collect();
         let expected = 1 + ratatui::text::Span::raw(prefix).width() as u16;
         assert_eq!(terminal.backend().cursor_position().x, expected);
+    }
+
+    #[test]
+    fn provider_identity_is_visible_and_never_leaks_sensitive_url_parts() {
+        let mut conv = Conversation::new();
+        conv.set_provider_status(json!({
+            "available": true,
+            "configured": true,
+            "mode": "remote",
+            "provider": "OpenRouter",
+            "model": "liquid/lfm-3-1.7b:free",
+            "credential": "present",
+            "active": true
+        }));
+        let compact = rendered(&conv, 80, 24);
+        assert!(compact.contains("AI OpenRouter"), "compact: {compact}");
+        assert!(!compact.contains("liquid/lfm"));
+        let wide = rendered(&conv, 120, 40);
+        assert!(wide.contains("AI OpenRouter / liquid/lfm-3-1.7b:free"));
+    }
+
+    #[test]
+    fn settings_view_is_read_only_and_shows_credential_state() {
+        let mut conv = Conversation::new();
+        conv.set_provider_status(json!({
+            "available": true,
+            "configured": true,
+            "mode": "scripted",
+            "provider": "Scripted test provider",
+            "model": "scripted/none",
+            "credential": "not-applicable",
+            "active": true
+        }));
+        conv.toggle_settings();
+        let shown = rendered(&conv, 80, 24);
+        assert!(shown.contains("SETTINGS · READ ONLY"), "settings: {shown}");
+        assert!(shown.contains("Scripted test provider"));
+        assert!(shown.contains("NOT-APPLICABLE"));
+        assert!(shown.contains("switching in the TUI"));
     }
 }

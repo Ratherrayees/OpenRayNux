@@ -258,28 +258,120 @@ pub fn header_lines(
     connected: bool,
     advanced: bool,
     theme: Theme,
+    provider: Option<&Value>,
+    width: u16,
 ) -> Vec<Line<'static>> {
     let mode = if advanced {
         "advanced · Ctrl+D normal"
     } else {
         "normal · Ctrl+D advanced"
     };
-    vec![
-        Line::from(Span::styled("OpenRayNux", theme.primary())),
-        Line::from(vec![
-            Span::styled("  PERSONAL AI WORKSPACE", theme.muted()),
-            Span::raw("  ·  "),
-            Span::raw(format!(
-                "daemon: {} · {mode} · {phase} · theme: {}",
-                if connected {
-                    "connected"
-                } else {
-                    "unavailable"
-                },
-                theme.kind().label()
-            )),
-        ]),
-    ]
+    let mut brand = vec![Line::from(Span::styled("OpenRayNux", theme.primary()))];
+    if let Some(provider) = provider {
+        let label = provider
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(safe_text)
+            .unwrap_or_else(|| "Unknown".to_owned());
+        let model = provider
+            .get("model")
+            .and_then(Value::as_str)
+            .map(safe_text)
+            .unwrap_or_else(|| "(not reported)".to_owned());
+        // The identity comes first so it survives narrow terminals; the model is added
+        // only where there is room for it.
+        if width >= 120 {
+            brand[0]
+                .spans
+                .push(Span::raw(format!(" · AI {label} / {model}")));
+        } else {
+            brand[0].spans.push(Span::raw(format!(" · AI {label}")));
+        }
+    }
+    brand.push(Line::from(vec![
+        Span::styled("  PERSONAL AI WORKSPACE", theme.muted()),
+        Span::raw("  ·  "),
+        Span::raw(format!(
+            "daemon: {} · {mode} · {phase}",
+            if connected {
+                "connected"
+            } else {
+                "unavailable"
+            }
+        )),
+    ]));
+    brand
+}
+
+/// Read-only settings/status view. No credential value, raw endpoint or challenge is
+/// read from the status reply; only the fixed non-secret fields are displayed.
+pub fn settings_lines(
+    status: Option<&Value>,
+    notice: Option<&str>,
+    advanced: bool,
+    theme: Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(Span::styled("SETTINGS · READ ONLY", theme.warning())),
+        Line::from("  Active configuration comes from the running daemon."),
+    ];
+    if let Some(notice) = notice {
+        lines.push(Line::from(Span::styled(
+            format!("  {notice}"),
+            theme.warning(),
+        )));
+    }
+    if let Some(status) = status {
+        let field = |key: &str, fallback: &str| {
+            status
+                .get(key)
+                .and_then(Value::as_str)
+                .map(safe_text)
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        lines.push(Line::from(format!(
+            "  AI PROVIDER   {}",
+            field("provider", "Unknown")
+        )));
+        lines.push(Line::from(format!(
+            "  ACTIVE MODEL  {}",
+            field("model", "(not reported)")
+        )));
+        lines.push(Line::from(format!(
+            "  MODE          {}",
+            field("mode", "unknown")
+        )));
+        lines.push(Line::from(format!(
+            "  CREDENTIAL    {}",
+            field("credential", "unknown").to_ascii_uppercase()
+        )));
+        lines.push(Line::from(format!(
+            "  CONFIGURATION {}",
+            if status.get("active").and_then(Value::as_bool) == Some(true) {
+                "Active · loaded by daemon"
+            } else {
+                "Inactive or unavailable"
+            }
+        )));
+    } else if notice.is_none() {
+        lines.push(Line::from("  Provider status is unavailable."));
+    }
+    lines.push(Line::from(
+        "  Change provider/model with daemon startup flags; switching in the TUI is not available.",
+    ));
+    if advanced {
+        lines.push(Line::from(format!(
+            "  Raw status category: {}",
+            status
+                .and_then(|s| s.get("mode"))
+                .and_then(Value::as_str)
+                .unwrap_or("unavailable")
+        )));
+    }
+    lines.push(Line::from(
+        "  Esc close · Alt+y/d/e/c remain governed by the review state",
+    ));
+    lines
 }
 
 /// Composer lines: placeholder or content, then one contextual hint.
