@@ -7512,6 +7512,21 @@ listing, execution-history queries, human adjudication, provider setup in the TU
 automatic multi-step continuation and any background driver. ADR-0060's revisit
 condition applies if another client adopts the facade.
 
+### Amendment — 2026-12-06: professional visual architecture (P2.2 Phase A)
+
+This amendment adds a visual system; it does not change task, approval or provider
+authority. The renderer is split into `conversation/{mod,theme,widgets,geometry,screen}.rs`
+using the existing Ratatui and Crossterm dependencies. A semantic `Theme` supplies all
+styles, with dark, light, high-contrast and no-color variants and environment-based
+selection (`NO_COLOR`, `TERM=dumb`, `COLORFGBG`, `ORXNU_TUI_THEME`); no blocking terminal
+probe is performed. Every state still has a text marker, so colour is never the sole
+signal. The composer caret now uses displayed text width rather than scalar count.
+
+Review-card geometry has one authoritative calculation shared by renderer and approval
+gate. The event loop redraws only when a frame fingerprint changes and recomputes geometry
+only when review, event count or terminal size changes; idle redraw and repeated offscreen
+allocation are removed. No workflow, protocol, credential or provider behaviour changes.
+
 ### Amendment — 2026-12-05: self-explaining TUI corrections (P2.1.1)
 
 This amendment records usability corrections; it does not change the authority split or

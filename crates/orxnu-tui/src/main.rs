@@ -15,10 +15,11 @@ use orxnu_tui::App;
 use orxnu_tui::Input;
 #[cfg(test)]
 use orxnu_tui::app::ReviewGeometry;
-use orxnu_tui::app::{MIN_REVIEW_PANE_WIDTH, Rpc};
-use orxnu_tui::conversation::{self, Conversation};
+use orxnu_tui::app::Rpc;
+use orxnu_tui::conversation::{self, Conversation, FrameKey, geometry, widgets};
 #[cfg(test)]
 use orxnuctl::approval::{safe_recipient, safe_text};
+#[cfg(test)]
 use orxnuctl::task::disclosure_prose_complete;
 #[cfg(test)]
 use orxnuctl::task::safe_disclosure_prose;
@@ -67,28 +68,46 @@ fn run(
     app: &mut App,
     conversation: &mut Conversation,
 ) -> io::Result<()> {
+    let mut last_frame: Option<FrameKey> = None;
+    let mut last_geometry: Option<(bool, (u16, u16), usize)> = None;
     loop {
         conversation.sync_output();
-        terminal.draw(|frame| {
-            conversation::render(
-                frame,
-                frame.area(),
-                conversation,
-                app.status.as_ref(),
-                app.notice.as_ref(),
-            )
-        })?;
         let size = terminal.size()?;
         let screen = Rect::new(0, 0, size.width, size.height);
-        if let Some(review) = conversation.session().review() {
-            // Fail closed: a card whose disclosure prose is incomplete can never fit.
-            // The same geometry gate is used in both presentation modes.
-            let required =
-                conversation::review_required_height(conversation.session(), screen.width);
-            let fits = disclosure_prose_complete(review.preview())
-                && screen.width >= MIN_REVIEW_PANE_WIDTH
-                && screen.height >= required.saturating_add(8);
-            conversation.set_review_fits(fits);
+
+        // Geometry is measured only when the review, the event count or the terminal
+        // size changes. The same calculation feeds the renderer and the approval gate.
+        let geometry_key = (
+            conversation.session().review().is_some(),
+            (screen.width, screen.height),
+            conversation.session().events().len(),
+        );
+        if last_geometry != Some(geometry_key) {
+            if conversation.session().review().is_some() {
+                let lines = widgets::review_lines(conversation.session(), conversation.theme());
+                let measured =
+                    geometry::measure(conversation.session(), screen.width, screen.height, &lines);
+                conversation.set_review_fits(measured.fits);
+            }
+            last_geometry = Some(geometry_key);
+        }
+
+        let frame_key = conversation.frame_key(
+            app.status.as_ref(),
+            app.notice.as_ref(),
+            (screen.width, screen.height),
+        );
+        if last_frame.as_ref() != Some(&frame_key) {
+            terminal.draw(|frame| {
+                conversation::render(
+                    frame,
+                    frame.area(),
+                    conversation,
+                    app.status.as_ref(),
+                    app.notice.as_ref(),
+                )
+            })?;
+            last_frame = Some(frame_key);
         }
         if !event::poll(std::time::Duration::from_millis(250))? {
             continue;
@@ -162,6 +181,10 @@ fn handle_conversation_key<R: Rpc>(
     match key.code {
         KeyCode::Char('d') if ctrl && !shift && !alt => {
             conversation.toggle_advanced();
+            return;
+        }
+        KeyCode::Char('t') if ctrl && !shift && !alt => {
+            conversation.cycle_theme();
             return;
         }
         KeyCode::Char('y') if alt || fallback => {
@@ -1809,5 +1832,22 @@ mod tests {
         );
         assert!(!conv.advanced());
         assert!(!conv.review_fits());
+    }
+
+    #[test]
+    fn ctrl_t_cycles_theme_without_touching_workflow() {
+        let fake = ConversationalFake::new(Vec::new());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        let before = conv.theme();
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Char('t'), KeyModifiers::CONTROL),
+            20,
+        );
+        assert_ne!(conv.theme(), before);
+        assert!(app.client().calls.lock().unwrap().is_empty());
+        assert!(conv.session().events().is_empty());
     }
 }

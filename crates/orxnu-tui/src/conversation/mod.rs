@@ -1,33 +1,23 @@
-//! The conversational surface state and renderer.
+//! The conversational workspace: presentation state and module boundaries.
 //!
-//! # What lives here
-//!
-//! Only presentation state: a multiline composer, a transcript with scroll position,
-//! help/advanced toggles and the review card's measured geometry. The workflow itself
-//! is `orxnuctl::workflow::Session`; this module renders it and forwards keys. No task,
-//! policy, approval or execution rule is decided here.
-//!
-//! Every transcript entry comes from a workflow event. Nothing is added speculatively:
-//! an entry exists only after a daemon reply or a local refusal, so the screen never
-//! claims progress that did not happen.
+//! Only presentation state lives here. The workflow itself is
+//! `orxnuctl::workflow::Session`; this module renders daemon answers and forwards keys.
+//! No task, policy, approval or execution rule is decided in this crate.
 
-use orxnuctl::approval::{safe_recipient, safe_text};
-use orxnuctl::task::{disclosure_prose_complete, safe_disclosure_prose};
-use orxnuctl::workflow::{EventKind, Phase, Session};
-use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
-    style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
-};
+pub mod geometry;
+pub mod screen;
+pub mod theme;
+pub mod widgets;
+
+pub use screen::render;
+#[allow(unused_imports)]
+pub use theme::{Theme, ThemeKind};
+
+use crate::app::Notice;
+use orxnuctl::workflow::Session;
 use serde_json::Value;
 
 /// A multiline text editor with a visible cursor.
-///
-/// Terminal input is consumed by the event loop one key at a time; the editor never
-/// assumes that a terminal supports an operation it did not report. Enter submits,
-/// Shift+Enter and Ctrl+J insert a newline, and bracketed paste inserts a whole string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Composer {
     lines: Vec<String>,
@@ -192,6 +182,8 @@ pub struct Conversation {
     help: bool,
     advanced: bool,
     review_fits: bool,
+    /// Semantic theme used by every widget.
+    theme: Theme,
     /// Number of workflow events seen on the last event-loop pass. Used to detect new
     /// output without letting an unrelated key press move the reader's position.
     last_event_count: usize,
@@ -217,6 +209,7 @@ impl Conversation {
             help: false,
             advanced: false,
             review_fits: false,
+            theme: Theme::detect(),
             last_event_count: 0,
             new_output: false,
         }
@@ -344,431 +337,67 @@ impl Conversation {
     pub fn has_new_output_below(&self, visible: usize) -> bool {
         self.new_output || (!self.follow && self.scroll + visible < self.session.events().len())
     }
-}
 
-/// Short onboarding shown only while the conversation is empty.
-///
-/// It is part of the transcript, not a permanent dashboard: the first workflow event
-/// replaces it naturally, and nothing here is a claim about daemon state.
-pub fn welcome_lines() -> Vec<Line<'static>> {
-    vec![
-        Line::from(Span::styled(
-            "Welcome to OpenRayNux",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  A personal AI assistant for local, governed actions."),
-        Line::from("  Describe what you want in ordinary language, then press Enter."),
-        Line::from("  OpenRayNux prepares a proposed action; consequential actions pause"),
-        Line::from(
-            "  for your explicit approval. You can decline with Alt+d or cancel with Alt+c.",
-        ),
-        Line::from("  Press ? for help, or Ctrl+D for advanced details."),
-    ]
-}
-
-/// Rewrites a workflow error into a useful next step without hiding its category in
-/// advanced mode. Only fixed words are matched; no backend prose is echoed.
-fn friendly_event_text(text: &str, advanced: bool) -> String {
-    const PROVIDER_HINTS: [(&str, &str); 10] = [
-        (
-            "provider-not-configured",
-            "No AI provider is configured. Start the daemon with --provider-base-url and --provider-model; this cannot be changed from the TUI yet.",
-        ),
-        (
-            "provider-credential-absent",
-            "No AI provider credential is stored. Set one in a terminal with: orxnuctl provider credential set < key.txt",
-        ),
-        (
-            "provider-credential-store-unavailable",
-            "The credential store is unavailable on this host. Check the keyring service; no credential value was read or shown.",
-        ),
-        (
-            "provider-unreachable",
-            "The configured AI provider could not be reached. Check its network/URL and try a new request; nothing was retried automatically.",
-        ),
-        (
-            "provider-timeout",
-            "The configured AI provider did not answer in time. Check its status and try a new request; nothing was retried automatically.",
-        ),
-        (
-            "provider-authentication-failed",
-            "The provider rejected its credential. Replace it in a terminal with: orxnuctl provider credential set < key.txt",
-        ),
-        (
-            "provider-rate-limited",
-            "The provider is rate limiting requests. Wait and try a new request; nothing was retried automatically.",
-        ),
-        (
-            "provider-server-error",
-            "The provider reported a server error. Try again later; nothing was retried automatically.",
-        ),
-        (
-            "provider-response-malformed",
-            "The provider returned a response this build cannot read. No action was approved.",
-        ),
-        (
-            "provider-http-framing-invalid",
-            "The provider's HTTP response framing was invalid. No action was approved.",
-        ),
-    ];
-    if advanced {
-        return text.to_owned();
+    /// Current theme.
+    #[must_use]
+    pub const fn theme(&self) -> Theme {
+        self.theme
     }
-    for (category, guidance) in PROVIDER_HINTS {
-        if text.contains(category) {
-            return guidance.to_owned();
+
+    /// Cycle to the next theme. Presentation only.
+    pub fn cycle_theme(&mut self) {
+        self.theme.cycle();
+    }
+
+    /// A cheap fingerprint of everything the renderer draws. The event loop uses it to
+    /// redraw only when something actually changed, instead of redrawing at the poll rate.
+    #[must_use]
+    pub fn frame_key(
+        &self,
+        status: Option<&Value>,
+        notice: Option<&Notice>,
+        size: (u16, u16),
+    ) -> FrameKey {
+        FrameKey {
+            events: self.session.events().len(),
+            scroll: self.scroll,
+            follow: self.follow,
+            help: self.help,
+            advanced: self.advanced,
+            review: self.session.review().is_some(),
+            review_fits: self.review_fits,
+            theme: self.theme,
+            composer: self.composer.text(),
+            notice: notice.map_or_else(String::new, |n| n.text.clone()),
+            connected: status.is_some(),
+            size,
         }
     }
-    if text.contains("the daemon is not running")
-        || text.contains("the daemon could not be reached")
-    {
-        return "The daemon is unavailable. Start orxnud, then relaunch the TUI; nothing was sent or retried.".to_owned();
-    }
-    if text.contains("outcome is unknown") {
-        return "The outcome could not be established. It was not retried or marked successful; inspect the task before acting again.".to_owned();
-    }
-    text.to_owned()
 }
 
-/// One compact, context-sensitive hint line. Only the actions valid now are shown.
-fn contextual_hint(conv: &Conversation) -> &'static str {
-    if conv.session().cancel_stage() == orxnuctl::workflow::CancelStage::AwaitingConfirmation {
-        return "Alt+c confirm cancellation · Esc go back";
-    }
-    if conv.session().review().is_some() {
-        return "Alt+y approve when fully visible · Alt+d decline always";
-    }
-    match conv.session().phase() {
-        Phase::ReadyToExecute => "Alt+e execute · Alt+c cancel · Ctrl+D advanced",
-        Phase::AwaitingReview => "Alt+d decline · Esc close · Ctrl+D advanced",
-        Phase::Done | Phase::Failed => "Type a new request · ? help · Ctrl+D advanced",
-        _ if !conv.composer().is_empty() => {
-            "Enter send · Shift+Enter newline · Esc clear · Ctrl+D advanced"
-        }
-        _ => "Enter send · ? help · Ctrl+D advanced",
-    }
-}
-
-/// Startup and connection notices, with a safe next step for error categories.
-fn notice_lines(notice: Option<&crate::app::Notice>, advanced: bool) -> Vec<Line<'static>> {
-    let Some(notice) = notice else {
-        return Vec::new();
-    };
-    let text = safe_text(&notice.text);
-    if !notice.is_error || advanced {
-        return vec![Line::from(Span::styled(
-            format!("  {text}"),
-            Style::default().fg(if notice.is_error {
-                Color::Red
-            } else {
-                Color::DarkGray
-            }),
-        ))];
-    }
-    let next =
-        if text.contains("daemon status") || text.contains("cannot reach the OpenRayNux daemon") {
-            "  Next: start orxnud, then relaunch the TUI."
-        } else if text.contains("task list") {
-            "  Next: relaunch the TUI; the task list was unavailable."
-        } else if text.contains("version") || text.contains("negotiate") {
-            "  Next: check the daemon version and relaunch the TUI."
-        } else {
-            "  Next: review the message and try again."
-        };
-    vec![
-        Line::from(Span::styled(
-            format!("  {text}"),
-            Style::default().fg(Color::Red),
-        )),
-        Line::from(Span::styled(next, Style::default().fg(Color::Yellow))),
-    ]
-}
-
-/// The transcript as styled lines, newest last.
-pub fn transcript_lines(session: &Session) -> Vec<Line<'static>> {
-    transcript_lines_with_mode(session, false)
-}
-
-fn transcript_lines_with_mode(session: &Session, advanced: bool) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for event in session.events() {
-        let (speaker, colour) = match event.kind {
-            EventKind::Progress => ("OpenRayNux", Color::Green),
-            EventKind::Plan => ("Proposed", Color::Cyan),
-            EventKind::Approval => ("Approval", Color::Yellow),
-            EventKind::Result => ("Result", Color::Green),
-            EventKind::Error => ("Notice", Color::Red),
-            EventKind::Cancellation => ("Cancellation", Color::Yellow),
-        };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{speaker}: "),
-                Style::default().fg(colour).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(safe_text(&friendly_event_text(&event.text, advanced))),
-        ]));
-    }
-    lines
-}
-
-/// The contextual review card. The challenge is never part of it.
-pub fn review_lines(session: &Session) -> Vec<Line<'static>> {
-    let Some(review) = session.review() else {
-        return Vec::new();
-    };
-    let p = review.preview().get("preview");
-    let text = |key: &str| {
-        p.and_then(|p| p.get(key))
-            .and_then(Value::as_str)
-            .map(safe_text)
-            .unwrap_or_else(|| "(not reported)".to_owned())
-    };
-    let number = |key: &str| {
-        p.and_then(|p| p.get("disclosure"))
-            .and_then(|d| d.get(key))
-            .and_then(Value::as_u64)
-            .map(|n| n.to_string())
-    };
-    let recipient = p
-        .and_then(|p| p.get("recipient"))
-        .and_then(Value::as_str)
-        .and_then(safe_recipient)
-        .unwrap_or_else(|| "(not identified)".to_owned());
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "DISCLOSURE REVIEW",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!("  Action:    {}", text("capability"))),
-        Line::from(format!("  Target:    {}", text("path"))),
-        Line::from(format!("  Recipient: {recipient}")),
-    ];
-    if p.and_then(|p| p.get("disclosure"))
-        .and_then(|d| d.get("disclosure_possible"))
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
-        lines.push(Line::from(
-            "  Approving may disclose this file's contents to the provider that asked for the read.",
-        ));
-    }
-    if let Some(summary) = p
-        .and_then(|p| p.get("disclosure"))
-        .and_then(|d| d.get("summary"))
-        .and_then(Value::as_str)
-    {
-        lines.push(Line::from(format!("  {}", safe_disclosure_prose(summary))));
-    }
-    // Numerical ceilings are printed only when the daemon supplied them. Nothing is
-    // invented, and a missing field stays missing rather than becoming a permissive zero.
-    let read = number("read_ceiling_bytes");
-    let disclose = number("observation_ceiling_bytes");
-    let entries = number("max_entries");
-    let effective = number("effective_bytes");
-    if let (Some(read), Some(disclose)) = (read.as_deref(), disclose.as_deref()) {
-        lines.push(Line::from(format!(
-            "  Read up to {read} bytes; disclose up to {disclose} bytes to this provider."
-        )));
-    }
-    if let (Some(entries), Some(effective)) = (entries.as_deref(), effective.as_deref()) {
-        lines.push(Line::from(format!(
-            "  At most {entries} observations; effective disclosure limit {effective} bytes."
-        )));
-    }
-    lines.push(Line::from(
-        "  Only the next step is eligible; approval is single-use.",
-    ));
-    if let Some(reason) = p
-        .and_then(|p| p.get("blocked_reason"))
-        .and_then(Value::as_str)
-    {
-        lines.push(Line::from(format!("  Blocked: {}", safe_text(reason))));
-    }
-    lines.push(Line::from(
-        "  Alt+y approve only when fully visible · Alt+d decline always available",
-    ));
-    lines
-}
-
-/// Measures how many rows the review card needs at a given width.
-#[must_use]
-pub fn review_required_height(session: &Session, width: u16) -> u16 {
-    let lines = review_lines(session);
-    if lines.is_empty() || !disclosure_prose_complete(session.review().unwrap().preview()) {
-        return 1; // fail closed: an unmeasurable card can never be confirmed
-    }
-    let inner = width.saturating_sub(2);
-    let mut buffer = Buffer::empty(Rect::new(0, 0, inner.max(1), 200));
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    ratatui::widgets::Widget::render(paragraph, buffer.area, &mut buffer);
-    let used = (0..buffer.area.height)
-        .rev()
-        .find(|row| (0..buffer.area.width).any(|column| buffer[(column, *row)].symbol() != " "))
-        .map_or(1, |row| row + 1);
-    used.saturating_add(2)
-}
-
-/// Draws the conversational screen. The same renderer serves normal and advanced mode;
-/// advanced mode only adds diagnostic detail, never a second execution path.
-pub fn render(
-    frame: &mut ratatui::Frame<'_>,
-    area: Rect,
-    conv: &Conversation,
-    status: Option<&Value>,
-    notice: Option<&crate::app::Notice>,
-) {
-    if area.width < 40 || area.height < 12 {
-        let paragraph = Paragraph::new("Terminal too small. Enlarge it to review actions.")
-            .wrap(Wrap { trim: false });
-        frame.render_widget(paragraph, area);
-        return;
-    }
-    let chunks = ratatui::layout::Layout::vertical([
-        ratatui::layout::Constraint::Length(3),
-        ratatui::layout::Constraint::Min(4),
-        ratatui::layout::Constraint::Length(4),
-    ])
-    .split(area);
-
-    let phase = match conv.session().phase() {
-        Phase::Idle => "ready",
-        Phase::Creating => "creating task",
-        Phase::Claiming => "acquiring claim",
-        Phase::Proposing => "preparing proposal",
-        Phase::AwaitingReview => "awaiting your decision",
-        Phase::ReadyToExecute => "approved · awaiting execution",
-        Phase::Done => "finished",
-        Phase::Failed => "stopped",
-    };
-    let mode = if conv.advanced() {
-        "advanced · Ctrl+D normal"
-    } else {
-        "normal · Ctrl+D advanced"
-    };
-    let banner = Paragraph::new(vec![
-        Line::from(Span::styled(
-            "OpenRayNux",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!(
-            "  daemon: {} · {mode} · {phase}",
-            if status.is_some() {
-                "connected"
-            } else {
-                "unavailable"
-            }
-        )),
-    ])
-    .block(Block::default().borders(Borders::BOTTOM));
-    frame.render_widget(banner, chunks[0]);
-
-    let review_active = conv.session().review().is_some();
-    let mut body_lines = if conv.session().events().is_empty() {
-        welcome_lines()
-    } else {
-        transcript_lines_with_mode(conv.session(), conv.advanced())
-    };
-    body_lines.extend(notice_lines(notice, conv.advanced()));
-    if conv.advanced() {
-        let session = conv.session();
-        body_lines.push(Line::from("  -- advanced --"));
-        body_lines.push(Line::from(format!(
-            "  task={} worker={} claim_generation={} proposal={}",
-            session.task_id().unwrap_or("(none)"),
-            safe_text(session.worker()),
-            session
-                .claim_generation()
-                .map(|g| g.to_string())
-                .unwrap_or_else(|| "(none)".to_owned()),
-            session.proposal_id().unwrap_or("(none)"),
-        )));
-    }
-    if conv.help() {
-        body_lines.extend(
-            [
-                "  Enter send · Shift+Enter/Ctrl+J newline · ? help · Ctrl+D advanced",
-                "  PageUp/PageDown scroll · End bottom · Alt+y approve · Alt+d decline",
-                "  Alt+e execute · Alt+c cancel twice · Esc close/quit",
-                "  If Alt is intercepted: Ctrl+Shift+y/d/e, Ctrl+Shift+x cancel.",
-            ]
-            .iter()
-            .map(|line| Line::from((*line).to_owned())),
-        );
-    }
-    let review = review_lines(conv.session());
-    if !review.is_empty() {
-        body_lines.push(Line::from(""));
-        body_lines.extend(review);
-    }
-    if conv.has_new_output_below(chunks[1].height.saturating_sub(2) as usize) {
-        body_lines.push(Line::from(Span::styled(
-            "  ↓ new output below · End to follow",
-            Style::default().fg(Color::Yellow),
-        )));
-    }
-    let transcript = Paragraph::new(body_lines)
-        .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title("Conversation"))
-        .scroll((conv.scroll() as u16, 0));
-    frame.render_widget(transcript, chunks[1]);
-
-    let mut composer_lines: Vec<Line<'static>> = if conv.composer().is_empty() {
-        vec![Line::from(Span::styled(
-            "Describe what you want OpenRayNux to accomplish…",
-            Style::default().fg(Color::DarkGray),
-        ))]
-    } else {
-        conv.composer()
-            .lines()
-            .iter()
-            .map(|line| Line::from(safe_text(line)))
-            .collect()
-    };
-    composer_lines.push(Line::from(Span::styled(
-        contextual_hint(conv),
-        Style::default().fg(Color::DarkGray),
-    )));
-    let border_style = if review_active {
-        Style::default().fg(Color::Yellow)
-    } else {
-        Style::default().fg(Color::Cyan)
-    };
-    let composer = Paragraph::new(composer_lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style)
-                .title("You"),
-        );
-    frame.render_widget(composer, chunks[2]);
-
-    // A visible caret is the strongest focus cue. It is placed only when the composer is
-    // the active surface; an open review keeps the cursor hidden so it cannot suggest
-    // that typing will approve anything.
-    if !review_active {
-        let (line, column) = conv.composer().cursor();
-        let inner = Rect::new(
-            chunks[2].x + 1,
-            chunks[2].y + 1,
-            chunks[2].width.saturating_sub(2),
-            chunks[2].height.saturating_sub(2),
-        );
-        let y = inner.y + (line as u16).min(inner.height.saturating_sub(1));
-        let x = inner.x + (column as u16).min(inner.width.saturating_sub(1));
-        frame.set_cursor_position((x, y));
-    }
+/// Everything that affects a drawn frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameKey {
+    events: usize,
+    scroll: usize,
+    follow: bool,
+    help: bool,
+    advanced: bool,
+    review: bool,
+    review_fits: bool,
+    theme: Theme,
+    composer: String,
+    notice: String,
+    connected: bool,
+    size: (u16, u16),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::screen::render;
+    use crate::conversation::widgets::{review_lines, transcript_lines};
+    use orxnuctl::workflow::Phase;
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -804,8 +433,8 @@ mod tests {
     #[test]
     fn an_empty_intent_is_not_rendered_as_progress() {
         let conv = Conversation::new();
-        assert!(transcript_lines(conv.session()).is_empty());
-        assert!(review_lines(conv.session()).is_empty());
+        assert!(transcript_lines(conv.session(), conv.theme()).is_empty());
+        assert!(review_lines(conv.session(), conv.theme()).is_empty());
     }
 
     #[test]
@@ -1098,5 +727,28 @@ mod tests {
         conv.follow_bottom();
         assert!(conv.follow());
         assert!(!conv.has_new_output_below(1));
+    }
+
+    #[test]
+    fn frame_key_changes_only_when_the_screen_should_change() {
+        let mut conv = Conversation::new();
+        let base = conv.frame_key(None, None, (100, 30));
+        assert_eq!(base, conv.frame_key(None, None, (100, 30)));
+        conv.toggle_help();
+        assert_ne!(base, conv.frame_key(None, None, (100, 30)));
+        conv.toggle_help();
+        assert_eq!(base, conv.frame_key(None, None, (100, 30)));
+        assert_ne!(base, conv.frame_key(None, None, (90, 30)));
+        conv.composer_mut().insert('x');
+        assert_ne!(base, conv.frame_key(None, None, (100, 30)));
+    }
+
+    #[test]
+    fn theme_cycle_is_presentation_only() {
+        let mut conv = Conversation::new();
+        let before = conv.theme();
+        conv.cycle_theme();
+        assert_ne!(conv.theme(), before);
+        assert!(conv.session().events().is_empty());
     }
 }
