@@ -192,6 +192,11 @@ pub struct Conversation {
     help: bool,
     advanced: bool,
     review_fits: bool,
+    /// Number of workflow events seen on the last event-loop pass. Used to detect new
+    /// output without letting an unrelated key press move the reader's position.
+    last_event_count: usize,
+    /// New output arrived while the reader was scrolled away from the bottom.
+    new_output: bool,
 }
 
 impl Default for Conversation {
@@ -212,6 +217,8 @@ impl Conversation {
             help: false,
             advanced: false,
             review_fits: false,
+            last_event_count: 0,
+            new_output: false,
         }
     }
 
@@ -309,21 +316,182 @@ impl Conversation {
         self.follow = self.scroll >= last;
     }
 
-    /// Return to the newest entry.
+    /// Return to the newest entry and clear the new-output indicator.
     pub fn follow_bottom(&mut self) {
         self.follow = true;
         self.scroll = 0;
+        self.new_output = false;
+    }
+
+    /// Called once per event-loop pass, before rendering.
+    ///
+    /// A new workflow event does not move the reader: if they are following the bottom,
+    /// the scroll offset stays zero; if they scrolled up, their position is preserved and
+    /// the indicator is raised. No key handling calls this, so ordinary keys cannot reset
+    /// the reading position.
+    pub fn sync_output(&mut self) {
+        let count = self.session.events().len();
+        if count > self.last_event_count {
+            if !self.follow {
+                self.new_output = true;
+            }
+            self.last_event_count = count;
+        }
     }
 
     /// Whether new output has arrived while the person was scrolled away.
     #[must_use]
     pub fn has_new_output_below(&self, visible: usize) -> bool {
-        !self.follow && self.scroll + visible < self.session.events().len()
+        self.new_output || (!self.follow && self.scroll + visible < self.session.events().len())
     }
+}
+
+/// Short onboarding shown only while the conversation is empty.
+///
+/// It is part of the transcript, not a permanent dashboard: the first workflow event
+/// replaces it naturally, and nothing here is a claim about daemon state.
+pub fn welcome_lines() -> Vec<Line<'static>> {
+    vec![
+        Line::from(Span::styled(
+            "Welcome to OpenRayNux",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  A personal AI assistant for local, governed actions."),
+        Line::from("  Describe what you want in ordinary language, then press Enter."),
+        Line::from("  OpenRayNux prepares a proposed action; consequential actions pause"),
+        Line::from(
+            "  for your explicit approval. You can decline with Alt+d or cancel with Alt+c.",
+        ),
+        Line::from("  Press ? for help, or Ctrl+D for advanced details."),
+    ]
+}
+
+/// Rewrites a workflow error into a useful next step without hiding its category in
+/// advanced mode. Only fixed words are matched; no backend prose is echoed.
+fn friendly_event_text(text: &str, advanced: bool) -> String {
+    const PROVIDER_HINTS: [(&str, &str); 10] = [
+        (
+            "provider-not-configured",
+            "No AI provider is configured. Start the daemon with --provider-base-url and --provider-model; this cannot be changed from the TUI yet.",
+        ),
+        (
+            "provider-credential-absent",
+            "No AI provider credential is stored. Set one in a terminal with: orxnuctl provider credential set < key.txt",
+        ),
+        (
+            "provider-credential-store-unavailable",
+            "The credential store is unavailable on this host. Check the keyring service; no credential value was read or shown.",
+        ),
+        (
+            "provider-unreachable",
+            "The configured AI provider could not be reached. Check its network/URL and try a new request; nothing was retried automatically.",
+        ),
+        (
+            "provider-timeout",
+            "The configured AI provider did not answer in time. Check its status and try a new request; nothing was retried automatically.",
+        ),
+        (
+            "provider-authentication-failed",
+            "The provider rejected its credential. Replace it in a terminal with: orxnuctl provider credential set < key.txt",
+        ),
+        (
+            "provider-rate-limited",
+            "The provider is rate limiting requests. Wait and try a new request; nothing was retried automatically.",
+        ),
+        (
+            "provider-server-error",
+            "The provider reported a server error. Try again later; nothing was retried automatically.",
+        ),
+        (
+            "provider-response-malformed",
+            "The provider returned a response this build cannot read. No action was approved.",
+        ),
+        (
+            "provider-http-framing-invalid",
+            "The provider's HTTP response framing was invalid. No action was approved.",
+        ),
+    ];
+    if advanced {
+        return text.to_owned();
+    }
+    for (category, guidance) in PROVIDER_HINTS {
+        if text.contains(category) {
+            return guidance.to_owned();
+        }
+    }
+    if text.contains("the daemon is not running")
+        || text.contains("the daemon could not be reached")
+    {
+        return "The daemon is unavailable. Start orxnud, then relaunch the TUI; nothing was sent or retried.".to_owned();
+    }
+    if text.contains("outcome is unknown") {
+        return "The outcome could not be established. It was not retried or marked successful; inspect the task before acting again.".to_owned();
+    }
+    text.to_owned()
+}
+
+/// One compact, context-sensitive hint line. Only the actions valid now are shown.
+fn contextual_hint(conv: &Conversation) -> &'static str {
+    if conv.session().cancel_stage() == orxnuctl::workflow::CancelStage::AwaitingConfirmation {
+        return "Alt+c confirm cancellation · Esc go back";
+    }
+    if conv.session().review().is_some() {
+        return "Alt+y approve when fully visible · Alt+d decline always";
+    }
+    match conv.session().phase() {
+        Phase::ReadyToExecute => "Alt+e execute · Alt+c cancel · Ctrl+D advanced",
+        Phase::AwaitingReview => "Alt+d decline · Esc close · Ctrl+D advanced",
+        Phase::Done | Phase::Failed => "Type a new request · ? help · Ctrl+D advanced",
+        _ if !conv.composer().is_empty() => {
+            "Enter send · Shift+Enter newline · Esc clear · Ctrl+D advanced"
+        }
+        _ => "Enter send · ? help · Ctrl+D advanced",
+    }
+}
+
+/// Startup and connection notices, with a safe next step for error categories.
+fn notice_lines(notice: Option<&crate::app::Notice>, advanced: bool) -> Vec<Line<'static>> {
+    let Some(notice) = notice else {
+        return Vec::new();
+    };
+    let text = safe_text(&notice.text);
+    if !notice.is_error || advanced {
+        return vec![Line::from(Span::styled(
+            format!("  {text}"),
+            Style::default().fg(if notice.is_error {
+                Color::Red
+            } else {
+                Color::DarkGray
+            }),
+        ))];
+    }
+    let next =
+        if text.contains("daemon status") || text.contains("cannot reach the OpenRayNux daemon") {
+            "  Next: start orxnud, then relaunch the TUI."
+        } else if text.contains("task list") {
+            "  Next: relaunch the TUI; the task list was unavailable."
+        } else if text.contains("version") || text.contains("negotiate") {
+            "  Next: check the daemon version and relaunch the TUI."
+        } else {
+            "  Next: review the message and try again."
+        };
+    vec![
+        Line::from(Span::styled(
+            format!("  {text}"),
+            Style::default().fg(Color::Red),
+        )),
+        Line::from(Span::styled(next, Style::default().fg(Color::Yellow))),
+    ]
 }
 
 /// The transcript as styled lines, newest last.
 pub fn transcript_lines(session: &Session) -> Vec<Line<'static>> {
+    transcript_lines_with_mode(session, false)
+}
+
+fn transcript_lines_with_mode(session: &Session, advanced: bool) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for event in session.events() {
         let (speaker, colour) = match event.kind {
@@ -339,7 +507,7 @@ pub fn transcript_lines(session: &Session) -> Vec<Line<'static>> {
                 format!("{speaker}: "),
                 Style::default().fg(colour).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(safe_text(&event.text)),
+            Span::raw(safe_text(&friendly_event_text(&event.text, advanced))),
         ]));
     }
     lines
@@ -356,6 +524,12 @@ pub fn review_lines(session: &Session) -> Vec<Line<'static>> {
             .and_then(Value::as_str)
             .map(safe_text)
             .unwrap_or_else(|| "(not reported)".to_owned())
+    };
+    let number = |key: &str| {
+        p.and_then(|p| p.get("disclosure"))
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
     };
     let recipient = p
         .and_then(|p| p.get("recipient"))
@@ -389,6 +563,25 @@ pub fn review_lines(session: &Session) -> Vec<Line<'static>> {
     {
         lines.push(Line::from(format!("  {}", safe_disclosure_prose(summary))));
     }
+    // Numerical ceilings are printed only when the daemon supplied them. Nothing is
+    // invented, and a missing field stays missing rather than becoming a permissive zero.
+    let read = number("read_ceiling_bytes");
+    let disclose = number("observation_ceiling_bytes");
+    let entries = number("max_entries");
+    let effective = number("effective_bytes");
+    if let (Some(read), Some(disclose)) = (read.as_deref(), disclose.as_deref()) {
+        lines.push(Line::from(format!(
+            "  Read up to {read} bytes; disclose up to {disclose} bytes to this provider."
+        )));
+    }
+    if let (Some(entries), Some(effective)) = (entries.as_deref(), effective.as_deref()) {
+        lines.push(Line::from(format!(
+            "  At most {entries} observations; effective disclosure limit {effective} bytes."
+        )));
+    }
+    lines.push(Line::from(
+        "  Only the next step is eligible; approval is single-use.",
+    ));
     if let Some(reason) = p
         .and_then(|p| p.get("blocked_reason"))
         .and_then(Value::as_str)
@@ -419,12 +612,14 @@ pub fn review_required_height(session: &Session, width: u16) -> u16 {
     used.saturating_add(2)
 }
 
-/// Draws the conversational screen.
+/// Draws the conversational screen. The same renderer serves normal and advanced mode;
+/// advanced mode only adds diagnostic detail, never a second execution path.
 pub fn render(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
     conv: &Conversation,
     status: Option<&Value>,
+    notice: Option<&crate::app::Notice>,
 ) {
     if area.width < 40 || area.height < 12 {
         let paragraph = Paragraph::new("Terminal too small. Enlarge it to review actions.")
@@ -449,6 +644,11 @@ pub fn render(
         Phase::Done => "finished",
         Phase::Failed => "stopped",
     };
+    let mode = if conv.advanced() {
+        "advanced · Ctrl+D normal"
+    } else {
+        "normal · Ctrl+D advanced"
+    };
     let banner = Paragraph::new(vec![
         Line::from(Span::styled(
             "OpenRayNux",
@@ -457,7 +657,7 @@ pub fn render(
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(format!(
-            "  daemon: {} · session · {phase}",
+            "  daemon: {} · {mode} · {phase}",
             if status.is_some() {
                 "connected"
             } else {
@@ -468,7 +668,13 @@ pub fn render(
     .block(Block::default().borders(Borders::BOTTOM));
     frame.render_widget(banner, chunks[0]);
 
-    let mut body_lines = transcript_lines(conv.session());
+    let review_active = conv.session().review().is_some();
+    let mut body_lines = if conv.session().events().is_empty() {
+        welcome_lines()
+    } else {
+        transcript_lines_with_mode(conv.session(), conv.advanced())
+    };
+    body_lines.extend(notice_lines(notice, conv.advanced()));
     if conv.advanced() {
         let session = conv.session();
         body_lines.push(Line::from("  -- advanced --"));
@@ -487,8 +693,9 @@ pub fn render(
         body_lines.extend(
             [
                 "  Enter send · Shift+Enter/Ctrl+J newline · ? help · Ctrl+D advanced",
-                "  ↑/↓ scroll · PgUp/PgDn page · Alt+y approve · Alt+d decline · Alt+e execute",
-                "  Alt+c cancel (twice to confirm) · Esc close/quit",
+                "  PageUp/PageDown scroll · End bottom · Alt+y approve · Alt+d decline",
+                "  Alt+e execute · Alt+c cancel twice · Esc close/quit",
+                "  If Alt is intercepted: Ctrl+Shift+y/d/e, Ctrl+Shift+x cancel.",
             ]
             .iter()
             .map(|line| Line::from((*line).to_owned())),
@@ -501,7 +708,7 @@ pub fn render(
     }
     if conv.has_new_output_below(chunks[1].height.saturating_sub(2) as usize) {
         body_lines.push(Line::from(Span::styled(
-            "  ↓ new output below",
+            "  ↓ new output below · End to follow",
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -511,23 +718,52 @@ pub fn render(
         .scroll((conv.scroll() as u16, 0));
     frame.render_widget(transcript, chunks[1]);
 
-    let mut composer_lines: Vec<Line<'static>> = conv
-        .composer()
-        .lines()
-        .iter()
-        .map(|line| Line::from(safe_text(line)))
-        .collect();
-    if composer_lines.is_empty() {
-        composer_lines.push(Line::from(String::new()));
-    }
+    let mut composer_lines: Vec<Line<'static>> = if conv.composer().is_empty() {
+        vec![Line::from(Span::styled(
+            "Describe what you want OpenRayNux to accomplish…",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        conv.composer()
+            .lines()
+            .iter()
+            .map(|line| Line::from(safe_text(line)))
+            .collect()
+    };
     composer_lines.push(Line::from(Span::styled(
-        "Enter send · Shift+Enter newline · ? help",
+        contextual_hint(conv),
         Style::default().fg(Color::DarkGray),
     )));
+    let border_style = if review_active {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default().fg(Color::Cyan)
+    };
     let composer = Paragraph::new(composer_lines)
         .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title("You"));
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title("You"),
+        );
     frame.render_widget(composer, chunks[2]);
+
+    // A visible caret is the strongest focus cue. It is placed only when the composer is
+    // the active surface; an open review keeps the cursor hidden so it cannot suggest
+    // that typing will approve anything.
+    if !review_active {
+        let (line, column) = conv.composer().cursor();
+        let inner = Rect::new(
+            chunks[2].x + 1,
+            chunks[2].y + 1,
+            chunks[2].width.saturating_sub(2),
+            chunks[2].height.saturating_sub(2),
+        );
+        let y = inner.y + (line as u16).min(inner.height.saturating_sub(1));
+        let x = inner.x + (column as u16).min(inner.width.saturating_sub(1));
+        frame.set_cursor_position((x, y));
+    }
 }
 
 #[cfg(test)]
@@ -620,6 +856,7 @@ mod tests {
                     frame.area(),
                     conv,
                     Some(&json!({"status": "running"})),
+                    None,
                 )
             })
             .expect("a draw");
@@ -723,5 +960,143 @@ mod tests {
         let conv = Conversation::new();
         let shown = render_text(&conv, 30, 5);
         assert!(shown.contains("Terminal too small"));
+    }
+
+    fn render_text_with_notice(
+        conv: &Conversation,
+        notice: Option<&crate::app::Notice>,
+        width: u16,
+        height: u16,
+    ) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a test terminal");
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    conv,
+                    Some(&json!({"status": "running"})),
+                    notice,
+                )
+            })
+            .expect("a draw");
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn welcome_screen_explains_first_steps_and_disappears_on_first_event() {
+        let conv = Conversation::new();
+        let shown = render_text_with_notice(&conv, None, 100, 40);
+        for phrase in [
+            "Welcome to OpenRayNux",
+            "ordinary language",
+            "press Enter",
+            "approval",
+            "Alt+d",
+            "Alt+c",
+        ] {
+            assert!(shown.contains(phrase), "welcome omitted: {phrase}");
+        }
+        let mut used = Conversation::new();
+        orxnuctl::workflow::submit(&Fake::noop(), used.session_mut(), "   ");
+        let shown = render_text_with_notice(&used, None, 100, 40);
+        assert!(!shown.contains("Welcome to OpenRayNux"));
+    }
+
+    #[test]
+    fn composer_placeholder_focus_and_contextual_hints_are_visible() {
+        let conv = Conversation::new();
+        let shown = render_text_with_notice(&conv, None, 100, 40);
+        assert!(shown.contains("Describe what you want OpenRayNux to accomplish"));
+        assert!(shown.contains("normal · Ctrl+D advanced"));
+        assert!(shown.contains("Enter send · ? help · Ctrl+D advanced"));
+    }
+
+    #[test]
+    fn review_hints_and_numerical_ceilings_are_shown_without_a_challenge() {
+        let mut conv = Conversation::new();
+        let fake = fake_session();
+        orxnuctl::workflow::submit(&fake, conv.session_mut(), "summarise notes.txt");
+        conv.set_review_fits(true);
+        let shown = render_text_with_notice(&conv, None, 100, 40);
+        assert!(shown.contains("DISCLOSURE REVIEW"));
+        assert!(shown.contains("Alt+y approve"));
+        assert!(shown.contains("Alt+d decline"));
+        assert!(shown.contains("Read up to 65536 bytes"));
+        assert!(shown.contains("disclose up to 32768 bytes"));
+        assert!(shown.contains("At most 8 observations"));
+        assert!(!shown.contains("SYNTHETIC-CHALLENGE"));
+    }
+
+    #[test]
+    fn startup_notice_is_visible_with_a_safe_next_step() {
+        let conv = Conversation::new();
+        let notice = crate::app::Notice {
+            text: "daemon status: cannot reach the OpenRayNux daemon at /tmp/x".to_owned(),
+            is_error: true,
+        };
+        let shown = render_text_with_notice(&conv, Some(&notice), 100, 40);
+        assert!(shown.contains("daemon status"));
+        assert!(shown.contains("Next: start orxnud"));
+    }
+
+    #[test]
+    fn provider_errors_are_friendly_in_normal_and_technical_in_advanced() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::with_replies(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 1 })),
+            Err(orxnuctl::client::ClientError::Refused {
+                code: -32043,
+                message: "no provider".to_owned(),
+                reason: Some("provider-credential-absent".to_owned()),
+                detail: None,
+            }),
+        ]);
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(&fake, conv.session_mut(), "summarise notes");
+        let normal = render_text_with_notice(&conv, None, 100, 40);
+        assert!(
+            normal.contains("credential set"),
+            "rendered transcript: {normal}"
+        );
+        conv.toggle_advanced();
+        let advanced = render_text_with_notice(&conv, None, 100, 40);
+        assert!(advanced.contains("provider-credential-absent"));
+        assert!(advanced.contains("advanced · Ctrl+D normal"));
+    }
+
+    #[test]
+    fn new_output_is_indicated_without_moving_the_reading_position() {
+        let mut conv = Conversation::new();
+        for _ in 0..3 {
+            orxnuctl::workflow::submit(&Fake::noop(), conv.session_mut(), "");
+        }
+        conv.sync_output();
+        assert!(conv.follow());
+        conv.page_up(1);
+        assert!(!conv.follow());
+        for _ in 0..2 {
+            orxnuctl::workflow::submit(&Fake::noop(), conv.session_mut(), "");
+        }
+        conv.sync_output();
+        let scroll = conv.scroll();
+        assert!(conv.has_new_output_below(1));
+        // Unrelated rendering does not silently move the reader.
+        let _ = render_text_with_notice(&conv, None, 100, 40);
+        assert_eq!(conv.scroll(), scroll);
+        conv.follow_bottom();
+        assert!(conv.follow());
+        assert!(!conv.has_new_output_below(1));
     }
 }

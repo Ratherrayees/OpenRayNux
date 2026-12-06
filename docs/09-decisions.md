@@ -7511,3 +7511,21 @@ Still out of scope and not claimed: persistent sessions or history RPCs, proposa
 listing, execution-history queries, human adjudication, provider setup in the TUI,
 automatic multi-step continuation and any background driver. ADR-0060's revisit
 condition applies if another client adopts the facade.
+
+### Amendment — 2026-12-05: self-explaining TUI corrections (P2.1.1)
+
+This amendment records usability corrections; it does not change the authority split or
+the one-step scope above. The empty transcript now carries a short welcome block that
+explains ordinary-language input, submission, proposals, explicit approval, decline and
+cancellation. The composer has a placeholder, a visible caret and one context-sensitive
+hint line instead of a permanent shortcut dashboard. Advanced mode is now a detail layer
+in the same renderer and event loop, with Ctrl+D toggling both ways, so there is no second
+key map or second execution path.
+
+Three implementation defects were corrected: Alt/fallback action keys are now handled
+before generic character insertion, so they cannot be typed into the composer; transcript
+scrolling no longer resets on unrelated key presses; and startup/connection notices are
+rendered with safe next-step guidance. Provider failures are presented as plain-language
+next steps in normal mode while their exact categories remain visible in advanced mode.
+No new protocol method, provider configuration path, credential path or policy change is
+introduced.

@@ -10,21 +10,30 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use orxnu_tui::app::{MIN_REVIEW_PANE_WIDTH, ReviewGeometry, Rpc};
+use orxnu_tui::App;
+#[cfg(test)]
+use orxnu_tui::Input;
+#[cfg(test)]
+use orxnu_tui::app::ReviewGeometry;
+use orxnu_tui::app::{MIN_REVIEW_PANE_WIDTH, Rpc};
 use orxnu_tui::conversation::{self, Conversation};
-use orxnu_tui::{App, Input};
+#[cfg(test)]
 use orxnuctl::approval::{safe_recipient, safe_text};
-use orxnuctl::task::{disclosure_prose_complete, safe_disclosure_prose};
+use orxnuctl::task::disclosure_prose_complete;
+#[cfg(test)]
+use orxnuctl::task::safe_disclosure_prose;
 use orxnuctl::workflow::{self, CancelStage};
+#[cfg(test)]
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    Frame,
     buffer::Buffer,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph, Widget, Wrap},
 };
+use ratatui::{Terminal, backend::CrosstermBackend, layout::Rect};
+#[cfg(test)]
 use serde_json::Value;
 
 /// Restores the terminal even when the event loop unwinds.
@@ -59,25 +68,21 @@ fn run(
     conversation: &mut Conversation,
 ) -> io::Result<()> {
     loop {
-        if conversation.advanced() {
-            terminal.draw(|frame| draw(frame, app))?;
-        } else {
-            terminal.draw(|frame| {
-                conversation::render(frame, frame.area(), conversation, app.status.as_ref())
-            })?;
-        }
+        conversation.sync_output();
+        terminal.draw(|frame| {
+            conversation::render(
+                frame,
+                frame.area(),
+                conversation,
+                app.status.as_ref(),
+                app.notice.as_ref(),
+            )
+        })?;
         let size = terminal.size()?;
         let screen = Rect::new(0, 0, size.width, size.height);
-        if conversation.advanced() {
-            if let Some(review) = app.review.as_ref() {
-                debug_assert_eq!(
-                    review_fits(screen, review),
-                    review_geometry(screen, review).fits()
-                );
-                app.set_review_geometry(review_geometry(screen, review));
-            }
-        } else if let Some(review) = conversation.session().review() {
+        if let Some(review) = conversation.session().review() {
             // Fail closed: a card whose disclosure prose is incomplete can never fit.
+            // The same geometry gate is used in both presentation modes.
             let required =
                 conversation::review_required_height(conversation.session(), screen.width);
             let fits = disclosure_prose_complete(review.preview())
@@ -101,64 +106,12 @@ fn run(
         if key.kind != KeyEventKind::Press {
             continue;
         }
-        if !conversation.advanced() {
-            let visible = screen.height.saturating_sub(8) as usize;
-            handle_conversation_key(app, conversation, key, visible);
-            if app.should_quit {
-                return Ok(());
-            }
-            continue;
-        }
-
-        match app.input {
-            Input::Proposal | Input::TaskId | Input::TaskContent | Input::Worker => {
-                match key.code {
-                    KeyCode::Esc => app.cancel_input(),
-                    KeyCode::Enter => {
-                        app.accept_input();
-                    }
-                    KeyCode::Backspace => {
-                        app.buffer.pop();
-                    }
-                    KeyCode::Char(c) => app.buffer.push(c),
-                    _ => {}
-                }
-            }
-            Input::None => match key.code {
-                KeyCode::Char('q') => {
-                    app.should_quit = true;
-                }
-                KeyCode::Esc => {
-                    if app.review.is_some() {
-                        app.hide_review();
-                    } else {
-                        app.should_quit = true;
-                    }
-                }
-                KeyCode::Char('r') => app.refresh(),
-                KeyCode::Char('j') | KeyCode::Down => app.move_selection(1),
-                KeyCode::Char('k') | KeyCode::Up => app.move_selection(-1),
-                KeyCode::Char('n') => app.begin_task_id_input(),
-                KeyCode::Char('i') => app.begin_proposal_input(),
-                KeyCode::Char('w') => app.begin_worker_input(),
-                KeyCode::Char('l') => app.claim_selected(),
-                KeyCode::Char('p') => app.ai_propose_selected(),
-                KeyCode::Char('a') => {
-                    if !app.reopen_review() {
-                        app.request_approval();
-                    }
-                }
-                KeyCode::Char('y') => app.decide_review(true),
-                KeyCode::Char('d') => app.decide_review(false),
-                KeyCode::Char('e') => app.execute_previewed(),
-                KeyCode::Char('x') => app.complete_selected(),
-                KeyCode::Char('c') => app.cancel_selected(),
-                _ => {}
-            },
-        }
+        let visible = screen.height.saturating_sub(8) as usize;
+        handle_conversation_key(app, conversation, key, visible);
         if app.should_quit {
             return Ok(());
         }
+        continue;
     }
 }
 
@@ -179,33 +132,69 @@ fn handle_conversation_key<R: Rpc>(
     if key.kind != KeyEventKind::Press {
         return;
     }
-    if conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation
-        && key.code == KeyCode::Esc
-    {
-        workflow::abandon_cancel(conversation.session_mut());
+    let modifiers = key.modifiers;
+    let alt = modifiers.contains(KeyModifiers::ALT);
+    let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+    let shift = modifiers.contains(KeyModifiers::SHIFT);
+    let fallback = ctrl && shift;
+
+    // Escape is the safe exit from every unsubmitted state. It must not move the
+    // reading position or send a request.
+    if key.code == KeyCode::Esc {
+        if conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation {
+            workflow::abandon_cancel(conversation.session_mut());
+        } else if !conversation.composer().is_empty() {
+            conversation.composer_mut().clear();
+        } else if conversation.advanced() {
+            // Explicit, reliable return from advanced mode using the same event loop.
+            conversation.toggle_advanced();
+        } else if conversation.help() {
+            conversation.toggle_help();
+        } else {
+            app.should_quit = true;
+        }
         return;
     }
+
+    // Reserved combinations are handled BEFORE any generic character insertion. This
+    // is the defect fixed in P2.1.1: previously, with a nonempty composer, Alt+y/d/e/c
+    // silently inserted ordinary letters instead of acting.
     match key.code {
-        KeyCode::Esc => {
-            if !conversation.composer().is_empty() {
-                conversation.composer_mut().clear();
-            } else if conversation.help() || conversation.advanced() {
-                // Both toggles are presentation-only; turning them off loses no work.
-                if conversation.advanced() {
-                    conversation.toggle_advanced();
-                } else {
-                    conversation.toggle_help();
-                }
-            } else {
-                app.should_quit = true;
-            }
+        KeyCode::Char('d') if ctrl && !shift && !alt => {
+            conversation.toggle_advanced();
+            return;
         }
-        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-            conversation.composer_mut().newline();
+        KeyCode::Char('y') if alt || fallback => {
+            workflow::decide(app.client(), conversation.session_mut(), true);
+            return;
         }
-        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            conversation.composer_mut().newline();
+        KeyCode::Char('d') if alt || fallback => {
+            workflow::decide(app.client(), conversation.session_mut(), false);
+            return;
         }
+        KeyCode::Char('e') if alt || fallback => {
+            workflow::execute(app.client(), conversation.session_mut());
+            return;
+        }
+        KeyCode::Char('c') if alt => {
+            let confirmed =
+                conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation;
+            workflow::cancel(app.client(), conversation.session_mut(), confirmed);
+            return;
+        }
+        // Ctrl+Shift+x is the documented fallback where the terminal consumes Alt+c.
+        KeyCode::Char('x') if fallback => {
+            let confirmed =
+                conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation;
+            workflow::cancel(app.client(), conversation.session_mut(), confirmed);
+            return;
+        }
+        _ => {}
+    }
+
+    match key.code {
+        KeyCode::Enter if shift => conversation.composer_mut().newline(),
+        KeyCode::Char('j') if ctrl && !shift && !alt => conversation.composer_mut().newline(),
         KeyCode::Enter => {
             let intent = conversation.composer().text();
             conversation.composer_mut().clear();
@@ -232,37 +221,18 @@ fn handle_conversation_key<R: Rpc>(
         }
         KeyCode::PageUp => conversation.page_up(visible.max(1)),
         KeyCode::PageDown => conversation.page_down(visible.max(1)),
-        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            conversation.toggle_advanced();
-        }
-        KeyCode::Char(_) if !conversation.composer().is_empty() => {
-            if let KeyCode::Char(character) = key.code {
-                conversation.composer_mut().insert(character);
-            }
-        }
+        KeyCode::End => conversation.follow_bottom(),
         KeyCode::Char('?') if conversation.composer().is_empty() => conversation.toggle_help(),
-        KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::ALT) => {
-            workflow::decide(app.client(), conversation.session_mut(), true)
-        }
-        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::ALT) => {
-            workflow::decide(app.client(), conversation.session_mut(), false)
-        }
-        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::ALT) => {
-            workflow::execute(app.client(), conversation.session_mut())
-        }
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::ALT) => {
-            let confirmed =
-                conversation.session().cancel_stage() == CancelStage::AwaitingConfirmation;
-            workflow::cancel(app.client(), conversation.session_mut(), confirmed);
-        }
         KeyCode::Char(character) => conversation.composer_mut().insert(character),
         _ => {}
     }
-    conversation.follow_bottom();
+    // Deliberately NO unconditional follow_bottom() here: a scroll position or an
+    // unrelated key press must never be reset. Only explicit submit/End do that.
 }
 
 /// One layout definition shared by rendering and the confirmation gate. If these ever
 /// diverge, a key could be accepted for a review the operator cannot see in full.
+#[cfg(test)]
 fn layout_chunks(area: Rect, review_open: bool) -> Vec<Rect> {
     let mut constraints = vec![
         Constraint::Length(3),
@@ -279,25 +249,7 @@ fn layout_chunks(area: Rect, review_open: bool) -> Vec<Rect> {
         .to_vec()
 }
 
-fn draw(frame: &mut Frame<'_>, app: &App) {
-    let chunks = layout_chunks(frame.area(), app.review_is_visible());
-
-    render_status(frame, chunks[0], app);
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-        .split(chunks[1]);
-    render_tasks(frame, body[0], app);
-    render_detail(frame, body[1], app);
-    if app.review_is_visible()
-        && let Some(review) = &app.review
-    {
-        render_review(frame, chunks[2], review);
-    }
-    let footer = if app.review_is_visible() { 3 } else { 2 };
-    render_footer(frame, chunks[footer], app);
-}
-
+#[cfg(test)]
 fn render_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let line = match &app.status {
         Some(status) => {
@@ -321,6 +273,7 @@ fn render_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
+#[cfg(test)]
 fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let items: Vec<ListItem<'_>> = app
         .tasks
@@ -355,6 +308,7 @@ fn render_tasks(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(list, area);
 }
 
+#[cfg(test)]
 fn render_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut lines: Vec<Line<'_>> = Vec::new();
 
@@ -494,6 +448,7 @@ fn render_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
+#[cfg(test)]
 fn review_lines(review: &orxnuctl::approval::Review) -> Vec<Line<'static>> {
     let p = review.preview().get("preview");
     let text = |key: &str| {
@@ -587,10 +542,12 @@ fn review_lines(review: &orxnuctl::approval::Review) -> Vec<Line<'static>> {
 /// would be ideal but is private in this ratatui build without an unstable feature,
 /// which would require a manifest change; this probe renders into an offscreen buffer
 /// instead and counts the rows the renderer actually wrote.
+#[cfg(test)]
 fn review_paragraph(review: &orxnuctl::approval::Review) -> Paragraph<'static> {
     Paragraph::new(review_lines(review)).wrap(Wrap { trim: false })
 }
 
+#[cfg(test)]
 fn review_required_height(review: &orxnuctl::approval::Review, pane_width: u16) -> u16 {
     let inner_width = pane_width.saturating_sub(2).max(1);
     let probe_area = Rect::new(0, 0, inner_width, 200);
@@ -603,6 +560,7 @@ fn review_required_height(review: &orxnuctl::approval::Review, pane_width: u16) 
 }
 
 /// The single geometry result used by both the event loop and tests.
+#[cfg(test)]
 fn review_geometry(area: Rect, review: &orxnuctl::approval::Review) -> ReviewGeometry {
     // A prose segment that the display bound would truncate makes the review
     // incomplete regardless of how well it fits geometrically. Fail closed here.
@@ -618,10 +576,12 @@ fn review_geometry(area: Rect, review: &orxnuctl::approval::Review) -> ReviewGeo
 }
 
 /// Fail-closed geometry check shared by display and key handling.
+#[cfg(test)]
 fn review_fits(area: Rect, review: &orxnuctl::approval::Review) -> bool {
     review_geometry(area, review).fits()
 }
 
+#[cfg(test)]
 fn render_review(frame: &mut Frame<'_>, area: Rect, review: &orxnuctl::approval::Review) {
     frame.render_widget(
         review_paragraph(review).block(
@@ -635,6 +595,7 @@ fn render_review(frame: &mut Frame<'_>, area: Rect, review: &orxnuctl::approval:
 
 /// A notice is informational text, never a capability. Bound it so a long daemon
 /// answer cannot push the key hints out of the fixed footer.
+#[cfg(test)]
 fn footer_notice(text: &str, max: usize) -> String {
     let safe = safe_text(text);
     if safe.chars().count() <= max {
@@ -646,6 +607,7 @@ fn footer_notice(text: &str, max: usize) -> String {
     format!("{prefix}{marker}")
 }
 
+#[cfg(test)]
 fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let mut text = match &app.notice {
         Some(n) if n.is_error => format!(" ERROR: {}", footer_notice(&n.text, 96)),
@@ -693,6 +655,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
 /// Numbers are rendered from strict `Value::Number` values, so a valid zero is shown
 /// as `0` while a missing or mistyped field remains `?`. Static application-owned
 /// labels are not passed through this helper.
+#[cfg(test)]
 fn field(value: &Value, key: &str) -> String {
     match value.get(key) {
         Some(Value::String(s)) => safe_text(s),
@@ -1671,5 +1634,180 @@ mod tests {
         assert_eq!(conv.composer().text(), "cdey");
         assert!(app.client().calls.lock().unwrap().is_empty());
         assert_eq!(conv.session().cancel_stage(), CancelStage::None);
+    }
+
+    fn press(code: KeyCode, modifiers: KeyModifiers) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn alt_shortcuts_are_not_entered_as_letters_when_composing() {
+        let fake = ConversationalFake::new(conversation_replies());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(
+            app.client(),
+            conv.session_mut(),
+            "Count the words in my notes",
+        );
+        for letter in ['d', 'r', 'a', 'f', 't'] {
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                press(KeyCode::Char(letter), KeyModifiers::NONE),
+                20,
+            );
+        }
+        assert_eq!(conv.composer().text(), "draft");
+        for letter in ['y', 'd', 'e'] {
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                press(KeyCode::Char(letter), KeyModifiers::ALT),
+                20,
+            );
+        }
+        assert_eq!(conv.composer().text(), "draft", "Alt was inserted as text");
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Char('c'), KeyModifiers::ALT),
+            20,
+        );
+        assert_eq!(conv.composer().text(), "draft");
+        assert_eq!(
+            conv.session().cancel_stage(),
+            CancelStage::AwaitingConfirmation
+        );
+        assert!(
+            conv.session()
+                .events()
+                .iter()
+                .any(|event| event.text.contains("Alt+c"))
+        );
+    }
+
+    #[test]
+    fn ctrl_d_toggles_advanced_and_escape_returns_to_normal() {
+        let fake = ConversationalFake::new(Vec::new());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        for letter in ['n', 'o', 't', 'e'] {
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                press(KeyCode::Char(letter), KeyModifiers::NONE),
+                20,
+            );
+        }
+        for _ in 0..4 {
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                20,
+            );
+            assert!(conv.advanced());
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+                20,
+            );
+            assert!(!conv.advanced());
+            assert_eq!(conv.composer().text(), "note", "toggling lost the draft");
+        }
+        // Clear the draft, then verify Escape also returns from advanced mode.
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Esc, KeyModifiers::NONE),
+            20,
+        );
+        assert!(conv.composer().is_empty());
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            20,
+        );
+        assert!(conv.advanced());
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Esc, KeyModifiers::NONE),
+            20,
+        );
+        assert!(!conv.advanced());
+        assert!(!app.should_quit, "Escape from advanced must not quit");
+    }
+
+    #[test]
+    fn scroll_position_survives_unrelated_keys_and_end_follows_bottom() {
+        let fake = ConversationalFake::new(Vec::new());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        for _ in 0..6 {
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                press(KeyCode::Enter, KeyModifiers::NONE),
+                20,
+            );
+        }
+        conv.sync_output();
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::PageUp, KeyModifiers::NONE),
+            20,
+        );
+        assert!(!conv.follow());
+        let scrolled = conv.scroll();
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Char('x'), KeyModifiers::NONE),
+            20,
+        );
+        assert_eq!(
+            conv.scroll(),
+            scrolled,
+            "an unrelated key reset the scroll position"
+        );
+        assert!(!conv.follow());
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::End, KeyModifiers::NONE),
+            20,
+        );
+        assert!(conv.follow());
+        assert_eq!(conv.scroll(), 0);
+    }
+
+    #[test]
+    fn switching_presentation_preserves_review_state() {
+        let fake = ConversationalFake::new(Vec::new());
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        // Phase is presentation-independent state; toggling mode must not clear it.
+        conv.session_mut().set_review_displayable(false);
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            20,
+        );
+        assert!(conv.advanced());
+        assert!(!conv.review_fits());
+        handle_conversation_key(
+            &mut app,
+            &mut conv,
+            press(KeyCode::Esc, KeyModifiers::NONE),
+            20,
+        );
+        assert!(!conv.advanced());
+        assert!(!conv.review_fits());
     }
 }

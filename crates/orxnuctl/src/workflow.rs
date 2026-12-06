@@ -658,7 +658,7 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
         session.cancel_stage = CancelStage::AwaitingConfirmation;
         session.push(
             EventKind::Cancellation,
-            "Cancel requested. Press c again to confirm with the daemon, or Esc to go back.",
+            "Cancel requested. Press Alt+c again to confirm with the daemon, or Esc to go back.",
         );
         return;
     }
