@@ -338,12 +338,10 @@ fn classify_ai_propose_reply(reply: &Value, task: &str) -> Result<AiProposeOutco
             if reply.get("state").and_then(Value::as_str) != Some(COMPLETED_STATE) {
                 return Err("a completion reply did not report the completed task state");
             }
-            if let Some(proposal) = reply.get("proposal").and_then(Value::as_object)
-                && proposal
-                    .get("proposal_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| !id.is_empty())
-            {
+            // The daemon's Done reply has no `proposal` key at all. Any such field --
+            // including null, an empty object or an empty id -- mixes the two mutually
+            // exclusive reply shapes, so none of it may be interpreted as completion.
+            if reply.get("proposal").is_some() {
                 return Err("a completion reply also carried a proposal");
             }
             let summary = match reply.get("summary") {
@@ -1443,5 +1441,87 @@ mod tests {
                 .text
                 .contains("outcome is unknown")
         );
+    }
+
+    #[test]
+    fn any_proposal_field_on_a_done_reply_is_rejected() {
+        let id = "tui-0000000000000001";
+        let proposals = [
+            json!({}),
+            json!({ "proposal_id": "" }),
+            Value::Null,
+            json!({ "proposal_id": "p-1", "task_id": id }),
+            json!("unexpected"),
+        ];
+        for proposal in proposals {
+            let mut reply = completed_reply(None);
+            reply["proposal"] = proposal;
+            let fake = Fake::new(vec![
+                Ok(json!({ "task": { "id": id, "state": "pending" } })),
+                Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+                Ok(reply),
+            ]);
+            let mut session = Session::new();
+            submit(&fake, &mut session, "do it");
+            assert_eq!(
+                session.phase(),
+                Phase::Failed,
+                "contradictory Done must fail"
+            );
+            assert!(session.no_replay());
+            assert_eq!(
+                session.proposal_id(),
+                None,
+                "no proposal id may be accepted"
+            );
+            assert!(session.events().last().unwrap().text.contains("malformed"));
+            let calls = fake.methods();
+            assert!(!calls.contains(&"capability/approve".to_owned()));
+            assert!(!calls.contains(&"task/execute".to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_completed_reply_without_a_state_field_is_rejected() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(json!({ "completed": true })), // state deliberately omitted
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_eq!(session.phase(), Phase::Failed);
+        assert!(session.no_replay());
+        assert_eq!(session.proposal_id(), None);
+        assert!(session.events().last().unwrap().text.contains("malformed"));
+        assert!(!fake.methods().contains(&"capability/approve".to_owned()));
+    }
+
+    #[test]
+    fn a_valid_proposal_reply_still_uses_the_existing_approval_path() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(proposal_reply_with_task("p-preserve-me", id)),
+            Ok(json!({
+                "preview": {
+                    "proposal_id": "p-preserve-me",
+                    "task_id": id,
+                    "proposal_kind": "direct-proposal",
+                    "requires_confirmation": false,
+                    "operation": "text/word-count",
+                    "approval_allowed": true
+                }
+            })),
+            Ok(json!({ "approval": { "digest": "a".repeat(64) } })),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "count words");
+        assert_eq!(session.phase(), Phase::ReadyToExecute);
+        assert_eq!(session.proposal_id(), Some("p-preserve-me"));
+        assert!(!session.no_replay());
+        assert!(fake.methods().contains(&"capability/approve".to_owned()));
     }
 }
