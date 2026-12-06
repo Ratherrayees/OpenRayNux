@@ -804,4 +804,25 @@ mod tests {
         assert_ne!(conv.theme(), before);
         assert!(conv.session().events().is_empty());
     }
+
+    #[test]
+    fn a_completed_task_is_rendered_as_a_result_not_a_proposal_failure() {
+        let id = "tui-0000000000000001";
+        let fake = Fake(Mutex::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(json!({
+                "completed": true,
+                "state": "completed",
+                "summary": "Nothing to do"
+            })),
+        ]));
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(&fake, conv.session_mut(), "check the report");
+        let shown = render_text_with_notice(&conv, None, 100, 40);
+        assert!(shown.contains("Result: OpenRayNux completed this task"));
+        assert!(shown.contains("Summary: Nothing to do"));
+        assert!(!shown.contains("no usable proposal id"));
+        assert!(!shown.contains("Notice: The provider reply"));
+    }
 }

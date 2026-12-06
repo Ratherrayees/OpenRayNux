@@ -301,6 +301,90 @@ fn is_id_collision(error: &ClientError) -> bool {
     matches!(error, ClientError::Refused { code, .. } if *code == CONFLICT_CODE)
 }
 
+/// What a successful `task/ai-propose` reply actually produced.
+///
+/// A daemon may legitimately complete a task without creating a proposal: the model can
+/// answer `{"done": true, ...}`, which ADR-0047 routes through the same fenced engine
+/// completion as any other terminal report. Treating that as a missing proposal was the
+/// original defect; the two outcomes are now distinct types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AiProposeOutcome {
+    /// A durable proposal was created and must go through staged approval.
+    Proposal {
+        /// The daemon-issued proposal id, preserved exactly.
+        proposal_id: String,
+    },
+    /// The daemon completed the task; there is nothing to approve or execute.
+    Done {
+        /// Optional, bounded, sanitized model-derived summary.
+        summary: Option<String>,
+    },
+}
+
+/// Bound for a model-derived summary shown in a terminal. Longer values are refused as
+/// malformed rather than silently truncated into a plausible completion.
+const MAX_SUMMARY_CHARS: usize = 512;
+
+/// The only task state compatible with a successful `done` completion reply.
+const COMPLETED_STATE: &str = "completed";
+
+/// Classifies a successful reply without turning arbitrary missing fields into success.
+///
+/// Returns a fixed reason on malformed or contradictory shapes; no response text is
+/// echoed. A definite daemon refusal is handled by the caller's `Err` branch, not here.
+fn classify_ai_propose_reply(reply: &Value, task: &str) -> Result<AiProposeOutcome, &'static str> {
+    match reply.get("completed") {
+        Some(Value::Bool(true)) => {
+            if reply.get("state").and_then(Value::as_str) != Some(COMPLETED_STATE) {
+                return Err("a completion reply did not report the completed task state");
+            }
+            if let Some(proposal) = reply.get("proposal").and_then(Value::as_object)
+                && proposal
+                    .get("proposal_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+            {
+                return Err("a completion reply also carried a proposal");
+            }
+            let summary = match reply.get("summary") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => {
+                    if text.chars().count() > MAX_SUMMARY_CHARS {
+                        return Err("the completion summary was too long");
+                    }
+                    if text.chars().any(char::is_control) {
+                        return Err("the completion summary contained a control character");
+                    }
+                    Some(text.clone())
+                }
+                Some(_) => return Err("the completion summary was not a string"),
+            };
+            Ok(AiProposeOutcome::Done { summary })
+        }
+        Some(Value::Bool(false)) => Err("a reply with completed=false did not produce a proposal"),
+        Some(_) => Err("the completion flag was not a boolean"),
+        None => {
+            let proposal = reply
+                .get("proposal")
+                .and_then(Value::as_object)
+                .ok_or("the reply carried no proposal object")?;
+            let id = proposal
+                .get("proposal_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or("the proposal had no usable id")?;
+            if let Some(returned) = proposal.get("task_id").and_then(Value::as_str)
+                && returned != task
+            {
+                return Err("the proposal named a different task");
+            }
+            Ok(AiProposeOutcome::Proposal {
+                proposal_id: id.to_owned(),
+            })
+        }
+    }
+}
+
 /// Submits one ordinary-language request through the governed one-step workflow.
 ///
 /// No permission, approval or execution verdict is decided here. Every consequential
@@ -432,30 +516,43 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
             "claim_generation": generation,
         }),
     ) {
-        Ok(reply) => {
-            let proposal = reply
-                .get("proposal")
-                .and_then(Value::as_object)
-                .and_then(|p| p.get("proposal_id"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
-            match proposal {
-                Some(proposal) => {
-                    session.proposal_id = Some(proposal);
-                    session.push(EventKind::Progress, "Action proposal prepared.");
-                }
-                None => {
-                    session.no_replay = true;
-                    session.phase = Phase::Failed;
-                    session.push(
-                        EventKind::Error,
-                        "The provider reply had no usable proposal id; nothing was approved.",
-                    );
-                    return;
-                }
+        Ok(reply) => match classify_ai_propose_reply(&reply, &task) {
+            Ok(AiProposeOutcome::Proposal { proposal_id }) => {
+                session.proposal_id = Some(proposal_id);
+                session.push(EventKind::Progress, "Action proposal prepared.");
             }
-        }
+            Ok(AiProposeOutcome::Done { summary }) => {
+                // A definite, successful completion. Nothing was proposed, so there is no
+                // claim-bound context left to carry forward and no replay risk.
+                session.phase = Phase::Done;
+                session.proposal_id = None;
+                session.generation = None;
+                session.review = None;
+                session.verdict = None;
+                session.push(
+                    EventKind::Result,
+                    "OpenRayNux completed this task. No action or approval was required.",
+                );
+                if let Some(summary) = summary {
+                    session.push(
+                        EventKind::Result,
+                        format!("Summary: {}", approval::safe_text(&summary)),
+                    );
+                }
+                return;
+            }
+            Err(reason) => {
+                // A successful reply whose shape cannot be understood is a response-level
+                // fault. It stays conservative: the daemon may have written durable state.
+                session.no_replay = true;
+                session.phase = Phase::Failed;
+                session.push(
+                    EventKind::Error,
+                    format!("The proposal reply was malformed: {reason}; nothing was approved."),
+                );
+                return;
+            }
+        },
         Err(failure) => {
             session.refuse_call("Proposal", &failure);
             return;
@@ -1100,5 +1197,251 @@ mod tests {
         assert_eq!(session.phase(), Phase::AwaitingReview);
         assert_eq!(fake.params("task/create").len(), 1);
         assert_eq!(fake.params("capability/approve").len(), 0);
+    }
+
+    fn completed_reply(summary: Option<&str>) -> Value {
+        let mut reply = json!({
+            "completed": true,
+            "state": "completed",
+            "proposed_by": "ai",
+            "model": "synthetic-model"
+        });
+        if let Some(summary) = summary {
+            reply["summary"] = json!(summary);
+        }
+        reply
+    }
+
+    fn proposal_reply_with_task(id: &str, task: &str) -> Value {
+        json!({
+            "proposal": {
+                "proposal_id": id,
+                "task_id": task,
+                "status": "pending"
+            },
+            "waiting_for": "human-approval"
+        })
+    }
+
+    #[test]
+    fn a_completed_reply_is_a_successful_completion_not_a_missing_proposal() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(completed_reply(None)),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do the needful");
+        assert_eq!(session.phase(), Phase::Done);
+        assert!(!session.no_replay(), "a definite completion must not latch");
+        assert_eq!(session.proposal_id(), None);
+        assert_eq!(session.claim_generation(), None);
+        let last = session.events().last().expect("a completion event");
+        assert_eq!(last.kind, EventKind::Result);
+        assert!(last.text.contains("No action or approval was required"));
+        assert!(
+            !last.text.contains("no usable proposal id"),
+            "{}",
+            last.text
+        );
+        let calls = fake.methods();
+        assert!(!calls.contains(&"capability/approve".to_owned()));
+        assert!(!calls.contains(&"task/execute".to_owned()));
+    }
+
+    #[test]
+    fn a_safe_summary_is_shown_as_a_separate_completion_event() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(completed_reply(Some("Nothing to do here"))),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "check the report");
+        assert_eq!(session.phase(), Phase::Done);
+        let texts: Vec<&str> = session
+            .events()
+            .iter()
+            .map(|event| event.text.as_str())
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Summary: Nothing to do here"))
+        );
+    }
+
+    #[test]
+    fn a_completed_reply_without_summary_is_valid() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(completed_reply(None)),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "check the report");
+        assert_eq!(session.phase(), Phase::Done);
+        assert!(
+            !session
+                .events()
+                .iter()
+                .any(|event| event.text.contains("Summary:"))
+        );
+    }
+
+    #[test]
+    fn a_new_request_after_completion_creates_a_separate_task() {
+        let first = "tui-0000000000000001";
+        let second = "tui-0000000000000002";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": first, "state": "pending" } })),
+            Ok(json!({ "task": { "id": first }, "claim_generation": 7 })),
+            Ok(completed_reply(None)),
+            Ok(json!({ "task": { "id": second, "state": "pending" } })),
+            Ok(json!({ "task": { "id": second }, "claim_generation": 9 })),
+            Ok(completed_reply(None)),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "first request");
+        assert_eq!(session.phase(), Phase::Done);
+        assert_eq!(session.task_id(), Some(first));
+        submit(&fake, &mut session, "second request");
+        assert_eq!(session.phase(), Phase::Done);
+        assert_eq!(session.task_id(), Some(second));
+        assert_ne!(session.task_id(), Some(first));
+        assert!(!session.no_replay());
+        assert_eq!(
+            fake.params("task/create").len(),
+            2,
+            "a second independent task was created"
+        );
+    }
+
+    #[test]
+    fn a_contradictory_completed_reply_is_malformed_not_success() {
+        let id = "tui-0000000000000001";
+        let mut reply = completed_reply(Some("done"));
+        reply["proposal"] = json!({ "proposal_id": "p-1", "task_id": id });
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(reply),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_eq!(session.phase(), Phase::Failed);
+        assert!(session.no_replay());
+        assert!(session.events().last().unwrap().text.contains("malformed"));
+        assert!(!fake.methods().contains(&"capability/approve".to_owned()));
+    }
+
+    #[test]
+    fn malformed_completion_fields_are_refused() {
+        let id = "tui-0000000000000001";
+        let cases = vec![
+            json!({ "state": "completed" }), // completed missing
+            json!({ "completed": "true", "state": "completed" }), // wrong type
+            json!({ "completed": true, "state": "running" }), // wrong state
+            completed_reply(Some(&"x".repeat(2000))), // overlong summary
+            completed_reply(Some("bad\u{001b}[31mcontrol")), // terminal control
+            {
+                // invalid summary type
+                let mut reply = completed_reply(Some("ok"));
+                reply["summary"] = json!(7);
+                reply
+            },
+        ];
+        for reply in cases {
+            let fake = Fake::new(vec![
+                Ok(json!({ "task": { "id": id, "state": "pending" } })),
+                Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+                Ok(reply),
+            ]);
+            let mut session = Session::new();
+            submit(&fake, &mut session, "do it");
+            assert_eq!(
+                session.phase(),
+                Phase::Failed,
+                "a malformed reply must not complete"
+            );
+            assert!(session.no_replay());
+            assert!(session.events().last().unwrap().text.contains("malformed"));
+        }
+    }
+
+    #[test]
+    fn a_proposal_reply_still_requires_a_valid_id_and_task_association() {
+        let id = "tui-0000000000000001";
+        let bad_cases = vec![
+            json!({ "proposal": { "proposal_id": "", "task_id": id } }),
+            proposal_reply_with_task("p-1", "tui-other"),
+        ];
+        for reply in bad_cases {
+            let fake = Fake::new(vec![
+                Ok(json!({ "task": { "id": id, "state": "pending" } })),
+                Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+                Ok(reply),
+            ]);
+            let mut session = Session::new();
+            submit(&fake, &mut session, "do it");
+            assert_eq!(session.phase(), Phase::Failed);
+            assert!(session.no_replay());
+            assert!(session.events().last().unwrap().text.contains("malformed"));
+            assert!(!fake.methods().contains(&"capability/approve".to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_definite_provider_refusal_still_preserves_its_reason() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Err(ClientError::Refused {
+                code: -32043,
+                message: "refused".to_owned(),
+                reason: Some("provider-unreachable".to_owned()),
+                detail: None,
+            }),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_eq!(session.phase(), Phase::Failed);
+        assert!(
+            !session.no_replay(),
+            "a definite refusal is not an ambiguous outcome"
+        );
+        assert!(
+            session
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("provider-unreachable")
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_transport_failure_still_latches() {
+        let id = "tui-0000000000000001";
+        let fake = Fake::new(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Err(ClientError::Transport("synthetic".to_owned())),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert!(session.no_replay());
+        assert!(
+            session
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("outcome is unknown")
+        );
     }
 }
