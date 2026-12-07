@@ -14,8 +14,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-const DONE_CONTENT: &str = r#"{"done":true,"summary":"Deterministic completion test"}"#;
+/// Each authenticated provider request gets a distinct summary. The second summary is
+/// the only evidence that can prove the second request reached the TUI: the completion
+/// sentence itself is identical for both and a full redraw re-renders the conversation
+/// history, so it cannot by itself distinguish the two Results.
+const DONE_CONTENT_ONE: &str = r#"{"done":true,"summary":"Deterministic completion one"}"#;
+const DONE_CONTENT_TWO: &str = r#"{"done":true,"summary":"Deterministic completion two"}"#;
 const COMPLETION: &str = "OpenRayNux completed this task. No action or approval was required.";
+const SUMMARY_ONE: &str = "Summary: Deterministic completion one";
+const SUMMARY_TWO: &str = "Summary: Deterministic completion two";
 const BROKEN_SESSION_BUS: &str = "unix:path=/nonexistent-orxnu-e2e-session-bus";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -96,7 +103,8 @@ fn write_private(path: &Path, contents: &[u8]) {
         .expect("restrict test-only material");
 }
 
-/// Loopback HTTPS provider returning a fixed OpenAI-compatible content string.
+/// Loopback HTTPS provider returning an OpenAI-compatible content string chosen by the
+/// authenticated request sequence (first request -> first content, second -> second).
 struct FakeProvider {
     address: String,
     cert_file: PathBuf,
@@ -108,7 +116,12 @@ struct FakeProvider {
 }
 
 impl FakeProvider {
-    fn start(content: &str, credential: &str, root: &Path) -> Self {
+    fn start(contents: &[&str], credential: &str, root: &Path) -> Self {
+        assert_eq!(
+            contents.len(),
+            2,
+            "this test serves exactly two distinct Done replies"
+        );
         use rcgen::{CertificateParams, KeyPair, SanType};
 
         let mut params = CertificateParams::new(Vec::new()).expect("certificate parameters");
@@ -149,13 +162,13 @@ impl FakeProvider {
         let stopped = Arc::clone(&stop);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let expected = format!("Bearer {credential}");
-        let content = content.to_owned();
+        let contents: Vec<String> = contents.iter().map(|c| (*c).to_owned()).collect();
 
         let handle = std::thread::spawn(move || {
             while !stopped.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        serve(stream, &config, &expected, &content, &counted);
+                        serve(stream, &config, &expected, &contents, &counted);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -197,11 +210,16 @@ impl Drop for FakeProvider {
 }
 
 /// Serves one TLS request. Logs no header values, request bodies or credentials.
+///
+/// The content is selected by the ordinal of this authenticated request, not by any
+/// wall-clock assumption: `fetch_add` hands out 0 for the first, 1 for the second. An
+/// unexpected third request is refused with a non-Done response rather than answered
+/// with a fabricated completion.
 fn serve(
     stream: std::net::TcpStream,
     config: &rustls::ServerConfig,
     expected: &str,
-    content: &str,
+    contents: &[String],
     counted: &AtomicUsize,
 ) {
     let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT));
@@ -266,7 +284,19 @@ fn serve(
         return;
     }
 
-    counted.fetch_add(1, Ordering::SeqCst);
+    // The counter is incremented only after the credential was checked and the whole
+    // request body was read, so its returned value is the ordinal of an authenticated
+    // request. There is no timing dependency: request 1 always gets content[0], request
+    // 2 always gets content[1], and anything beyond that is refused.
+    let ordinal = counted.fetch_add(1, Ordering::SeqCst);
+    let Some(content) = contents.get(ordinal) else {
+        let refusal =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = tls.write_all(refusal.as_bytes());
+        let _ = tls.flush();
+        let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+        return;
+    };
     let response_body = serde_json::json!({
         "id": "chatcmpl-phase1",
         "object": "chat.completion",
@@ -603,7 +633,7 @@ fn phase1_done_completion_through_real_daemon_and_tui() {
         root: root.clone(),
     };
 
-    let provider = FakeProvider::start(DONE_CONTENT, &credential, &root);
+    let provider = FakeProvider::start(&[DONE_CONTENT_ONE, DONE_CONTENT_TWO], &credential, &root);
     let cert_file = provider.cert_file.clone();
     let credential_file = provider.credential_file.clone();
     let base_url = format!("https://{}/v1", provider.address);
@@ -668,6 +698,10 @@ fn phase1_done_completion_through_real_daemon_and_tui() {
         1,
         "exactly one task must exist after the first request"
     );
+    assert!(
+        !first_rows[0].0.is_empty(),
+        "the first task must have a distinct id"
+    );
     assert_eq!(
         first_rows[0].1, "completed",
         "the first task must be completed"
@@ -682,11 +716,25 @@ fn phase1_done_completion_through_real_daemon_and_tui() {
     );
     assert_eq!(provider.count(), 1, "one provider call for the first task");
 
-    // Now observe the completion Result on a clean, full redraw of the real TUI.
+    // Observe the first completion on a clean, full redraw of the real TUI, then
+    // capture that snapshot before anything from request two can be rendered.
     tui.redraw_clean();
     assert!(
         tui.wait_for_text(COMPLETION, 1, Duration::from_secs(15)),
         "the first request did not display a completion Result on the real TUI"
+    );
+    assert!(
+        tui.wait_for_text(SUMMARY_ONE, 1, Duration::from_secs(15)),
+        "the first request did not display its unique summary"
+    );
+    let first_snapshot = tui.normalized();
+    assert!(
+        first_snapshot.contains(&normalize(SUMMARY_ONE)),
+        "the captured first snapshot must contain the first unique summary"
+    );
+    assert!(
+        !first_snapshot.contains(&normalize(SUMMARY_TWO)),
+        "the second summary must not appear before the second request is submitted"
     );
     assert!(
         !tui.has_any(&[
@@ -711,6 +759,10 @@ fn phase1_done_completion_through_real_daemon_and_tui() {
     );
     assert_ne!(rows[0].0, rows[1].0, "the two task IDs must be distinct");
     assert!(
+        rows.iter().any(|row| row.0 == first_rows[0].0),
+        "the first task must still be present alongside the second"
+    );
+    assert!(
         rows.iter().all(|row| row.1 == "completed"),
         "both tasks must be completed"
     );
@@ -720,15 +772,28 @@ fn phase1_done_completion_through_real_daemon_and_tui() {
     );
     assert_eq!(provider.count(), 2, "exactly two provider calls in total");
 
-    // The transcript follows the bottom, so the latest (second) Result is the one on
-    // screen after the second request. This frame is captured strictly after request 2
-    // completed, so the completion shown is the second request's own Result. The two
-    // distinct durable completed IDs and the provider count of two prove independence.
+    // Capture a fresh clean snapshot strictly AFTER the second request was submitted,
+    // its task was durably completed, and the second provider request was confirmed.
+    // `redraw_clean` clears the previously captured bytes and forces a full repaint, so
+    // only the current screen can satisfy these assertions. The completion sentence is
+    // identical for both requests, so the unique second summary is what proves that the
+    // second Result was actually rendered; it was asserted absent in the first snapshot.
     tui.redraw_clean();
     assert!(
         tui.wait_for_text(COMPLETION, 1, Duration::from_secs(15)),
         "the second request did not display an independent completion Result"
     );
+    assert!(
+        tui.wait_for_text(SUMMARY_TWO, 1, Duration::from_secs(15)),
+        "the second request did not display its unique summary"
+    );
+    let second_snapshot = tui.normalized();
+    assert!(
+        second_snapshot.contains(&normalize(SUMMARY_TWO)),
+        "the captured second snapshot must contain the second unique summary"
+    );
+    // The first summary is intentionally not required to remain in the viewport: the
+    // transcript follows the bottom and the first snapshot already proved it.
     assert!(
         !tui.has_any(&[
             "no usable proposal id",
