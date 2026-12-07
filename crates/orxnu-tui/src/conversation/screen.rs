@@ -30,32 +30,95 @@ pub fn render(
         return;
     }
 
-    let chunks = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(4),
-        Constraint::Length(4),
-    ])
-    .split(area);
-
-    let phase = match conv.session().phase() {
-        orxnuctl::workflow::Phase::Idle => "ready",
-        orxnuctl::workflow::Phase::Creating => "creating task",
-        orxnuctl::workflow::Phase::Claiming => "acquiring claim",
-        orxnuctl::workflow::Phase::Proposing => "preparing proposal",
-        orxnuctl::workflow::Phase::AwaitingReview => "awaiting your decision",
-        orxnuctl::workflow::Phase::ReadyToExecute => "approved · awaiting execution",
-        orxnuctl::workflow::Phase::Done => "finished",
-        orxnuctl::workflow::Phase::Failed => "stopped",
+    let session = conv.session();
+    let phase = match (
+        session.phase(),
+        session.done_outcome(),
+        session.recovery_cause(),
+        session.cancel_in_doubt(),
+    ) {
+        (orxnuctl::workflow::Phase::Idle, _, _, _) => "ready",
+        (orxnuctl::workflow::Phase::Creating, _, _, _) => "creating task",
+        (orxnuctl::workflow::Phase::Claiming, _, _, _) => "acquiring claim",
+        (orxnuctl::workflow::Phase::Proposing, _, _, _) => "preparing proposal",
+        (orxnuctl::workflow::Phase::AwaitingReview, _, _, _) => "awaiting your decision",
+        (orxnuctl::workflow::Phase::ReadyToExecute, _, _, true) => "approved · cancel unconfirmed",
+        (orxnuctl::workflow::Phase::ReadyToExecute, _, _, false) => "approved · awaiting execution",
+        (
+            orxnuctl::workflow::Phase::Done,
+            Some(orxnuctl::workflow::DoneOutcome::StepBoundary),
+            _,
+            _,
+        ) => "step completed · next step pending",
+        (
+            orxnuctl::workflow::Phase::Done,
+            Some(orxnuctl::workflow::DoneOutcome::Declined),
+            _,
+            _,
+        ) => "declined · task still waiting",
+        (
+            orxnuctl::workflow::Phase::Done,
+            Some(orxnuctl::workflow::DoneOutcome::Cancelled),
+            _,
+            _,
+        ) => "cancelled",
+        (
+            orxnuctl::workflow::Phase::Done,
+            Some(orxnuctl::workflow::DoneOutcome::Completed) | None,
+            _,
+            _,
+        ) => "completed",
+        (orxnuctl::workflow::Phase::Failed, _, _, true) => "stopped · cancel outcome unknown",
+        (
+            orxnuctl::workflow::Phase::Failed,
+            _,
+            Some(orxnuctl::workflow::RecoveryCause::ExecutionMayHaveOccurred),
+            false,
+        ) => "outcome uncertain · inspect execution",
+        (
+            orxnuctl::workflow::Phase::Failed,
+            _,
+            Some(orxnuctl::workflow::RecoveryCause::ExecutionPreparationNeedsRecovery),
+            false,
+        ) => "stopped before dispatch · task needs recovery",
+        (
+            orxnuctl::workflow::Phase::Failed,
+            _,
+            Some(orxnuctl::workflow::RecoveryCause::ApprovalMayBeCommitted),
+            false,
+        ) => "approval unconfirmed · inspect task",
+        (
+            orxnuctl::workflow::Phase::Failed,
+            _,
+            Some(orxnuctl::workflow::RecoveryCause::PreviewNeedsRecovery),
+            false,
+        ) => "preview interrupted · inspect or replace",
+        (
+            orxnuctl::workflow::Phase::Failed,
+            _,
+            Some(orxnuctl::workflow::RecoveryCause::TaskNeedsInspection) | None,
+            false,
+        ) => "stopped · inspect task",
     };
-    let header = Paragraph::new(widgets::header_lines(
+    let header_content = widgets::header_lines(
         phase,
         status.is_some(),
         conv.advanced(),
         theme,
         conv.provider_status(),
         area.width,
-    ))
-    .block(Block::default().borders(Borders::BOTTOM));
+    );
+    let wrapped_header_rows = wrapped_line_count(&header_content, area.width).saturating_add(1);
+    let max_header_rows = area.height.saturating_sub(8).max(3);
+    let chunks = Layout::vertical([
+        Constraint::Length(wrapped_header_rows.clamp(3, max_header_rows)),
+        Constraint::Min(4),
+        Constraint::Length(4),
+    ])
+    .split(area);
+    let header = Paragraph::new(header_content)
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::BOTTOM));
     frame.render_widget(header, chunks[0]);
 
     let review_active = conv.session().review().is_some();
@@ -66,7 +129,10 @@ pub fn render(
             conv.advanced(),
             theme,
         )
-    } else if conv.session().events().is_empty() {
+    } else if conv.session().events().is_empty()
+        && conv.session().outstanding().is_empty()
+        && conv.session().outstanding_overflow() == 0
+    {
         widgets::welcome_lines(theme)
     } else {
         widgets::transcript_lines_with_mode(conv.session(), conv.advanced(), theme)
@@ -150,6 +216,39 @@ pub fn render(
         let x = inner.x + (display_column as u16).min(inner.width.saturating_sub(1));
         frame.set_cursor_position((x, y));
     }
+}
+
+/// Conservative word-aware wrapped row count so narrow headers never truncate status.
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> u16 {
+    let cols = usize::from(width.max(1));
+    let mut rows: usize = 0;
+    for line in lines {
+        let mut current = 0usize;
+        let mut line_rows = 1usize;
+        for word in line.to_string().split_whitespace() {
+            let word_len = Span::raw(word).width();
+            if current == 0 {
+                let extra = word_len.saturating_sub(1) / cols;
+                line_rows += extra;
+                current = word_len % cols;
+                if current == 0 && word_len > 0 {
+                    current = cols;
+                }
+            } else if current + 1 + word_len <= cols {
+                current += 1 + word_len;
+            } else {
+                line_rows += 1;
+                let extra = word_len.saturating_sub(1) / cols;
+                line_rows += extra;
+                current = word_len % cols;
+                if current == 0 && word_len > 0 {
+                    current = cols;
+                }
+            }
+        }
+        rows += line_rows;
+    }
+    rows.min(usize::from(u16::MAX)) as u16
 }
 
 #[cfg(test)]

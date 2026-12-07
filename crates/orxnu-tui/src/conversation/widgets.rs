@@ -5,7 +5,9 @@
 
 use orxnuctl::approval::{safe_recipient, safe_text};
 use orxnuctl::task::safe_disclosure_prose;
-use orxnuctl::workflow::{EventKind, Phase, Session};
+use orxnuctl::workflow::{
+    CancelStage, Event, EventKind, OutstandingKind, Phase, RecoveryCause, Session,
+};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
@@ -28,9 +30,11 @@ pub fn welcome_lines(theme: Theme) -> Vec<Line<'static>> {
     ]
 }
 
-/// Rewrites a workflow error into a useful next step without hiding its category in
-/// advanced mode. Only fixed words are matched; no backend prose is echoed.
-fn friendly_event_text(text: &str, advanced: bool) -> String {
+/// Rewrites a workflow error into a useful next step plus optional non-truncating
+/// provider guidance without hiding its recovery cause or technical reason code in
+/// advanced mode. Only fixed structured fields are matched; no backend prose is echoed
+/// in Normal mode.
+fn friendly_event_lines(event: &Event, advanced: bool) -> (String, Option<&'static str>) {
     const PROVIDER_HINTS: [(&str, &str); 10] = [
         (
             "provider-not-configured",
@@ -73,41 +77,92 @@ fn friendly_event_text(text: &str, advanced: bool) -> String {
             "The provider's HTTP response framing was invalid. No action was approved.",
         ),
     ];
+
     if advanced {
-        return text.to_owned();
+        return (event.text.clone(), None);
     }
-    for (category, guidance) in PROVIDER_HINTS {
-        if text.contains(category) {
-            return guidance.to_owned();
-        }
+    let provider_hint = event.reason_code().and_then(|code| {
+        PROVIDER_HINTS
+            .iter()
+            .find(|(category, _)| *category == code)
+            .map(|(_, hint)| *hint)
+    });
+    if event.unresolved_warning() {
+        let recovery_warning = match event.recovery_cause() {
+            Some(RecoveryCause::ExecutionMayHaveOccurred) => {
+                "The daemon could not confirm its effect: the action may have run and was not retried or marked successful. Inspect it before acting again."
+            }
+            Some(RecoveryCause::ExecutionPreparationNeedsRecovery) => {
+                "Execution stopped before dispatch: no action ran, but the approved task/effect state needs inspection (`orxnuctl task list`)."
+            }
+            Some(RecoveryCause::ApprovalMayBeCommitted) => {
+                "Approval outcome could not be confirmed: the approval may already be recorded and was not retried. Inspect the task before acting again."
+            }
+            Some(RecoveryCause::TaskNeedsInspection) | None => {
+                "The outcome could not be established. The earlier task may still be outstanding; it was not retried or marked successful. Inspect it before acting again."
+            }
+            Some(RecoveryCause::PreviewNeedsRecovery) => {
+                "Preview could not be retrieved: no approval was submitted and no action ran. Inspect or cancel the open task (`orxnuctl task list`)."
+            }
+        };
+        return (recovery_warning.to_owned(), provider_hint);
     }
-    if text.contains("the daemon is not running")
-        || text.contains("the daemon could not be reached")
-    {
-        return "The daemon is unavailable. Start orxnud, then relaunch the TUI; nothing was sent or retried.".to_owned();
+    if let Some(hint) = provider_hint {
+        return (hint.to_owned(), None);
     }
-    if text.contains("outcome is unknown") {
-        return "The outcome could not be established. It was not retried or marked successful; inspect the task before acting again.".to_owned();
-    }
-    text.to_owned()
+    (event.text.clone(), None)
 }
 
 /// One compact, context-sensitive hint line. Only the actions valid now are shown.
 fn contextual_hint(conv: &Conversation) -> &'static str {
-    if conv.session().cancel_stage() == orxnuctl::workflow::CancelStage::AwaitingConfirmation {
+    let s = conv.session();
+    if s.cancel_stage() == CancelStage::AwaitingConfirmation {
         return "Alt+c confirm cancellation · Esc go back";
     }
-    if conv.session().review().is_some() {
+    if s.review().is_some() {
         return "Alt+y approve when fully visible · Alt+d decline always";
     }
-    // A latched Failed session cannot accept another request in Stage 2A. Saying
-    // "Type a new request" there would be materially false.
-    if conv.session().phase() == Phase::Failed && conv.session().no_replay() {
-        return "Outcome unresolved · no further action · ? help · Ctrl+D advanced";
+    if s.phase() == Phase::ReadyToExecute {
+        return if s.cancel_in_doubt() {
+            "Alt+e execute · Cancel outcome unknown · Ctrl+D advanced"
+        } else if s.cancel_non_cancellable() {
+            "Alt+e execute · Cancel rejected (inspect task) · Ctrl+D advanced"
+        } else {
+            "Alt+e execute · Alt+c cancel · Ctrl+D advanced"
+        };
     }
-    match conv.session().phase() {
-        Phase::ReadyToExecute => "Alt+e execute · Alt+c cancel · Ctrl+D advanced",
-        Phase::AwaitingReview => "Alt+d decline · Esc close · Ctrl+D advanced",
+    if s.phase() == Phase::AwaitingReview {
+        return "Alt+d decline · Esc close · Ctrl+D advanced";
+    }
+    // A latched Failed session cannot accept another request in Stage 2A/2A.1. Saying
+    // "Type a new request" there would be materially false.
+    if s.no_replay() {
+        if s.task_id().is_some() && !s.cancel_in_doubt() && !s.cancel_non_cancellable() {
+            return match s.recovery_cause() {
+                Some(RecoveryCause::ExecutionMayHaveOccurred) => {
+                    "Execution uncertain · Alt+c cancel twice or inspect task · Ctrl+D advanced"
+                }
+                Some(RecoveryCause::ExecutionPreparationNeedsRecovery) => {
+                    "Stopped before dispatch · Alt+c cancel twice or inspect · Ctrl+D advanced"
+                }
+                Some(RecoveryCause::ApprovalMayBeCommitted) => {
+                    "Approval unconfirmed · Alt+c cancel twice or inspect · Ctrl+D advanced"
+                }
+                _ => "Outcome unresolved · Alt+c cancel twice or inspect task · Ctrl+D advanced",
+            };
+        }
+        return match (s.cancel_in_doubt(), s.recovery_cause()) {
+            (true, Some(RecoveryCause::ExecutionMayHaveOccurred)) => {
+                "Execution & cancel uncertain · inspect task · Ctrl+D advanced"
+            }
+            (true, Some(RecoveryCause::ApprovalMayBeCommitted)) => {
+                "Approval & cancel uncertain · inspect task · Ctrl+D advanced"
+            }
+            (true, _) => "Cancel outcome unconfirmed · inspect task · Ctrl+D advanced",
+            (false, _) => "Outcome unresolved · inspect task · Ctrl+D advanced",
+        };
+    }
+    match s.phase() {
         Phase::Done | Phase::Failed => "Type a new request · ? help · Ctrl+D advanced",
         _ if !conv.composer().is_empty() => {
             "Enter send · Shift+Enter newline · Esc clear · Ctrl+D advanced"
@@ -164,6 +219,65 @@ pub fn transcript_lines_with_mode(
     theme: Theme,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
+    // Structured records about earlier, not-yet-finished work. Normal mode keeps task,
+    // proposal and worker identifiers hidden; Advanced mode exposes sanitized diagnostic IDs.
+    for item in session.outstanding() {
+        let text = if advanced {
+            let kind = match item.kind {
+                OutstandingKind::StepBoundary => "step-boundary",
+                OutstandingKind::Declined => "declined",
+                OutstandingKind::RefusedWithOpenTask => "refused-open-task",
+                OutstandingKind::PreviewNeedsRecovery => "preview-interrupted",
+            };
+            format!(
+                "[{kind}] task={} proposal={} worker={} — {}",
+                safe_text(&item.task_id),
+                item.proposal_id
+                    .as_deref()
+                    .map_or_else(|| "(none)".to_owned(), safe_text),
+                safe_text(&item.worker),
+                safe_text(&item.summary),
+            )
+        } else {
+            match item.kind {
+                OutstandingKind::StepBoundary => {
+                    "A step completed earlier; the next step awaits continuation.".to_owned()
+                }
+                OutstandingKind::Declined => {
+                    "An earlier proposal was declined; that task remains waiting for a decision."
+                        .to_owned()
+                }
+                OutstandingKind::RefusedWithOpenTask => {
+                    "An earlier task stopped before completion and remains open on the daemon."
+                        .to_owned()
+                }
+                OutstandingKind::PreviewNeedsRecovery => {
+                    "An earlier preview was interrupted before approval; no approval was submitted and no action ran."
+                        .to_owned()
+                }
+            }
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Earlier work: ", theme.event(EventKind::Error)),
+            Span::raw(text),
+        ]));
+    }
+    if session.outstanding_overflow() > 0 {
+        let omitted = session.outstanding_overflow();
+        lines.push(Line::from(vec![
+            Span::styled("Earlier work overflow: ", theme.warning()),
+            Span::raw(format!("{omitted} older open task(s) omitted.")),
+        ]));
+        lines.push(Line::from(
+            "  Inspect with `orxnuctl task list` (`task list` does not expose worker identity; Ctrl+D shows `worker=`).",
+        ));
+        lines.push(Line::from(
+            "  Continue: `orxnuctl task continue --task <TASK_ID> --worker <WORKER>`",
+        ));
+        lines.push(Line::from(
+            "  Cancel:   `orxnuctl task cancel --id <TASK_ID>`",
+        ));
+    }
     for event in session.events() {
         let speaker = match event.kind {
             EventKind::Progress => "OpenRayNux",
@@ -173,10 +287,23 @@ pub fn transcript_lines_with_mode(
             EventKind::Error => "Notice",
             EventKind::Cancellation => "Cancellation",
         };
+        // Category/error rewriting applies only to error notices. A genuine provider
+        // summary containing a category-like word must never be substituted.
+        let (text, guidance) = if event.kind == EventKind::Error {
+            friendly_event_lines(event, advanced)
+        } else {
+            (event.text.clone(), None)
+        };
         lines.push(Line::from(vec![
             Span::styled(format!("{speaker}: "), theme.event(event.kind)),
-            Span::raw(safe_text(&friendly_event_text(&event.text, advanced))),
+            Span::raw(safe_text(&text)),
         ]));
+        if let Some(hint) = guidance {
+            lines.push(Line::from(vec![
+                Span::styled("  Next: ", theme.warning()),
+                Span::raw(safe_text(hint)),
+            ]));
+        }
     }
     lines
 }
@@ -293,18 +420,20 @@ pub fn header_lines(
             brand[0].spans.push(Span::raw(format!(" · AI {label}")));
         }
     }
-    brand.push(Line::from(vec![
-        Span::styled("  PERSONAL AI WORKSPACE", theme.muted()),
-        Span::raw("  ·  "),
-        Span::raw(format!(
-            "daemon: {} · {mode} · {phase}",
-            if connected {
-                "connected"
-            } else {
-                "unavailable"
-            }
-        )),
-    ]));
+    let daemon = if connected {
+        "connected"
+    } else {
+        "unavailable"
+    };
+    if width >= 80 {
+        brand.push(Line::from(vec![
+            Span::styled("  PERSONAL AI WORKSPACE", theme.muted()),
+            Span::raw("  ·  "),
+            Span::raw(format!("daemon: {daemon} · {mode} · {phase}")),
+        ]));
+    } else {
+        brand.push(Line::from(Span::raw(format!("daemon: {daemon} · {phase}"))));
+    }
     brand
 }
 

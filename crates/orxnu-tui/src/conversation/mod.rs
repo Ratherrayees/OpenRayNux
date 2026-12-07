@@ -14,7 +14,9 @@ pub use screen::render;
 pub use theme::{Theme, ThemeKind};
 
 use crate::app::Notice;
-use orxnuctl::workflow::Session;
+use orxnuctl::workflow::{
+    CancelStage, DoneOutcome, OutstandingWork, Phase, RecoveryCause, Session,
+};
 use serde_json::Value;
 
 /// A multiline text editor with a visible cursor.
@@ -403,9 +405,20 @@ impl Conversation {
         size: (u16, u16),
     ) -> FrameKey {
         FrameKey {
+            phase: self.session.phase(),
+            done_outcome: self.session.done_outcome(),
+            recovery_cause: self.session.recovery_cause(),
+            cancel_stage: self.session.cancel_stage(),
+            cancel_in_doubt: self.session.cancel_in_doubt(),
+            cancel_non_cancellable: self.session.cancel_non_cancellable(),
+            no_replay: self.session.no_replay(),
+            outstanding: self.session.outstanding().to_vec(),
+            outstanding_overflow: self.session.outstanding_overflow(),
+            render_revision: self.session.render_revision(),
             events: self.session.events().len(),
             scroll: self.scroll,
             follow: self.follow,
+            new_output: self.new_output,
             help: self.help,
             advanced: self.advanced,
             review: self.session.review().is_some(),
@@ -418,19 +431,32 @@ impl Conversation {
                 .map_or_else(String::new, Value::to_string),
             provider_notice: self.provider_notice.clone().unwrap_or_default(),
             composer: self.composer.text(),
+            composer_cursor: self.composer.cursor(),
             notice: notice.map_or_else(String::new, |n| n.text.clone()),
+            notice_is_error: notice.is_some_and(|n| n.is_error),
             connected: status.is_some(),
             size,
         }
     }
 }
 
-/// Everything that affects a drawn frame.
+/// Complete fingerprint of every presentation and workflow state drawn by [`render`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameKey {
+    phase: Phase,
+    done_outcome: Option<DoneOutcome>,
+    recovery_cause: Option<RecoveryCause>,
+    cancel_stage: CancelStage,
+    cancel_in_doubt: bool,
+    cancel_non_cancellable: bool,
+    no_replay: bool,
+    outstanding: Vec<OutstandingWork>,
+    outstanding_overflow: usize,
+    render_revision: u64,
     events: usize,
     scroll: usize,
     follow: bool,
+    new_output: bool,
     help: bool,
     advanced: bool,
     review: bool,
@@ -440,7 +466,9 @@ pub struct FrameKey {
     provider_status: String,
     provider_notice: String,
     composer: String,
+    composer_cursor: (usize, usize),
     notice: String,
+    notice_is_error: bool,
     connected: bool,
     size: (u16, u16),
 }
@@ -824,5 +852,496 @@ mod tests {
         assert!(shown.contains("Summary: Nothing to do"));
         assert!(!shown.contains("no usable proposal id"));
         assert!(!shown.contains("Notice: The provider reply"));
+    }
+
+    #[test]
+    fn t2a1_refuted_execution_is_not_rendered_as_successful_result() {
+        let id = "tui-0000000000000001";
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(
+            &Fake::with_replies(vec![
+                Ok(json!({ "task": { "id": id, "state": "pending" } })),
+                Ok(json!({ "task": { "id": id }, "claim_generation": 1 })),
+                Ok(json!({
+                    "proposal": { "proposal_id": "p-1", "task_id": id, "status": "pending" },
+                    "waiting_for": "human-approval"
+                })),
+                Ok(json!({
+                    "preview": {
+                        "proposal_id": "p-1", "task_id": id,
+                        "proposal_kind": "direct-proposal",
+                        "requires_confirmation": false,
+                        "operation": "text/word-count",
+                        "approval_allowed": true
+                    }
+                })),
+                Ok(json!({ "approval": { "digest": "a".repeat(64) } })),
+            ]),
+            conv.session_mut(),
+            "do it",
+        );
+        assert_eq!(conv.session().phase(), Phase::ReadyToExecute);
+        let refuted = json!({
+            "proposal": {
+                "proposal_id": "p-1", "task_id": id, "attempt_no": 1, "status": "approved"
+            },
+            "verified": false, "refuted": true, "undetermined": false,
+            "result": "refuted",
+            "uncertainty": { "settled": true, "task_state": "needs-verification", "awaiting": "human-adjudication" },
+            "task": Value::Null, "step": Value::Null
+        });
+        orxnuctl::workflow::execute(&Fake::with_replies(vec![Ok(refuted)]), conv.session_mut());
+        let text = render_text_with_notice(&conv, None, 120, 40);
+        assert!(
+            text.contains("could not confirm its effect"),
+            "rendered: {text}"
+        );
+        assert!(!text.contains("The action completed and was verified"));
+        assert!(!text.contains("Result: The action completed"));
+    }
+
+    #[test]
+    fn t2a1_unresolved_warning_is_not_hidden_by_a_provider_hint() {
+        let id = "tui-0000000000000001";
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(
+            &Fake::with_replies(vec![
+                Ok(json!({ "task": { "id": id, "state": "pending" } })),
+                Ok(json!({ "task": { "id": id }, "claim_generation": 1 })),
+                Err(orxnuctl::client::ClientError::Refused {
+                    code: -32043,
+                    message: "refused".to_owned(),
+                    reason: Some("provider-unreachable".to_owned()),
+                    detail: None,
+                }),
+            ]),
+            conv.session_mut(),
+            "do it",
+        );
+        let text = render_text_with_notice(&conv, None, 120, 40);
+        assert!(
+            text.contains("could not be established"),
+            "rendered: {text}"
+        );
+        assert!(text.contains("still be outstanding"), "rendered: {text}");
+        assert!(
+            text.contains("Check its network/URL"),
+            "provider guidance must appear alongside unresolved warning: {text}"
+        );
+    }
+
+    #[test]
+    fn t2a1_provider_summary_is_never_rewritten_as_an_error_hint() {
+        let id = "tui-0000000000000001";
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(
+            &Fake::with_replies(vec![
+                Ok(json!({ "task": { "id": id, "state": "pending" } })),
+                Ok(json!({ "task": { "id": id }, "claim_generation": 1 })),
+                Ok(json!({
+                    "completed": true,
+                    "state": "completed",
+                    "summary": "provider-unreachable was only a label in this summary"
+                })),
+            ]),
+            conv.session_mut(),
+            "do it",
+        );
+        let text = render_text_with_notice(&conv, None, 120, 40);
+        assert!(
+            text.contains("provider-unreachable was only a label"),
+            "rendered: {text}"
+        );
+        assert!(!text.contains("Check its network/URL"));
+    }
+
+    #[test]
+    fn t2a1_outstanding_work_from_a_declined_request_is_rendered_after_a_new_request() {
+        let first = "tui-0000000000000001";
+        let second = "tui-0000000000000002";
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(
+            &Fake::with_replies(vec![
+                Ok(json!({ "task": { "id": first, "state": "pending" } })),
+                Ok(json!({ "task": { "id": first }, "claim_generation": 7 })),
+                Ok(json!({
+                    "proposal": { "proposal_id": "p-read", "task_id": first, "status": "pending" },
+                    "waiting_for": "human-approval"
+                })),
+                Ok(json!({
+                    "preview": {
+                        "proposal_id": "p-read", "task_id": first,
+                        "proposal_kind": "model-initiated-file-read",
+                        "requires_confirmation": true,
+                        "operation": "file-read",
+                        "approval_allowed": true
+                    }
+                })),
+                Ok(json!({
+                    "preview": {
+                        "proposal_id": "p-read", "task_id": first,
+                        "proposal_kind": "model-initiated-file-read",
+                        "requires_confirmation": true,
+                        "operation": "file-read",
+                        "challenge": "SYNTHETIC-CHALLENGE",
+                        "approval_allowed": true
+                    }
+                })),
+            ]),
+            conv.session_mut(),
+            "read notes",
+        );
+        assert_eq!(conv.session().phase(), Phase::AwaitingReview);
+        orxnuctl::workflow::decide(&Fake::noop(), conv.session_mut(), false);
+        assert!(
+            render_text_with_notice(&conv, None, 120, 40).contains("declined · task still waiting")
+        );
+        orxnuctl::workflow::submit(
+            &Fake::with_replies(vec![
+                Ok(json!({ "task": { "id": second, "state": "pending" } })),
+                Ok(json!({ "task": { "id": second }, "claim_generation": 9 })),
+                Ok(json!({ "completed": true, "state": "completed" })),
+            ]),
+            conv.session_mut(),
+            "a new request",
+        );
+        let normal = render_text_with_notice(&conv, None, 120, 40);
+        assert!(normal.contains("Earlier work:"), "rendered: {normal}");
+        assert!(
+            normal.contains("waiting for a decision"),
+            "rendered: {normal}"
+        );
+        assert!(
+            !normal.contains(first),
+            "Normal mode must hide task IDs: {normal}"
+        );
+        assert!(
+            !normal.contains("p-read"),
+            "Normal mode must hide proposal IDs: {normal}"
+        );
+        assert!(!normal.contains("SYNTHETIC-CHALLENGE"));
+        assert_eq!(conv.session().task_id(), Some(second));
+
+        conv.toggle_advanced();
+        let advanced = render_text_with_notice(&conv, None, 120, 40);
+        assert!(advanced.contains("[declined]"), "rendered: {advanced}");
+        assert!(
+            advanced.contains(first),
+            "Advanced mode shows task ID: {advanced}"
+        );
+        assert!(
+            advanced.contains("p-read"),
+            "Advanced mode shows proposal ID: {advanced}"
+        );
+        assert!(
+            advanced.contains("worker=tui"),
+            "Advanced mode shows worker: {advanced}"
+        );
+        assert!(!advanced.contains("SYNTHETIC-CHALLENGE"));
+    }
+
+    fn approved_flow(conv: &mut Conversation, id: &str, proposal_id: &str) {
+        orxnuctl::workflow::submit(
+            &Fake::with_replies(vec![
+                Ok(json!({ "task": { "id": id, "state": "pending" } })),
+                Ok(json!({ "task": { "id": id }, "claim_generation": 1 })),
+                Ok(json!({
+                    "proposal": { "proposal_id": proposal_id, "task_id": id, "status": "pending" },
+                    "waiting_for": "human-approval"
+                })),
+                Ok(json!({
+                    "preview": {
+                        "proposal_id": proposal_id, "task_id": id,
+                        "proposal_kind": "direct-proposal",
+                        "requires_confirmation": false,
+                        "operation": "text/word-count",
+                        "approval_allowed": true
+                    }
+                })),
+                Ok(json!({ "approval": { "digest": "a".repeat(64) } })),
+            ]),
+            conv.session_mut(),
+            "count words",
+        );
+    }
+
+    #[test]
+    fn t2a1_header_labels_and_composer_hints_distinguish_recovery_and_cancel_states() {
+        // 1. ExecutionPreparationNeedsRecovery vs ExecutionMayHaveOccurred.
+        let mut conv_prep = Conversation::new();
+        approved_flow(&mut conv_prep, "tui-0000000000000001", "p-prep");
+        orxnuctl::workflow::execute(
+            &Fake::with_replies(vec![Err(orxnuctl::client::ClientError::Refused {
+                code: -32043,
+                message: "supervisor down".to_owned(),
+                reason: Some("execution-supervisor-unavailable".to_owned()),
+                detail: None,
+            })]),
+            conv_prep.session_mut(),
+        );
+        let shown = render_text_with_notice(&conv_prep, None, 120, 40);
+        assert!(
+            shown.contains("stopped before dispatch · task needs recovery"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Stopped before dispatch · Alt+c cancel twice"),
+            "{shown}"
+        );
+
+        let mut conv_exec = Conversation::new();
+        approved_flow(&mut conv_exec, "tui-0000000000000001", "p-exec");
+        orxnuctl::workflow::execute(
+            &Fake::with_replies(vec![Err(orxnuctl::client::ClientError::Transport(
+                "eof".to_owned(),
+            ))]),
+            conv_exec.session_mut(),
+        );
+        let shown_exec = render_text_with_notice(&conv_exec, None, 120, 40);
+        assert!(
+            shown_exec.contains("outcome uncertain · inspect execution"),
+            "{shown_exec}"
+        );
+        assert!(
+            shown_exec.contains("Execution uncertain · Alt+c cancel twice"),
+            "{shown_exec}"
+        );
+
+        // 2. cancel_in_doubt suppresses Alt+c cancel offer and Type-a-new-request reassurance.
+        let mut conv_cancel_doubt = Conversation::new();
+        approved_flow(&mut conv_cancel_doubt, "tui-0000000000000001", "p-cd");
+        orxnuctl::workflow::cancel(&Fake::noop(), conv_cancel_doubt.session_mut(), false);
+        orxnuctl::workflow::cancel(
+            &Fake::with_replies(vec![Err(orxnuctl::client::ClientError::Transport(
+                "eof".to_owned(),
+            ))]),
+            conv_cancel_doubt.session_mut(),
+            true,
+        );
+        let shown_cd = render_text_with_notice(&conv_cancel_doubt, None, 120, 40);
+        assert!(
+            shown_cd.contains("stopped · cancel outcome unknown"),
+            "{shown_cd}"
+        );
+        assert!(
+            shown_cd.contains("Cancel outcome unconfirmed · inspect task"),
+            "{shown_cd}"
+        );
+        assert!(!shown_cd.contains("Alt+c cancel twice"), "{shown_cd}");
+        assert!(!shown_cd.contains("Type a new request"), "{shown_cd}");
+
+        // 3. Combined Execution uncertainty + cancel_in_doubt keeps combined warning visible.
+        orxnuctl::workflow::cancel(&Fake::noop(), conv_exec.session_mut(), false);
+        orxnuctl::workflow::cancel(
+            &Fake::with_replies(vec![Err(orxnuctl::client::ClientError::Transport(
+                "eof".to_owned(),
+            ))]),
+            conv_exec.session_mut(),
+            true,
+        );
+        let combined = render_text_with_notice(&conv_exec, None, 120, 40);
+        assert!(
+            combined.contains("Execution & cancel uncertain · inspect task"),
+            "{combined}"
+        );
+        assert!(!combined.contains("Type a new request"), "{combined}");
+    }
+
+    #[test]
+    fn t2a1_frame_key_tracks_every_visible_transition_including_constant_length_and_cursor() {
+        let mut conv = Conversation::new();
+        let size = (120, 40);
+        let status = json!({ "status": "ok" });
+
+        // 1. Composer cursor move with identical text must change FrameKey.
+        conv.composer_mut().paste("ab");
+        let k_cursor_end = conv.frame_key(Some(&status), None, size);
+        conv.composer_mut().left();
+        let k_cursor_mid = conv.frame_key(Some(&status), None, size);
+        assert_ne!(
+            k_cursor_end, k_cursor_mid,
+            "cursor movement must change FrameKey"
+        );
+
+        // 2. Notice `is_error` flip with identical text must change FrameKey.
+        let n_info = Notice {
+            text: "same".to_owned(),
+            is_error: false,
+        };
+        let n_err = Notice {
+            text: "same".to_owned(),
+            is_error: true,
+        };
+        assert_ne!(
+            conv.frame_key(Some(&status), Some(&n_info), size),
+            conv.frame_key(Some(&status), Some(&n_err), size),
+        );
+
+        // 3. Cancel stage + render_revision changes alter FrameKey immediately.
+        let id1 = "tui-0000000000000001";
+        approved_flow(&mut conv, id1, "p-1");
+        orxnuctl::workflow::execute(
+            &Fake::with_replies(vec![Ok(json!({
+                "proposal": { "proposal_id": "p-1", "task_id": id1, "attempt_no": 1, "status": "approved" },
+                "verified": true, "refuted": false, "undetermined": false,
+                "result": "verified", "uncertainty": Value::Null,
+                "task": { "id": id1, "state": "awaiting-next-step", "attempts": 0, "steps_completed": 1, "max_steps": 2 },
+                "step": { "completed": 1, "steps_completed": 1, "max_steps": 2, "next_step": 2 }
+            }))]),
+            conv.session_mut(),
+        );
+        let k_step1 = conv.frame_key(Some(&status), None, size);
+        orxnuctl::workflow::cancel(&Fake::noop(), conv.session_mut(), false);
+        let k_cancel_stage = conv.frame_key(Some(&status), None, size);
+        assert_ne!(k_step1, k_cancel_stage);
+        orxnuctl::workflow::abandon_cancel(conv.session_mut());
+
+        // 4. Overflow eviction changes outstanding content even while `outstanding.len() == 3` stays constant.
+        for i in 2..=5 {
+            let id = format!("tui-{i:016x}");
+            let pid = format!("p-{i}");
+            approved_flow(&mut conv, &id, &pid);
+            orxnuctl::workflow::execute(
+                &Fake::with_replies(vec![Ok(json!({
+                    "proposal": { "proposal_id": pid, "task_id": id, "attempt_no": 1, "status": "approved" },
+                    "verified": true, "refuted": false, "undetermined": false,
+                    "result": "verified", "uncertainty": Value::Null,
+                    "task": { "id": id, "state": "awaiting-next-step", "attempts": 0, "steps_completed": 1, "max_steps": 2 },
+                    "step": { "completed": 1, "steps_completed": 1, "max_steps": 2, "next_step": 2 }
+                }))]),
+                conv.session_mut(),
+            );
+        }
+        let k_before_evict = conv.frame_key(Some(&status), None, size);
+        let id6 = "tui-0000000000000006";
+        approved_flow(&mut conv, id6, "p-6");
+        let k_after_evict = conv.frame_key(Some(&status), None, size);
+        assert_eq!(conv.session().outstanding().len(), 3);
+        assert_ne!(
+            k_before_evict, k_after_evict,
+            "constant-length outstanding eviction must change FrameKey"
+        );
+        assert_eq!(conv.session().outstanding_overflow(), 2);
+    }
+
+    #[test]
+    fn t2a1_narrow_40x12_header_wraps_and_overflow_cli_guidance_never_hardcodes_worker() {
+        // 1. Narrow 40x12 renders complete recovery status without clipping.
+        let mut conv = Conversation::new();
+        approved_flow(&mut conv, "tui-0000000000000001", "p-narrow");
+        orxnuctl::workflow::execute(
+            &Fake::with_replies(vec![Err(orxnuctl::client::ClientError::Transport(
+                "eof".to_owned(),
+            ))]),
+            conv.session_mut(),
+        );
+        let narrow = render_text(&conv, 40, 12);
+        assert!(
+            narrow.contains("outcome uncertain") && narrow.contains("inspect"),
+            "narrow 40x12 header must wrap without truncating recovery status:\n{narrow}"
+        );
+
+        // 2. Overflow transcript note avoids hardcoded `--worker tui` and names `task list` limitation.
+        let mut conv_over = Conversation::new();
+        for i in 1..=5 {
+            let id = format!("tui-{i:016x}");
+            let pid = format!("p-{i}");
+            approved_flow(&mut conv_over, &id, &pid);
+            orxnuctl::workflow::execute(
+                &Fake::with_replies(vec![Ok(json!({
+                    "proposal": { "proposal_id": pid, "task_id": id, "attempt_no": 1, "status": "approved" },
+                    "verified": true, "refuted": false, "undetermined": false,
+                    "result": "verified", "uncertainty": Value::Null,
+                    "task": { "id": id, "state": "awaiting-next-step", "attempts": 0, "steps_completed": 1, "max_steps": 2 },
+                    "step": { "completed": 1, "steps_completed": 1, "max_steps": 2, "next_step": 2 }
+                }))]),
+                conv_over.session_mut(),
+            );
+        }
+        let normal = render_text(&conv_over, 120, 40);
+        assert!(
+            normal.contains("Earlier work overflow: 1 older open task(s)"),
+            "{normal}"
+        );
+        assert!(normal.contains("orxnuctl task list"), "{normal}");
+        assert!(
+            normal.contains("does not expose worker identity"),
+            "{normal}"
+        );
+        assert!(
+            normal.contains("orxnuctl task continue --task <TASK_ID> --worker <WORKER>"),
+            "{normal}"
+        );
+        assert!(
+            normal.contains("orxnuctl task cancel --id <TASK_ID>"),
+            "{normal}"
+        );
+        assert!(!normal.contains("--worker tui"), "{normal}");
+        assert!(
+            !normal.contains("tui-0000000000000001"),
+            "Normal hides task IDs: {normal}"
+        );
+
+        conv_over.toggle_advanced();
+        let advanced = render_text(&conv_over, 120, 40);
+        assert!(
+            advanced.contains("[step-boundary] task=tui-0000000000000002"),
+            "{advanced}"
+        );
+        assert!(advanced.contains("worker=tui"), "{advanced}");
+    }
+
+    #[test]
+    fn t2a1_multistep_ratatui_testbackend_boundary_replacement_and_step2_completion() {
+        let mut conv = Conversation::new();
+        let id1 = "tui-0000000000000001";
+        approved_flow(&mut conv, id1, "p-step1");
+        orxnuctl::workflow::execute(
+            &Fake::with_replies(vec![Ok(json!({
+                "proposal": { "proposal_id": "p-step1", "task_id": id1, "attempt_no": 1, "status": "approved" },
+                "verified": true, "refuted": false, "undetermined": false,
+                "result": "verified", "uncertainty": Value::Null,
+                "task": { "id": id1, "state": "awaiting-next-step", "attempts": 0, "steps_completed": 1, "max_steps": 2 },
+                "step": { "completed": 1, "steps_completed": 1, "max_steps": 2, "next_step": 2 }
+            }))]),
+            conv.session_mut(),
+        );
+        let step1_ui = render_text(&conv, 120, 40);
+        assert!(
+            step1_ui.contains("step completed · next step pending"),
+            "{step1_ui}"
+        );
+        assert!(step1_ui.contains("step boundary"), "{step1_ui}");
+
+        // Starting a new request captures task 1 as Earlier work without exposing its IDs in Normal mode.
+        let id2 = "tui-0000000000000002";
+        approved_flow(&mut conv, id2, "p-step2");
+        orxnuctl::workflow::execute(
+            &Fake::with_replies(vec![Ok(json!({
+                "proposal": { "proposal_id": "p-step2", "task_id": id2, "attempt_no": 1, "status": "approved" },
+                "verified": true, "refuted": false, "undetermined": false,
+                "result": "verified", "uncertainty": Value::Null,
+                "task": { "id": id2, "state": "completed", "attempts": 0, "steps_completed": 2, "max_steps": 2 },
+                "step": { "completed": 2, "steps_completed": 2, "max_steps": 2, "next_step": 3 }
+            }))]),
+            conv.session_mut(),
+        );
+        let normal_step2_ui = render_text(&conv, 120, 40);
+        assert!(normal_step2_ui.contains("completed"), "{normal_step2_ui}");
+        assert!(
+            normal_step2_ui.contains("Earlier work: A step completed earlier"),
+            "{normal_step2_ui}"
+        );
+        assert!(
+            !normal_step2_ui.contains(id1),
+            "Normal must hide retained IDs: {normal_step2_ui}"
+        );
+
+        conv.toggle_advanced();
+        let adv_step2_ui = render_text(&conv, 120, 40);
+        assert!(
+            adv_step2_ui.contains("[step-boundary] task=tui-0000000000000001"),
+            "{adv_step2_ui}"
+        );
     }
 }
