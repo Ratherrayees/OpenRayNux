@@ -26,7 +26,7 @@
 
 use serde_json::{Value, json};
 
-use crate::approval::{self, ApprovalStart, PreviewRequests, Review};
+use crate::approval::{self, ApprovalFailure, ApprovalStart, PreviewRequests, Review};
 use crate::client::{CallFailure, CallOrigin, ClientError};
 
 /// The lease label used when no worker is configured. A label, not an authority: the
@@ -96,6 +96,41 @@ pub enum CancelStage {
     AwaitingConfirmation,
 }
 
+/// What the client established about a failed step, for the purpose of deciding whether
+/// an independent request may begin.
+///
+/// These are recovery facts, not workflow outcomes. `Done` and `Proposal` remain the only
+/// successful outcomes; none of these variants grants approval or asserts execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDisposition {
+    /// The previous operation left nothing that can produce a duplicate effect, and no
+    /// daemon task or claim is still active. An independent request may begin.
+    SafeToContinue,
+    /// The daemon or provider gave a definitive rejection before any effect was possible.
+    /// The rejection itself permits a new request; it is not a claim that nothing was sent.
+    DefiniteRefusal,
+    /// The request may have been processed and an effect may have occurred. A fresh
+    /// attempt could duplicate it, so consequential actions stay blocked.
+    Ambiguous,
+    /// A task or lease may still be active and only authoritative daemon state can settle
+    /// it. Phase 2A deliberately blocks; reconciliation belongs to a later stage.
+    NeedsReconciliation,
+}
+
+/// Which governed step a failure belongs to. The same transport origin means different
+/// things at different lifecycle stages: an unsent `task/create` leaves no task, while an
+/// unsent `task/cancel` leaves the original operation possibly running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Create,
+    Claim,
+    Propose,
+    ApprovePrepare,
+    ApproveDecision,
+    Execute,
+    Cancel,
+}
+
 /// Transient client-side state for one request.
 ///
 /// The daemon-issued ids are private. They are reachable only through the accessors,
@@ -111,6 +146,9 @@ pub struct Session {
     review: Option<Review>,
     verdict: Option<Value>,
     no_replay: bool,
+    /// The typed reason `no_replay` is set, for callers that must not treat every blocked
+    /// state as the same fact. `None` means no failure was recorded.
+    recovery: Option<RecoveryDisposition>,
     cancel_stage: CancelStage,
     review_displayable: bool,
     next_id: u64,
@@ -142,6 +180,7 @@ impl Session {
             review: None,
             verdict: None,
             no_replay: false,
+            recovery: None,
             cancel_stage: CancelStage::None,
             review_displayable: false,
             next_id: 1,
@@ -196,10 +235,40 @@ impl Session {
         self.verdict.as_ref()
     }
 
-    /// Whether an ambiguous outcome has latched further consequential actions.
+    /// Whether an unresolved outcome has latched further consequential actions.
     #[must_use]
     pub fn no_replay(&self) -> bool {
         self.no_replay
+    }
+
+    /// The typed reason for the latch, or `None` when no failure was recorded.
+    #[must_use]
+    pub fn recovery_disposition(&self) -> Option<RecoveryDisposition> {
+        self.recovery
+    }
+
+    /// Records a decision about the failed step. The Boolean latch is derived from it so
+    /// the two cannot disagree; every prior direct `no_replay = true` assignment goes
+    /// through here.
+    fn set_recovery(&mut self, disposition: RecoveryDisposition) {
+        self.recovery = Some(disposition);
+        self.no_replay = matches!(
+            disposition,
+            RecoveryDisposition::Ambiguous | RecoveryDisposition::NeedsReconciliation
+        );
+    }
+
+    /// Clears per-request authority so a newly permitted request cannot inherit an old
+    /// task, claim, proposal, review, verdict or cancellation state.
+    fn clear_request_identity(&mut self) {
+        self.task_id = None;
+        self.generation = None;
+        self.proposal_id = None;
+        self.review = None;
+        self.verdict = None;
+        self.cancel_stage = CancelStage::None;
+        self.recovery = None;
+        self.no_replay = false;
     }
 
     /// Cancellation confirmation state.
@@ -227,47 +296,123 @@ impl Session {
         id
     }
 
-    fn refuse_ambiguous(&mut self, what: &str, origin: CallOrigin) {
-        self.no_replay = true;
-        self.phase = Phase::Failed;
-        let message = match origin {
-            CallOrigin::Transport | CallOrigin::ResponseDecoding => format!(
-                "{what} outcome is unknown; the request may have been processed. Nothing will be retried."
-            ),
-            CallOrigin::PreSendUnavailable => {
-                format!("{what}: the daemon could not be reached; nothing was sent.")
+    /// Maps a transport failure to a recovery disposition using BOTH the origin and the
+    /// operation. An unsent `task/create` leaves no task at all; an unsent `task/cancel`
+    /// leaves the original operation possibly running. The same `CallOrigin` therefore
+    /// cannot decide this on its own.
+    fn disposition_for_origin(operation: Operation, origin: CallOrigin) -> RecoveryDisposition {
+        match origin {
+            // No bytes reached the daemon. Only task creation is provably free of a task
+            // and claim. Every later step already has a task, and usually a live lease,
+            // that this client cannot account for without reading daemon state.
+            CallOrigin::RequestEncoding | CallOrigin::PreSendUnavailable => {
+                if operation == Operation::Create {
+                    RecoveryDisposition::SafeToContinue
+                } else {
+                    RecoveryDisposition::NeedsReconciliation
+                }
             }
-            _ => format!("{what} could not be completed; nothing was retried."),
+            // A refusal proves only that the daemon answered. For create/claim and the
+            // local approval steps the rejection is decided before a lease or effect is
+            // reserved. For propose the provider may already hold the request and the
+            // daemon leaves the task running (runtime.rs `call_provider(..)?`); for
+            // execute the refusal can follow effect reservation; for cancel the original
+            // operation may still be running. Those are not safe to abandon.
+            CallOrigin::Refusal => match operation {
+                Operation::Create
+                | Operation::Claim
+                | Operation::ApprovePrepare
+                | Operation::ApproveDecision => RecoveryDisposition::DefiniteRefusal,
+                Operation::Propose | Operation::Execute | Operation::Cancel => {
+                    RecoveryDisposition::NeedsReconciliation
+                }
+            },
+            // A lost cancel reply leaves a task and lease behind: the earlier operation
+            // may still be running, so reconciliation is required rather than a generic
+            // ambiguous replay block.
+            CallOrigin::Transport | CallOrigin::ResponseDecoding | CallOrigin::Unknown
+                if operation == Operation::Cancel =>
+            {
+                RecoveryDisposition::NeedsReconciliation
+            }
+            // The reply was lost or unreadable: the request may have been executed.
+            CallOrigin::Transport | CallOrigin::ResponseDecoding | CallOrigin::Unknown => {
+                RecoveryDisposition::Ambiguous
+            }
+        }
+    }
+
+    /// Records a transport-level failure with operation-specific, truthful wording.
+    fn refuse_failure(&mut self, what: &str, operation: Operation, failure: &CallFailure) {
+        use RecoveryDisposition as D;
+        let disposition = Self::disposition_for_origin(operation, failure.origin);
+        let reason = match &failure.error {
+            ClientError::Refused { reason, .. } => reason
+                .as_deref()
+                .unwrap_or("the daemon refused the request"),
+            _ => "",
         };
+        let message = match (disposition, failure.origin) {
+            (D::SafeToContinue, CallOrigin::RequestEncoding) => {
+                format!("{what} request could not be prepared; no request was sent.")
+            }
+            (D::SafeToContinue, CallOrigin::PreSendUnavailable) => {
+                format!("{what} request was not sent; no task was created.")
+            }
+            // Unreachable with the current operation map, but stated explicitly so a
+            // future origin cannot silently acquire a misleading message.
+            (D::SafeToContinue, _) => {
+                format!("{what} could not be completed; nothing was retried.")
+            }
+            (D::DefiniteRefusal, _) => format!("{what} was refused: {reason}."),
+            (D::NeedsReconciliation, CallOrigin::RequestEncoding)
+            | (D::NeedsReconciliation, CallOrigin::PreSendUnavailable) => format!(
+                "{what} request was not sent, but the earlier task may still be active. Outcome is unknown; nothing was retried."
+            ),
+            (D::NeedsReconciliation, CallOrigin::Refusal) => format!(
+                "{what} was refused ({reason}); the earlier operation may still be active. Outcome is unknown; nothing was retried."
+            ),
+            (D::NeedsReconciliation, _) => format!(
+                "{what} outcome is unknown; the earlier operation may still be active. Nothing was retried."
+            ),
+            (D::Ambiguous, _) => {
+                format!(
+                    "{what} outcome is unknown; the request may have been processed. Nothing will be retried."
+                )
+            }
+        };
+        self.set_recovery(disposition);
+        self.phase = Phase::Failed;
         self.push(EventKind::Error, message);
     }
 
-    fn refuse_call(&mut self, what: &str, failure: &CallFailure) {
-        if failure.origin == CallOrigin::Refusal {
-            self.refuse_error(what, &failure.error);
-        } else {
-            self.refuse_ambiguous(what, failure.origin);
-        }
+    /// Records an approval-layer failure through the same operation-aware decision as the
+    /// transport layer, so the two client layers cannot disagree about replay safety.
+    fn refuse_approval(&mut self, what: &str, operation: Operation, failure: &ApprovalFailure) {
+        use crate::approval::ApprovalFailureOrigin as A;
+        let origin = match failure.origin {
+            A::RequestEncoding => CallOrigin::RequestEncoding,
+            A::ResponseDecoding => CallOrigin::ResponseDecoding,
+            A::Transport => CallOrigin::Transport,
+            A::Refusal => CallOrigin::Refusal,
+            A::PreSendUnavailable => CallOrigin::PreSendUnavailable,
+            // A local check that prevented submission is a pre-send fact, not an
+            // ambiguous daemon answer.
+            A::LocalValidation => CallOrigin::RequestEncoding,
+            A::Unknown => CallOrigin::Unknown,
+        };
+        let call = CallFailure {
+            origin,
+            error: failure.error.clone(),
+        };
+        self.refuse_failure(what, operation, &call);
     }
 
-    fn refuse_error(&mut self, what: &str, error: &ClientError) {
-        match error {
-            ClientError::Refused { reason, .. } => {
-                let why = reason
-                    .as_deref()
-                    .unwrap_or("the daemon refused the request");
-                self.phase = Phase::Failed;
-                self.push(EventKind::Error, format!("{what}: {why}."));
-            }
-            ClientError::Unavailable { .. } => {
-                self.phase = Phase::Failed;
-                self.push(
-                    EventKind::Error,
-                    format!("{what}: the daemon is not running."),
-                );
-            }
-            _ => self.refuse_ambiguous(what, CallOrigin::Unknown),
-        }
+    /// Records a successful reply whose shape could not be classified.
+    fn refuse_shape(&mut self, disposition: RecoveryDisposition, message: impl Into<String>) {
+        self.set_recovery(disposition);
+        self.phase = Phase::Failed;
+        self.push(EventKind::Error, message);
     }
 }
 
@@ -401,17 +546,21 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
         return;
     }
     if session.no_replay {
+        // No recovery control exists in Stage 2A. The old task and its audit history are
+        // untouched; only a later stage may read daemon state and offer a fresh start.
         session.push(
             EventKind::Error,
-            "This session has an unresolved outcome. Submit a new request to start fresh.",
+            "This session has an unresolved outcome. Another request is blocked to prevent repeating an uncertain action.",
         );
         return;
     }
 
+    // A permitted new request must not inherit any authority from the previous one.
+    // Clearing happens only after the guards above, so a blocked submission preserves
+    // the task id and claim context needed to inspect what happened.
+    session.clear_request_identity();
     session.events.clear();
     session.phase = Phase::Creating;
-    session.cancel_stage = CancelStage::None;
-    session.verdict = None;
     session.push(EventKind::Progress, "Request understood.");
 
     let mut created = None;
@@ -434,11 +583,11 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
                     // A reply that names a different task is not usable: never bind a
                     // later claim to an id the daemon did not confirm for this request.
                     _ => {
-                        session.no_replay = true;
-                        session.phase = Phase::Failed;
-                        session.push(
-                            EventKind::Error,
-                            "Task creation returned no usable id; nothing else was attempted.",
+                        // The daemon answered but named no task it owns. A task may
+                        // already exist, so only daemon state can settle this.
+                        session.refuse_shape(
+                            RecoveryDisposition::NeedsReconciliation,
+                            "Task creation returned no usable id; the task may already exist. Outcome is unknown; nothing was retried.",
                         );
                         return;
                     }
@@ -450,7 +599,7 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
                     // id cannot duplicate one.
                     continue;
                 }
-                session.refuse_call("Task creation", &failure);
+                session.refuse_failure("Task creation", Operation::Create, &failure);
                 return;
             }
         }
@@ -488,18 +637,18 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
                     session.push(EventKind::Progress, "Worker assigned and claim acquired.");
                 }
                 _ => {
-                    session.no_replay = true;
-                    session.phase = Phase::Failed;
-                    session.push(
-                        EventKind::Error,
-                        "The claim reply was incomplete; no generation was retained and nothing was proposed.",
-                    );
+                    // A lease may already be held under a generation we did not
+                    // retain. Do not let a new request inherit or duplicate it.
+                    session.refuse_shape(
+                            RecoveryDisposition::NeedsReconciliation,
+                            "The claim reply was incomplete; a lease may already be held. Outcome is unknown; nothing was proposed.",
+                        );
                     return;
                 }
             }
         }
         Err(failure) => {
-            session.refuse_call("Claim", &failure);
+            session.refuse_failure("Claim", Operation::Claim, &failure);
             return;
         }
     }
@@ -541,18 +690,17 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
             }
             Err(reason) => {
                 // A successful reply whose shape cannot be understood is a response-level
-                // fault. It stays conservative: the daemon may have written durable state.
-                session.no_replay = true;
-                session.phase = Phase::Failed;
-                session.push(
-                    EventKind::Error,
-                    format!("The proposal reply was malformed: {reason}; nothing was approved."),
+                // fault. The daemon may already hold durable state and the task is
+                // running under our lease, so this needs authoritative state.
+                session.refuse_shape(
+                    RecoveryDisposition::NeedsReconciliation,
+                    format!("The proposal reply was malformed: {reason}; nothing was approved. The task may still be active."),
                 );
                 return;
             }
         },
         Err(failure) => {
-            session.refuse_call("Proposal", &failure);
+            session.refuse_failure("Proposal", Operation::Propose, &failure);
             return;
         }
     }
@@ -577,16 +725,7 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
             session.phase = Phase::AwaitingReview;
         }
         Err(failure) => {
-            session.no_replay = true;
-            session.phase = Phase::Failed;
-            let text = match failure.origin {
-                approval::ApprovalFailureOrigin::Transport
-                | approval::ApprovalFailureOrigin::ResponseDecoding => {
-                    "Approval outcome is unknown; nothing was retried.".to_owned()
-                }
-                _ => failure.error.to_string(),
-            };
-            session.push(EventKind::Error, text);
+            session.refuse_approval("Approval preparation", Operation::ApprovePrepare, &failure);
         }
     }
 }
@@ -625,23 +764,32 @@ pub fn decide<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
             session.phase = Phase::ReadyToExecute;
         }
         Err(failure) => {
-            session.no_replay = true;
-            session.phase = Phase::Failed;
-            let text = match failure.origin {
-                approval::ApprovalFailureOrigin::Transport
-                | approval::ApprovalFailureOrigin::ResponseDecoding => {
-                    "Approval outcome is unknown; nothing was retried.".to_owned()
-                }
-                _ => failure.error.to_string(),
-            };
-            session.push(EventKind::Error, text);
+            session.refuse_approval("Approval decision", Operation::ApproveDecision, &failure);
         }
     }
 }
 
+/// Task states the daemon can report on the wire. A verdict that names any other state
+/// is not one this client can interpret, so it is refused rather than treated as success.
+const KNOWN_TASK_STATES: [&str; 11] = [
+    "pending",
+    "running",
+    "waiting-for-user",
+    "waiting-for-external",
+    "paused",
+    "cancelled",
+    "completed",
+    "failed",
+    "dead-lettered",
+    "needs-verification",
+    "awaiting-next-step",
+];
+
 /// A reply is accepted only when it names the exact proposal and task, and carries the
 /// complete set of verdict fields. Missing fields stay missing; they are never defaulted
-/// to success or to "nothing happened".
+/// to success or to "nothing happened". This mirrors the authoritative execution-result
+/// contract used by the TUI: contradictory flags and unknown states are refused, and a
+/// successful RPC return is never treated as a verified effect on its own.
 fn valid_execution_result(reply: &Value, proposal: &str, task: &str) -> bool {
     for key in [
         "proposal",
@@ -660,13 +808,72 @@ fn valid_execution_result(reply: &Value, proposal: &str, task: &str) -> bool {
     let Some(p) = reply.get("proposal").and_then(Value::as_object) else {
         return false;
     };
-    p.get("proposal_id").and_then(Value::as_str) == Some(proposal)
-        && p.get("task_id").and_then(Value::as_str) == Some(task)
-        && p.get("attempt_no").and_then(Value::as_u64).is_some()
-        && p.get("status").and_then(Value::as_str) == Some("approved")
-        && reply.get("verified").and_then(Value::as_bool).is_some()
-        && reply.get("refuted").and_then(Value::as_bool).is_some()
-        && reply.get("undetermined").and_then(Value::as_bool).is_some()
+    if p.get("proposal_id").and_then(Value::as_str) != Some(proposal)
+        || p.get("task_id").and_then(Value::as_str) != Some(task)
+        || p.get("attempt_no").and_then(Value::as_u64).is_none()
+        || p.get("status").and_then(Value::as_str) != Some("approved")
+    {
+        return false;
+    }
+    // Exactly one verdict flag must be true. Contradictory combinations (or none)
+    // cannot establish an outcome and are refused, never defaulted to success.
+    let flags: Vec<bool> = ["verified", "refuted", "undetermined"]
+        .iter()
+        .filter_map(|key| reply.get(*key).and_then(Value::as_bool))
+        .collect();
+    if flags.len() != 3 || flags.iter().filter(|flag| **flag).count() != 1 {
+        return false;
+    }
+    if reply
+        .get("result")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    if let Some(uncertainty) = reply.get("uncertainty")
+        && !uncertainty.is_null()
+    {
+        let Some(u) = uncertainty.as_object() else {
+            return false;
+        };
+        if u.get("settled").and_then(Value::as_bool).is_none()
+            || u.get("task_state")
+                .and_then(Value::as_str)
+                .is_none_or(|state| !KNOWN_TASK_STATES.contains(&state))
+            || u.get("awaiting").and_then(Value::as_str).is_none()
+        {
+            return false;
+        }
+    }
+    if let Some(task_value) = reply.get("task")
+        && !task_value.is_null()
+    {
+        let Some(row) = task_value.as_object() else {
+            return false;
+        };
+        if row.get("id").and_then(Value::as_str) != Some(task)
+            || row
+                .get("state")
+                .and_then(Value::as_str)
+                .is_none_or(|state| !KNOWN_TASK_STATES.contains(&state))
+        {
+            return false;
+        }
+    }
+    if let Some(step) = reply.get("step")
+        && !step.is_null()
+    {
+        let Some(s) = step.as_object() else {
+            return false;
+        };
+        for key in ["completed", "steps_completed", "max_steps", "next_step"] {
+            if s.get(key).and_then(Value::as_u64).is_none() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Submits the existing governed execution operation once.
@@ -694,43 +901,57 @@ pub fn execute<R: PreviewRequests>(client: &R, session: &mut Session) {
         json!({ "proposal": proposal, "worker": session.worker }),
     ) {
         Ok(reply) if valid_execution_result(&reply, &proposal, &task) => {
-            let verified = reply["verified"].as_bool().unwrap_or(false);
             let refuted = reply["refuted"].as_bool().unwrap_or(false);
             let undetermined = reply["undetermined"].as_bool().unwrap_or(false);
-            let message = if undetermined {
-                "OpenRayNux cannot establish whether this action completed. It has not marked it as successful. Verification is required before proceeding."
-            } else if refuted {
-                "The action ran, but the daemon concluded it did not achieve the intended effect. Do not treat it as successful."
-            } else if verified {
-                "The action completed and was verified."
-            } else {
-                "The daemon gave no usable outcome; success is not claimed."
-            };
-            session.push(EventKind::Result, message);
             let task_state = reply
                 .get("task")
                 .and_then(Value::as_object)
                 .and_then(|t| t.get("state"))
-                .and_then(Value::as_str);
-            if task_state == Some("awaiting-next-step") {
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            // The verdict is retained whatever it is: it is the only evidence of what
+            // the daemon concluded and must not be erased by a later submission.
+            session.verdict = Some(reply);
+            if undetermined {
+                session.push(
+                    EventKind::Result,
+                    "OpenRayNux cannot establish whether this action completed. It has not marked it as successful. Verification is required before proceeding.",
+                );
+                session.set_recovery(RecoveryDisposition::NeedsReconciliation);
+                session.phase = Phase::Failed;
+                return;
+            }
+            if refuted {
+                session.push(
+                    EventKind::Result,
+                    "The action ran, but the daemon concluded it did not achieve the intended effect. Do not treat it as successful.",
+                );
+                session.set_recovery(RecoveryDisposition::DefiniteRefusal);
+                session.phase = Phase::Failed;
+                return;
+            }
+            // Only a valid, verified result may be reported as successful Done.
+            session.push(EventKind::Result, "The action completed and was verified.");
+            if task_state.as_deref() == Some("awaiting-next-step") {
                 session.push(
                     EventKind::Result,
                     "The task reached a step boundary. The next step needs a separate operation; nothing continued automatically.",
                 );
             }
-            session.verdict = Some(reply);
+            session.recovery = None;
+            session.no_replay = false;
             session.phase = Phase::Done;
         }
         Ok(_) => {
-            session.no_replay = true;
-            session.phase = Phase::Failed;
-            session.push(
-                EventKind::Error,
+            session.refuse_shape(
+                RecoveryDisposition::Ambiguous,
                 "The execution reply was incomplete; the outcome is unknown and nothing was retried.",
             );
         }
         Err(failure) => {
-            session.refuse_call("Execution", &failure);
+            // A task/execute refusal can be returned after effect reservation or
+            // dispatch, so it is never treated as proof that nothing happened.
+            session.refuse_failure("Execution", Operation::Execute, &failure);
         }
     }
 }
@@ -754,6 +975,17 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
         session.push(
             EventKind::Cancellation,
             "Cancel requested. Press Alt+c again to confirm with the daemon, or Esc to go back.",
+        );
+        return;
+    }
+    // Stage one only records a pending confirmation and sends no RPC. Stage two is the
+    // consequential `task/cancel`, which must not be replayed while an outcome is
+    // unresolved: the earlier operation may still be running.
+    if session.no_replay {
+        session.cancel_stage = CancelStage::None;
+        session.push(
+            EventKind::Cancellation,
+            "An unresolved outcome is blocking further actions; the earlier operation may still be running.",
         );
         return;
     }
@@ -782,34 +1014,45 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
                 (Some(id), Some(state), Some(false)) if id == task => {
                     session.push(
                         EventKind::Cancellation,
-                        format!("The daemon did not cancel this task (state: {state})."),
+                        format!("The daemon did not cancel this task (state: {state}); the earlier operation may still be running."),
                     );
+                    session.set_recovery(RecoveryDisposition::NeedsReconciliation);
+                    session.phase = Phase::Failed;
                 }
                 _ => {
-                    session.no_replay = true;
+                    session.set_recovery(RecoveryDisposition::NeedsReconciliation);
+                    session.phase = Phase::Failed;
                     session.push(
                         EventKind::Cancellation,
-                        "Cancellation outcome unconfirmed; it may have succeeded. Nothing was retried.",
+                        "Cancellation outcome unconfirmed; it may have succeeded. Outcome is unknown; nothing was retried.",
                     );
                 }
             }
         }
         Err(failure) => {
-            session.no_replay = true;
-            match failure.origin {
-                CallOrigin::Transport | CallOrigin::ResponseDecoding => session.push(
-                    EventKind::Cancellation,
-                    "The cancellation response was lost; outcome unknown. Nothing was retried.",
-                ),
-                _ => session.push(
-                    EventKind::Cancellation,
-                    format!("Cancellation was refused: {}.", failure.error),
-                ),
-            }
+            // An unsent or refused cancel does NOT make the original operation safe;
+            // it may still be running. Every cancel failure needs reconciliation, and
+            // no second cancel is sent automatically.
+            // An unsent or refused cancel never makes the original operation safe.
+            let disposition = Session::disposition_for_origin(Operation::Cancel, failure.origin);
+            session.set_recovery(disposition);
+            session.phase = Phase::Failed;
+            let reason = match &failure.error {
+                ClientError::Refused { reason, .. } => reason
+                    .as_deref()
+                    .unwrap_or("the daemon refused the request"),
+                _ => "",
+            };
+            let text = match failure.origin {
+                CallOrigin::Transport | CallOrigin::ResponseDecoding | CallOrigin::Unknown => {
+                    "Cancellation outcome unknown; the operation may still be running. Nothing was retried.".to_owned()
+                }
+                _ => format!("Cancellation was refused ({reason}); the operation may still be running. Outcome is unknown. Nothing was retried."),
+            };
+            session.push(EventKind::Cancellation, text);
         }
     }
 }
-
 /// Abandons an unsubmitted confirmation. No RPC is sent.
 pub fn abandon_cancel(session: &mut Session) {
     if session.cancel_stage == CancelStage::AwaitingConfirmation {
@@ -892,7 +1135,7 @@ mod tests {
             "undetermined": false,
             "result": "verified",
             "uncertainty": Value::Null,
-            "task": { "state": "completed" },
+            "task": { "id": task, "state": "completed" },
             "step": Value::Null
         })
     }
@@ -1408,9 +1651,13 @@ mod tests {
         let mut session = Session::new();
         submit(&fake, &mut session, "do it");
         assert_eq!(session.phase(), Phase::Failed);
-        assert!(
-            !session.no_replay(),
-            "a definite refusal is not an ambiguous outcome"
+        // A provider refusal is definite about the provider, not about the task: the
+        // daemon leaves the task running under our lease when the provider fails, so
+        // the only honest disposition is NeedsReconciliation.
+        assert!(session.no_replay());
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::NeedsReconciliation)
         );
         assert!(
             session
@@ -1523,5 +1770,532 @@ mod tests {
         assert_eq!(session.proposal_id(), Some("p-preserve-me"));
         assert!(!session.no_replay());
         assert!(fake.methods().contains(&"capability/approve".to_owned()));
+    }
+
+    // ---- Stage 2A regression matrix ----
+
+    /// A fake that can inject any `CallOrigin`, including `RequestEncoding`, which the
+    /// default `PreviewRequests::call_staged` mapping cannot produce.
+    struct StagedFake {
+        calls: Mutex<Vec<(String, Value)>>,
+        replies: Mutex<Vec<Result<Value, CallFailure>>>,
+    }
+
+    impl StagedFake {
+        fn new(replies: Vec<Result<Value, CallFailure>>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies),
+            }
+        }
+        fn methods(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|c| c.0.clone())
+                .collect()
+        }
+        fn params(&self, method: &str) -> Vec<Value> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.0 == method)
+                .map(|c| c.1.clone())
+                .collect()
+        }
+    }
+
+    impl PreviewRequests for StagedFake {
+        fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+            self.calls.lock().unwrap().push((method.to_owned(), params));
+            match self.replies.lock().unwrap().remove(0) {
+                Ok(value) => Ok(value),
+                Err(failure) => Err(failure.error),
+            }
+        }
+        fn call_staged(&self, method: &str, params: Value) -> Result<Value, CallFailure> {
+            self.calls.lock().unwrap().push((method.to_owned(), params));
+            self.replies.lock().unwrap().remove(0)
+        }
+    }
+
+    fn ok(value: Value) -> Result<Value, CallFailure> {
+        Ok(value)
+    }
+
+    fn failed(origin: CallOrigin, reason: &str) -> Result<Value, CallFailure> {
+        Err(CallFailure {
+            origin,
+            error: ClientError::Refused {
+                code: -32043,
+                message: reason.to_owned(),
+                reason: Some(reason.to_owned()),
+                detail: None,
+            },
+        })
+    }
+
+    fn prelude(id: &str) -> Vec<Result<Value, CallFailure>> {
+        vec![ok(created(id)), ok(claimed(id, 7)), ok(proposal("p-1", id))]
+    }
+
+    fn assert_blocked(session: &Session, expected: RecoveryDisposition) {
+        assert!(
+            session.no_replay(),
+            "a consequential action must stay blocked"
+        );
+        assert_eq!(session.recovery_disposition(), Some(expected));
+        assert_eq!(session.phase(), Phase::Failed);
+    }
+
+    #[test]
+    fn t1_create_and_claim_ambiguity_stay_blocked() {
+        // Create reply names no task the daemon owns: a task may already exist.
+        let fake = StagedFake::new(vec![ok(json!({ "task": { "id": "another-task" } }))]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_blocked(&session, RecoveryDisposition::NeedsReconciliation);
+        assert_eq!(session.task_id(), None);
+        submit(&fake, &mut session, "again");
+        assert_eq!(fake.methods(), ["task/create"], "no second create RPC");
+
+        // Claim reply has no generation: a lease may already be held.
+        let id = "tui-0000000000000001";
+        let mut replies = vec![ok(created(id)), ok(json!({ "task": { "id": id } }))];
+        replies.push(failed(CallOrigin::Transport, "synthetic")); // unused if blocked
+        let fake = StagedFake::new(replies);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_blocked(&session, RecoveryDisposition::NeedsReconciliation);
+        assert_eq!(session.task_id(), Some(id), "task context is preserved");
+        assert_eq!(
+            session.claim_generation(),
+            None,
+            "no generation is invented"
+        );
+        submit(&fake, &mut session, "again");
+        assert_eq!(fake.methods(), ["task/create", "task/claim"]);
+    }
+
+    #[test]
+    fn t1_propose_and_approval_ambiguity_stay_blocked() {
+        let id = "tui-0000000000000001";
+        for origin in [CallOrigin::Transport, CallOrigin::ResponseDecoding] {
+            let mut replies = prelude(id);
+            replies.push(failed(origin, "lost"));
+            let fake = StagedFake::new(replies);
+            let mut session = Session::new();
+            submit(&fake, &mut session, "do it");
+            assert_blocked(&session, RecoveryDisposition::Ambiguous);
+            assert_eq!(session.task_id(), Some(id));
+            assert_eq!(session.claim_generation(), Some(7));
+            submit(&fake, &mut session, "again");
+            assert_eq!(
+                fake.methods()
+                    .iter()
+                    .filter(|m| *m == "task/create")
+                    .count(),
+                1,
+                "no retry or second task"
+            );
+        }
+        // A malformed successful proposal reply is a response-level fault, not success.
+        let replies = vec![
+            ok(created(id)),
+            ok(claimed(id, 7)),
+            ok(json!({ "proposal": { "proposal_id": "" }, "waiting_for": "human-approval" })),
+        ];
+        let fake = StagedFake::new(replies);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_blocked(&session, RecoveryDisposition::NeedsReconciliation);
+        assert_eq!(session.proposal_id(), None, "no proposal id is invented");
+    }
+
+    #[test]
+    fn t1_execution_and_dispatch_errors_stay_blocked() {
+        let id = "tui-0000000000000001";
+        for (origin, expected) in [
+            (CallOrigin::Transport, RecoveryDisposition::Ambiguous),
+            (
+                CallOrigin::Refusal,
+                RecoveryDisposition::NeedsReconciliation,
+            ),
+        ] {
+            let mut replies = prelude(id);
+            replies.push(ok(direct_preview("p-1", id)));
+            replies.push(ok(approved_reply("p-1", id)));
+            let session = {
+                let fake = StagedFake::new(replies);
+                let mut s = Session::new();
+                submit(&fake, &mut s, "do it");
+                assert_eq!(s.phase(), Phase::ReadyToExecute);
+                s
+            };
+            let reason = if origin == CallOrigin::Refusal {
+                "audit-journal-unavailable"
+            } else {
+                "lost"
+            };
+            let exec = StagedFake::new(vec![failed(origin, reason)]);
+            let mut session = session;
+            execute(&exec, &mut session);
+            assert_blocked(&session, expected);
+            assert_eq!(session.task_id(), Some(id));
+            assert_eq!(session.proposal_id(), Some("p-1"));
+            assert_eq!(session.verdict(), None, "no success verdict is recorded");
+            submit(&exec, &mut session, "again");
+            assert!(exec.methods().iter().all(|m| m != "task/create"));
+        }
+    }
+
+    #[test]
+    fn t1_cancellation_uncertainty_stays_blocked_without_a_second_cancel() {
+        let id = "tui-0000000000000001";
+        for reply in [
+            failed(CallOrigin::Transport, "lost"),
+            failed(CallOrigin::Refusal, "cancel-refused"),
+            ok(json!({})),
+        ] {
+            let mut session = ready_session(id);
+            let fake = StagedFake::new(vec![reply]);
+            cancel(&fake, &mut session, true);
+            assert_blocked(&session, RecoveryDisposition::NeedsReconciliation);
+            assert_eq!(session.task_id(), Some(id));
+            // The latch also blocks a second cancel: no automatic retry.
+            cancel(&fake, &mut session, true);
+            assert_eq!(fake.methods(), ["task/cancel"], "no second cancel RPC");
+            submit(&fake, &mut session, "again");
+            assert!(fake.methods().iter().all(|m| m != "task/create"));
+        }
+    }
+
+    #[test]
+    fn t1_undetermined_execution_keeps_warning_and_blocks() {
+        let id = "tui-0000000000000001";
+        let mut reply = executed("p-1", id, false);
+        reply["undetermined"] = json!(true);
+        reply["verified"] = json!(false);
+        reply["result"] = json!("undetermined");
+        let fake = StagedFake::new(vec![ok(reply), failed(CallOrigin::Transport, "unused")]);
+        let mut session = ready_session(id);
+        execute(&fake, &mut session);
+        assert_eq!(session.phase(), Phase::Failed, "undetermined is not Done");
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::NeedsReconciliation)
+        );
+        assert!(session.no_replay());
+        assert!(session.verdict().is_some(), "outcome evidence is retained");
+        assert_eq!(session.task_id(), Some(id));
+        assert!(
+            session
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("cannot establish")
+        );
+        let warning = session.events().last().unwrap().text.clone();
+        submit(&fake, &mut session, "again");
+        assert!(fake.methods().iter().all(|m| m != "task/create"));
+        assert!(
+            session.events().iter().any(|e| e.text == warning),
+            "warning survives"
+        );
+    }
+
+    #[test]
+    fn t2_proven_safe_create_outcomes_allow_a_new_request() {
+        let id = "tui-0000000000000001";
+        let second = "tui-0000000000000002";
+        // A pre-send failure at task creation: no task exists.
+        let mut replies = vec![Err(CallFailure {
+            origin: CallOrigin::PreSendUnavailable,
+            error: ClientError::Unavailable {
+                endpoint: "socket".to_owned(),
+                reason: "absent".to_owned(),
+            },
+        })];
+        replies.extend(vec![
+            ok(created(second)),
+            ok(claimed(second, 9)),
+            ok(proposal("p-2", second)),
+            ok(direct_preview("p-2", second)),
+            ok(approved_reply("p-2", second)),
+        ]);
+        let fake = StagedFake::new(replies);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "first");
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::SafeToContinue)
+        );
+        assert!(!session.no_replay());
+        assert!(session.events().last().unwrap().text.contains("not sent"));
+        assert!(
+            session
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("no task was created")
+        );
+        submit(&fake, &mut session, "second");
+        assert_eq!(session.phase(), Phase::ReadyToExecute);
+        assert_eq!(session.task_id(), Some(second));
+        assert_ne!(session.task_id(), Some(id));
+        assert_eq!(fake.params("task/create").len(), 2);
+        assert_eq!(
+            session.claim_generation(),
+            Some(9),
+            "no stale generation reused"
+        );
+    }
+
+    #[test]
+    fn t2_request_encoding_and_definite_refusal_are_distinguished() {
+        let id = "tui-0000000000000001";
+        // Encoding at create is provably pre-send and leaves no task.
+        let fake = StagedFake::new(vec![Err(CallFailure {
+            origin: CallOrigin::RequestEncoding,
+            error: ClientError::Malformed("bad frame".to_owned()),
+        })]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::SafeToContinue)
+        );
+        assert!(!session.no_replay());
+        assert!(
+            session
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("no request was sent")
+        );
+
+        // A definite create refusal is not an ambiguous effect.
+        let fake = StagedFake::new(vec![failed(CallOrigin::Refusal, "policy-denied")]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::DefiniteRefusal)
+        );
+        assert!(!session.no_replay());
+        assert!(
+            session
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("policy-denied")
+        );
+
+        // The same origin at a later step is NOT safe: a task/claim already exists.
+        let mut replies = vec![ok(created(id))];
+        replies.push(Err(CallFailure {
+            origin: CallOrigin::RequestEncoding,
+            error: ClientError::Malformed("bad frame".to_owned()),
+        }));
+        let fake = StagedFake::new(replies);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::NeedsReconciliation)
+        );
+        assert!(session.no_replay());
+        assert!(
+            session
+                .events()
+                .last()
+                .unwrap()
+                .text
+                .contains("earlier task may still be active")
+        );
+    }
+
+    #[test]
+    fn t3_origin_and_operation_together_decide_disposition() {
+        use RecoveryDisposition as D;
+        // Pre-send at create leaves nothing; pre-send later leaves a task/claim.
+        assert_eq!(
+            Session::disposition_for_origin(Operation::Create, CallOrigin::PreSendUnavailable),
+            D::SafeToContinue
+        );
+        assert_eq!(
+            Session::disposition_for_origin(Operation::Claim, CallOrigin::PreSendUnavailable),
+            D::NeedsReconciliation
+        );
+        assert_eq!(
+            Session::disposition_for_origin(Operation::Cancel, CallOrigin::PreSendUnavailable),
+            D::NeedsReconciliation
+        );
+        // A refusal is pre-effect at create/claim, not at propose/execute/cancel.
+        assert_eq!(
+            Session::disposition_for_origin(Operation::Create, CallOrigin::Refusal),
+            D::DefiniteRefusal
+        );
+        assert_eq!(
+            Session::disposition_for_origin(Operation::Propose, CallOrigin::Refusal),
+            D::NeedsReconciliation
+        );
+        assert_eq!(
+            Session::disposition_for_origin(Operation::Execute, CallOrigin::Refusal),
+            D::NeedsReconciliation
+        );
+        assert_eq!(
+            Session::disposition_for_origin(Operation::Cancel, CallOrigin::Refusal),
+            D::NeedsReconciliation
+        );
+        // Lost or unreadable replies are ambiguous everywhere except cancel, where the
+        // original operation may still be running and needs reconciliation.
+        for origin in [
+            CallOrigin::Transport,
+            CallOrigin::ResponseDecoding,
+            CallOrigin::Unknown,
+        ] {
+            assert_eq!(
+                Session::disposition_for_origin(Operation::Propose, origin),
+                D::Ambiguous
+            );
+            assert_eq!(
+                Session::disposition_for_origin(Operation::Cancel, origin),
+                D::NeedsReconciliation
+            );
+        }
+    }
+
+    #[test]
+    fn t4_execution_result_integrity() {
+        let id = "tui-0000000000000001";
+
+        // Verified success is the only shape that reaches successful Done.
+        let fake = StagedFake::new(vec![ok(executed("p-1", id, true))]);
+        let mut session = ready_session(id);
+        execute(&fake, &mut session);
+        assert_eq!(session.phase(), Phase::Done);
+        assert_eq!(session.recovery_disposition(), None);
+        assert!(!session.no_replay());
+        assert!(session.verdict().is_some());
+
+        // A valid refuted result is decided, never a successful effect.
+        let mut reply = executed("p-1", id, false);
+        reply["refuted"] = json!(true);
+        reply["result"] = json!("refuted");
+        let fake = StagedFake::new(vec![ok(reply)]);
+        let mut session = ready_session(id);
+        execute(&fake, &mut session);
+        assert_eq!(session.phase(), Phase::Failed);
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::DefiniteRefusal)
+        );
+        assert!(!session.no_replay());
+        assert!(session.verdict().is_some());
+
+        // Undetermined is blocked and retains the warning.
+        let mut reply = executed("p-1", id, false);
+        reply["undetermined"] = json!(true);
+        reply["result"] = json!("undetermined");
+        let fake = StagedFake::new(vec![ok(reply)]);
+        let mut session = ready_session(id);
+        execute(&fake, &mut session);
+        assert_eq!(session.phase(), Phase::Failed);
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::NeedsReconciliation)
+        );
+        assert!(session.no_replay());
+
+        // Every malformed shape is blocked, with no success verdict.
+        let mut malformed: Vec<Value> = Vec::new();
+        let mut missing = executed("p-1", id, true);
+        missing.as_object_mut().unwrap().remove("refuted");
+        malformed.push(missing);
+        let mut both = executed("p-1", id, true);
+        both["undetermined"] = json!(true);
+        malformed.push(both);
+        let none = executed("p-1", id, false);
+        malformed.push(none);
+        let mut wrong_type = executed("p-1", id, true);
+        wrong_type["verified"] = json!("yes");
+        malformed.push(wrong_type);
+        let wrong_task = executed("p-1", "tui-other", true);
+        malformed.push(wrong_task);
+        let mut unknown_state = executed("p-1", id, true);
+        unknown_state["task"]["state"] = json!("not-a-state");
+        malformed.push(unknown_state);
+        for reply in malformed {
+            let fake = StagedFake::new(vec![ok(reply)]);
+            let mut session = ready_session(id);
+            execute(&fake, &mut session);
+            assert_eq!(session.phase(), Phase::Failed);
+            assert_eq!(
+                session.recovery_disposition(),
+                Some(RecoveryDisposition::Ambiguous)
+            );
+            assert!(session.no_replay());
+            assert_eq!(
+                session.verdict(),
+                None,
+                "no success from a malformed result"
+            );
+        }
+    }
+
+    #[test]
+    fn t5_done_never_inherits_old_authority() {
+        let stale = "tui-old-authority";
+        let second = "tui-0000000000000001";
+        let mut session = Session::new();
+        // Simulate stale authority left over from an earlier phase.
+        session.task_id = Some(stale.to_owned());
+        session.generation = Some(7);
+        session.proposal_id = Some("p-old".to_owned());
+        session.verdict = Some(json!({ "stale": true }));
+        session.cancel_stage = CancelStage::AwaitingConfirmation;
+        session.recovery = Some(RecoveryDisposition::SafeToContinue);
+        let fake = StagedFake::new(vec![
+            ok(created(second)),
+            ok(claimed(second, 9)),
+            ok(json!({
+                "completed": true,
+                "state": "completed",
+                "summary": "done"
+            })),
+        ]);
+        submit(&fake, &mut session, "new request");
+        assert_eq!(session.phase(), Phase::Done);
+        assert_eq!(session.task_id(), Some(second), "fresh task id");
+        assert_eq!(
+            session.claim_generation(),
+            None,
+            "stale generation cleared on Done"
+        );
+        assert_eq!(session.proposal_id(), None, "no proposal invented");
+        assert!(session.review().is_none());
+        assert_eq!(session.verdict(), None);
+        assert_eq!(session.cancel_stage(), CancelStage::None);
+        assert_eq!(session.recovery_disposition(), None);
+        assert!(!session.no_replay());
+        assert_eq!(fake.params("task/create").len(), 1);
+        assert!(!fake.methods().contains(&"capability/approve".to_owned()));
+        assert!(!fake.methods().contains(&"task/execute".to_owned()));
+    }
+
+    fn ready_session(id: &str) -> Session {
+        let mut session = Session::new();
+        session.phase = Phase::ReadyToExecute;
+        session.task_id = Some(id.to_owned());
+        session.generation = Some(7);
+        session.proposal_id = Some("p-1".to_owned());
+        session
     }
 }

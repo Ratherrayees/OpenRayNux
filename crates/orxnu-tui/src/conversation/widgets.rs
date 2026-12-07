@@ -46,11 +46,11 @@ fn friendly_event_text(text: &str, advanced: bool) -> String {
         ),
         (
             "provider-unreachable",
-            "The configured AI provider could not be reached. Check its network/URL and try a new request; nothing was retried automatically.",
+            "The configured AI provider could not be reached. Check its network/URL. The earlier task may still be active; do not repeat it automatically.",
         ),
         (
             "provider-timeout",
-            "The configured AI provider did not answer in time. Check its status and try a new request; nothing was retried automatically.",
+            "The configured AI provider did not answer in time. Check its status. The earlier task may still be active; do not repeat it automatically.",
         ),
         (
             "provider-authentication-failed",
@@ -58,11 +58,11 @@ fn friendly_event_text(text: &str, advanced: bool) -> String {
         ),
         (
             "provider-rate-limited",
-            "The provider is rate limiting requests. Wait and try a new request; nothing was retried automatically.",
+            "The provider is rate limiting requests. The earlier task may still be active; do not repeat it automatically.",
         ),
         (
             "provider-server-error",
-            "The provider reported a server error. Try again later; nothing was retried automatically.",
+            "The provider reported a server error. The earlier task may still be active; do not repeat it automatically.",
         ),
         (
             "provider-response-malformed",
@@ -99,6 +99,11 @@ fn contextual_hint(conv: &Conversation) -> &'static str {
     }
     if conv.session().review().is_some() {
         return "Alt+y approve when fully visible · Alt+d decline always";
+    }
+    // A latched Failed session cannot accept another request in Stage 2A. Saying
+    // "Type a new request" there would be materially false.
+    if conv.session().phase() == Phase::Failed && conv.session().no_replay() {
+        return "Outcome unresolved · no further action · ? help · Ctrl+D advanced";
     }
     match conv.session().phase() {
         Phase::ReadyToExecute => "Alt+e execute · Alt+c cancel · Ctrl+D advanced",
