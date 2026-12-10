@@ -427,11 +427,27 @@ jobs:
       # `--require` succeed there with nothing weakened, while `ubuntu-24.04`
       # still refuses and `ubuntu-22.04` still establishes the posture. This
       # lane therefore moves to `ubuntu-26.04` deliberately, with its reason
-      # attached; this run is the sandbox suite re-run on the new image. It is
-      # not made green by disabling AppArmor or granting a capability, both of
-      # which `scripts/run-sandbox-tests.sh` declines in more words.
-      - name: Measure the environment and run the Tier-1 suites if it can isolate
-        run: ./scripts/run-sandbox-tests.sh
+      # attached. The first run on the new image (48572594319) showed the
+      # Docker-contained form of this lane still cannot establish the posture
+      # *inside* its container, so the suites below run host-direct instead:
+      # the same production preflight, backend and selectors, without the
+      # container layer that was refusing sandbox establishment. Not made
+      # green by disabling AppArmor or granting a capability, both of which
+      # `scripts/run-sandbox-tests.sh` declines in more words.
+      - name: Ensure bubblewrap is present
+        run: |
+          set -uo pipefail
+          if command -v bwrap >/dev/null 2>&1; then
+            echo "bwrap is preinstalled: $(bwrap --version) at $(command -v bwrap)"
+          else
+            echo "bwrap is not preinstalled on this image; installing the production backend"
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq bubblewrap
+            echo "bwrap installed by the workflow: $(bwrap --version) at $(command -v bwrap)"
+          fi
+
+      - name: Run the Tier-1 suites on the host
+        run: ./scripts/run-sandbox-tests.sh --host
 
   # cgroup resource enforcement, in a deliberately different environment from the
   # sandbox lane. `enforcement` and `resources` assert that `memory.max`, `pids.max`,
