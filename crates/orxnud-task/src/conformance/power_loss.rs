@@ -26,7 +26,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use orxnud_domain::platform::FilesystemIdentity;
+use orxnud_domain::platform::{FilesystemIdentity, PrivacyError, PrivacyOutcome};
 use orxnud_domain::task_state::TaskState;
 use orxnud_domain::{TaskId, TaskKind};
 
@@ -74,15 +74,120 @@ fn bad(detail: impl Into<String>) -> PropertyOutcome {
 ///
 /// A per-call counter makes the directories disjoint regardless of how many threads run,
 /// and keeps the pid for readability when a stale directory has to be identified.
-#[must_use]
-pub fn scratch_dir(tag: &str) -> PathBuf {
+///
+/// # Privacy (Phase D.19, owner-selected option B2)
+///
+/// The counter is a naming convenience, **not** the security mechanism. The
+/// workspace is established in three steps, in this order:
+///
+/// 1. **Exclusive creation** with `DirBuilder::create`: a candidate that
+///    already exists yields `AlreadyExists` and the next candidate is tried.
+///    A pre-existing directory is never removed, reused, or adopted — the
+///    old `remove_dir_all` + `create_dir_all` pair did all three.
+/// 2. **Owner restriction** through the caller's `FilesystemIdentity`
+///    (`restrict_dir_to_owner`), immediately after creation and before any
+///    content exists in the directory.
+/// 3. **Outcome verification**: only `PrivacyOutcome::Restricted` — owner-only
+///    access actually established by the platform — is success. The brief
+///    window between exclusive creation (umask mode) and restriction exposes
+///    only an *empty* directory name to other local users; no file is created
+///    in it before restriction, and other users cannot write into a directory
+///    they do not own once it is restricted. Privacy is therefore established
+///    before content, not atomically at `mkdir` — and this function says so
+///    rather than claiming the stronger property.
+///
+/// If restriction fails or the platform reports no owner-only mechanism
+/// (`NotApplicable`), the just-created empty directory is removed with
+/// `remove_dir` (safe: this invocation created it and nothing was written)
+/// and an error is returned. No workspace path is ever returned for a
+/// directory that is not owner-restricted.
+pub fn scratch_dir(
+    tag: &str,
+    identity: &dyn FilesystemIdentity,
+) -> Result<PathBuf, ScratchDirError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("orxnud-tp7-{}-{tag}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+    scratch_dir_from_candidates(
+        (0..64u32).map(|_| {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!("orxnud-tp7-{}-{tag}-{n}", std::process::id()))
+        }),
+        identity,
+    )
+}
+
+/// Why a private scratch workspace could not be established.
+#[derive(Debug, thiserror::Error)]
+pub enum ScratchDirError {
+    /// Exclusive creation failed for a reason other than a collision.
+    #[error("cannot create scratch dir {path}: {source}")]
+    Create {
+        /// The candidate that could not be created.
+        path: PathBuf,
+        /// The underlying creation failure.
+        source: std::io::Error,
+    },
+    /// Every candidate already existed; none was adopted or removed.
+    #[error("every scratch-dir candidate already existed (last: {path})")]
+    Exhausted {
+        /// The last colliding candidate.
+        path: PathBuf,
+    },
+    /// The platform reported no owner-only restriction mechanism
+    /// (`PrivacyOutcome::NotApplicable`). Not a private workspace, so not a
+    /// success: the empty directory created for the attempt was removed.
+    #[error("platform cannot restrict scratch dir {path} to its owner (NotApplicable)")]
+    PrivacyUnavailable {
+        /// The candidate that was created and then removed.
+        path: PathBuf,
+    },
+    /// Owner restriction itself failed; the empty directory created for the
+    /// attempt was removed and no workspace was returned.
+    #[error("cannot restrict scratch dir {path} to its owner: {source}")]
+    Restrict {
+        /// The candidate that was created and then removed.
+        path: PathBuf,
+        /// The platform restriction failure.
+        source: PrivacyError,
+    },
+}
+
+/// The exclusive-create → restrict → verify lifecycle over an explicit
+/// candidate sequence. Split from [`scratch_dir`] so tests can force a real
+/// collision deterministically instead of relying on name uniqueness.
+fn scratch_dir_from_candidates(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    identity: &dyn FilesystemIdentity,
+) -> Result<PathBuf, ScratchDirError> {
+    let mut last_collision: Option<PathBuf> = None;
+    for dir in candidates {
+        match std::fs::DirBuilder::new().create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_collision = Some(dir);
+                continue;
+            }
+            Err(source) => return Err(ScratchDirError::Create { path: dir, source }),
+        }
+        // This invocation created `dir` and nothing has been written into it,
+        // so `remove_dir` (not `remove_dir_all`) is the safe cleanup on the
+        // failure paths below: it can only ever remove our own empty dir.
+        match identity.restrict_dir_to_owner(&dir) {
+            Ok(PrivacyOutcome::Restricted) => return Ok(dir),
+            Ok(PrivacyOutcome::NotApplicable) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(ScratchDirError::PrivacyUnavailable { path: dir });
+            }
+            Err(source) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(ScratchDirError::Restrict { path: dir, source });
+            }
+        }
+    }
+    Err(ScratchDirError::Exhausted {
+        path: last_collision
+            .expect("the candidate sequence was empty, so there was no collision to report"),
+    })
 }
 
 /// Performs task operations against `db_path`, then signals `ready_path` and
@@ -319,6 +424,7 @@ pub fn tp7_power_loss_cannot_corrupt(
     e: &mut dyn super::properties::TaskEngine,
     clock: &mut dyn TestClock,
     seed: u64,
+    identity: &dyn FilesystemIdentity,
 ) -> PropertyOutcome {
     // The in-process half: whatever the engine is, a recovery pass must leave
     // nothing in an impossible state. Cheap, and it runs even when the
@@ -348,7 +454,19 @@ pub fn tp7_power_loss_cannot_corrupt(
             detail: "cannot locate the test binary to spawn a victim process".into(),
         };
     };
-    let dir = scratch_dir("suite");
+    // The workspace must be owner-restricted before the victim writes
+    // anything into it. Failure to establish that is an environment that
+    // cannot support this property's preconditions — reported Unsupported,
+    // distinguished from a durability violation, never silently downgraded
+    // to an unrestricted directory.
+    let dir = match scratch_dir("suite", identity) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return PropertyOutcome::Unsupported {
+                detail: format!("cannot establish a private TP7 scratch workspace: {err}"),
+            };
+        }
+    };
     let points = 3;
     match kill_at_points(&test_bin, &dir, points, seed) {
         Ok(killed) => ok(killed.max(1)),
@@ -383,8 +501,8 @@ mod tests {
     /// covered by the fact that the full suite now runs clean under parallel load.
     #[test]
     fn the_scratch_dir_is_isolated_per_call() {
-        let a = scratch_dir("x");
-        let b = scratch_dir("x");
+        let a = scratch_dir("x", &orxnud_platform_fs::OsIdentity).expect("scratch dir");
+        let b = scratch_dir("x", &orxnud_platform_fs::OsIdentity).expect("scratch dir");
         assert_ne!(
             a, b,
             "two concurrent callers must not share a scratch directory; sharing is how a \
@@ -399,7 +517,13 @@ mod tests {
     #[test]
     fn concurrent_callers_never_share_a_scratch_dir() {
         let paths: Vec<PathBuf> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| scratch_dir("par"))).collect();
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        scratch_dir("par", &orxnud_platform_fs::OsIdentity).expect("scratch dir")
+                    })
+                })
+                .collect();
             handles
                 .into_iter()
                 .map(|h| h.join().expect("thread"))
@@ -470,9 +594,191 @@ mod tests {
 
     #[test]
     fn a_missing_database_is_reported_not_ignored() {
-        let d = scratch_dir("missing");
+        let d = scratch_dir("missing", &orxnud_platform_fs::OsIdentity).expect("scratch dir");
         let err = verify_file_coherent(&d.join("nope.db"), 0).expect_err("must fail");
         assert!(err.contains("missing"), "unhelpful error: {err}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // -- Phase D.19 (B2): private workspace semantics ---------------------------
+
+    /// A test identity whose directory restriction is scripted. It delegates
+    /// observation to the real platform (the pattern `database_privacy`'s
+    /// `CannotRestrict` established) and never claims `Restricted` unless the
+    /// script says so — a double that lied about restriction would make these
+    /// tests prove nothing.
+    struct ScriptedRestrictor(scripted::DirOutcome);
+
+    mod scripted {
+        use orxnud_domain::platform::{PrivacyError, PrivacyOutcome};
+
+        #[derive(Clone, Copy)]
+        pub enum DirOutcome {
+            Fail,
+            NotApplicable,
+        }
+
+        impl DirOutcome {
+            pub fn run(&self, path: &std::path::Path) -> Result<PrivacyOutcome, PrivacyError> {
+                match self {
+                    Self::Fail => Err(PrivacyError::Unavailable {
+                        path: path.display().to_string(),
+                        reason: "scripted restriction failure".to_owned(),
+                    }),
+                    Self::NotApplicable => Ok(PrivacyOutcome::NotApplicable),
+                }
+            }
+        }
+    }
+
+    impl orxnud_domain::platform::FilesystemPrivacy for ScriptedRestrictor {
+        fn restrict_file_to_owner(
+            &self,
+            path: &Path,
+        ) -> Result<PrivacyOutcome, orxnud_domain::platform::PrivacyError> {
+            Err(orxnud_domain::platform::PrivacyError::Unavailable {
+                path: path.display().to_string(),
+                reason: "scripted restrictor cannot restrict files".to_owned(),
+            })
+        }
+
+        fn restrict_dir_to_owner(
+            &self,
+            path: &Path,
+        ) -> Result<PrivacyOutcome, orxnud_domain::platform::PrivacyError> {
+            self.0.run(path)
+        }
+    }
+
+    impl FilesystemIdentity for ScriptedRestrictor {
+        fn observe(&self, path: &Path) -> orxnud_domain::platform::FileFacts {
+            orxnud_platform_fs::OsIdentity.observe(path)
+        }
+
+        fn observe_sqlite_main(
+            &self,
+            connection: orxnud_domain::platform::SqliteMainDatabase<'_>,
+        ) -> orxnud_domain::platform::SqliteMainFacts {
+            orxnud_platform_fs::OsIdentity.observe_sqlite_main(connection)
+        }
+    }
+
+    fn collision_candidates(tag: &str) -> (PathBuf, PathBuf) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        (
+            std::env::temp_dir().join(format!(
+                "orxnud-tp7-collision-{}-{tag}-{nonce}-first",
+                std::process::id()
+            )),
+            std::env::temp_dir().join(format!(
+                "orxnud-tp7-collision-{}-{tag}-{nonce}-second",
+                std::process::id()
+            )),
+        )
+    }
+
+    #[test]
+    fn a_new_scratch_dir_is_created_and_owner_restricted() {
+        let dir = scratch_dir("private", &orxnud_platform_fs::OsIdentity).expect("scratch dir");
+        assert!(dir.is_dir(), "workspace must exist: {dir:?}");
+        assert!(
+            dir.parent().is_some_and(|p| p == std::env::temp_dir()),
+            "workspace must be directly beneath the temp parent: {dir:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir)
+                .expect("workspace metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "workspace must be owner-only: {mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preexisting_candidate_is_never_adopted_or_deleted() {
+        let (first, second) = collision_candidates("adopt");
+        std::fs::create_dir_all(&first).expect("seed collision");
+        std::fs::write(first.join("sentinel.txt"), b"keep-me").expect("seed sentinel");
+
+        let created = scratch_dir_from_candidates(
+            [first.clone(), second.clone()],
+            &orxnud_platform_fs::OsIdentity,
+        )
+        .expect("scratch dir");
+        assert_eq!(created, second, "must skip the existing candidate");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&created)
+                .expect("workspace metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "retried workspace must be owner-only");
+        }
+
+        let _ = std::fs::remove_dir_all(&created);
+        assert_eq!(
+            std::fs::read(first.join("sentinel.txt")).expect("read sentinel"),
+            b"keep-me",
+            "pre-existing candidate must be byte-for-byte untouched"
+        );
+        let _ = std::fs::remove_dir_all(&first);
+    }
+
+    #[test]
+    fn restriction_failure_is_fail_closed_and_cleans_up_only_its_own_dir() {
+        let (first, second) = collision_candidates("fail");
+        std::fs::create_dir_all(&first).expect("seed collision");
+        std::fs::write(first.join("sentinel.txt"), b"keep-me").expect("seed sentinel");
+
+        let err = scratch_dir_from_candidates(
+            [first.clone(), second.clone()],
+            &ScriptedRestrictor(scripted::DirOutcome::Fail),
+        )
+        .expect_err("restriction failure must not yield a workspace");
+        assert!(
+            matches!(err, ScratchDirError::Restrict { .. }),
+            "error must identify the restriction failure: {err}"
+        );
+        assert!(
+            !second.exists(),
+            "the just-created empty dir must be removed on failure: {second:?}"
+        );
+        assert_eq!(
+            std::fs::read(first.join("sentinel.txt")).expect("read sentinel"),
+            b"keep-me",
+            "the collision candidate must be untouched"
+        );
+        let _ = std::fs::remove_dir_all(&first);
+    }
+
+    #[test]
+    fn not_applicable_is_not_accepted_as_private() {
+        let (first, second) = collision_candidates("na");
+        std::fs::create_dir_all(&first).expect("seed collision");
+
+        let err = scratch_dir_from_candidates(
+            [first.clone(), second.clone()],
+            &ScriptedRestrictor(scripted::DirOutcome::NotApplicable),
+        )
+        .expect_err("NotApplicable must not count as a private workspace");
+        assert!(
+            matches!(err, ScratchDirError::PrivacyUnavailable { .. }),
+            "error must identify privacy being unavailable: {err}"
+        );
+        assert!(
+            !second.exists(),
+            "the just-created empty dir must be removed: {second:?}"
+        );
+        assert!(first.is_dir(), "collision candidate untouched");
+        let _ = std::fs::remove_dir_all(&first);
     }
 }

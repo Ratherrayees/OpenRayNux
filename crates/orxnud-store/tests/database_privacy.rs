@@ -52,13 +52,52 @@ fn dir(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let d = std::env::temp_dir().join(format!(
+    let base = std::env::temp_dir().join(format!(
         "orxnud-privacy-{}-{tag}-{nonce}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("scratch");
-    d
+    create_private_from_candidates((0..64u32).map(move |attempt| {
+        if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        }
+    }))
+}
+
+/// Exclusive private creation over a candidate sequence (Phase D.18 seam).
+///
+/// The normal `dir` helper supplies nonce-unique candidates; the collision
+/// test supplies a deterministic sequence whose first entry it pre-creates,
+/// so the `AlreadyExists` retry branch is genuinely exercised. A candidate
+/// that already exists is never adopted, modified, or deleted.
+fn create_private_from_candidates(candidates: impl IntoIterator<Item = PathBuf>) -> PathBuf {
+    for d in candidates {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 /// The mode of `path`, in octal, or `None` where it cannot be read.
@@ -368,4 +407,54 @@ impl FilesystemPrivacy for CannotRestrict {
             reason: "this capability cannot restrict anything".to_owned(),
         })
     }
+}
+
+#[test]
+fn dir_helper_rejects_preexisting_collision_and_never_reuses_it() {
+    // Phase D.18: force a genuine collision. `dir`'s nonce makes two ordinary
+    // calls collide only by clock accident, so the D.16 version of this test
+    // proved distinctness without ever executing the `AlreadyExists` retry.
+    // Here the first candidate is pre-created (with a sentinel file) before
+    // the exclusive creator sees it; the creator must skip it untouched and
+    // create the second candidate instead.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let first = std::env::temp_dir().join(format!(
+        "orxnud-privacy-collision-{}-{nonce}-first",
+        std::process::id()
+    ));
+    let second = std::env::temp_dir().join(format!(
+        "orxnud-privacy-collision-{}-{nonce}-second",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&first).expect("seed the collision candidate");
+    std::fs::write(first.join("sentinel.txt"), b"keep-me").expect("seed sentinel");
+
+    let created = create_private_from_candidates([first.clone(), second.clone()]);
+    assert_eq!(
+        created, second,
+        "creation must skip the pre-existing candidate and create the next one"
+    );
+    assert!(created.is_dir());
+    #[cfg(unix)]
+    assert_eq!(
+        mode(&created),
+        Some(0o700),
+        "the created workspace must be owner-only: {created:?}"
+    );
+
+    // Cleanup removes only the fixture-owned directory.
+    let _ = std::fs::remove_dir_all(&created);
+    assert!(
+        first.is_dir(),
+        "cleanup of the created workspace must not touch the collision: {first:?}"
+    );
+    assert_eq!(
+        std::fs::read(first.join("sentinel.txt")).expect("read sentinel"),
+        b"keep-me",
+        "the pre-existing candidate must be byte-for-byte untouched"
+    );
+    let _ = std::fs::remove_dir_all(&first);
 }

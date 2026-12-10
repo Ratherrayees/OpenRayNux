@@ -143,14 +143,42 @@ fn next_start() -> u64 {
 }
 
 fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let base = std::env::temp_dir().join(format!(
         "orxnud-settle-{tag}-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch directory");
-    dir
+    for attempt in 0..64u32 {
+        let dir = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&dir)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {dir:?}");
+                }
+                return dir;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 /// Appends an authorisation with nothing closing it, through the real chain.

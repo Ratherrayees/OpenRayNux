@@ -512,8 +512,43 @@ mod tests {
     static N: AtomicU64 = AtomicU64::new(0);
 
     fn db_path(tag: &str) -> std::path::PathBuf {
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("orxnud-sec-{}-{tag}-{n}", std::process::id()))
+        // Phase D.16: create the private parent exclusively (0700 on Unix)
+        // and return the DB file inside it, so the file is protected by a
+        // private ancestor instead of sitting directly in the shared temp dir.
+        for attempt in 0..64u32 {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let base =
+                std::env::temp_dir().join(format!("orxnud-sec-{}-{tag}-{n}", std::process::id()));
+            let dir = if attempt == 0 {
+                base
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&dir)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {dir:?}");
+                    }
+                    return dir.join("state.db");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     fn digest(n: u8) -> ApprovalDigest {
@@ -900,9 +935,46 @@ mod tests {
     // ----------------------------------------------------------------------
 
     fn tmp_path(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("orxnud-secstate-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("mkdir");
+        let d = {
+            let base =
+                std::env::temp_dir().join(format!("orxnud-secstate-{}-{tag}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         d.join("state.db")
     }
 

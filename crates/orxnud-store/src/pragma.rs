@@ -379,8 +379,45 @@ mod tests {
         // A real file, not :memory:: -- journal_mode=WAL does not apply to an
         // in-memory database, so an :memory:: test would silently not exercise
         // the most important pragma.
-        let dir = std::env::temp_dir().join(format!("orxnud-pragma-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = {
+            let base = std::env::temp_dir().join(format!("orxnud-pragma-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let path = dir.join("critical.db");
         let _ = std::fs::remove_file(&path);
         let conn = Connection::open(&path).expect("open");
@@ -396,8 +433,45 @@ mod tests {
 
     #[test]
     fn derived_pragma_applies_and_verifies() {
-        let dir = std::env::temp_dir().join(format!("orxnud-pragma2-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = {
+            let base = std::env::temp_dir().join(format!("orxnud-pragma2-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let path = dir.join("derived.db");
         let _ = std::fs::remove_file(&path);
         let conn = Connection::open(&path).expect("open");
@@ -560,9 +634,46 @@ mod tests {
         // Measured, not assumed: without the retry this fails in microseconds,
         // because SQLite does not route the journal-mode transition through the busy
         // handler. The contention is the reproduction -- no sleep manufactures it.
-        let dir = std::env::temp_dir().join(format!("orxnud-pragma-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = {
+            let base =
+                std::env::temp_dir().join(format!("orxnud-pragma-race-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let path = dir.join("state.db");
 
         const N: usize = 8;
@@ -652,9 +763,46 @@ mod tests {
         // "database is locked". This is the property that proves `is_busy` is doing
         // the gating: if the loop retried everything, the same error would come back
         // -- so what is asserted is that the error names the *mode*, never a lock.
-        let dir = std::env::temp_dir().join(format!("orxnud-pragma-bad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = {
+            let base =
+                std::env::temp_dir().join(format!("orxnud-pragma-bad-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let path = dir.join("state.db");
         let conn = rusqlite::Connection::open(&path).expect("open");
 

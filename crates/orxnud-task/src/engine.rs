@@ -507,6 +507,24 @@ impl DurableEngine {
             .map_err(EngineError::from)
     }
 
+    /// Cancellation that preserves the boundary between the two transactions.
+    ///
+    /// `Err(CancellationFailure::FinalizationFailed(_))` means transaction 1
+    /// already committed `cancel_requested_at_ms`; it is a partial outcome, not a
+    /// refusal. Callers that report cancellation to a person must use this method
+    /// rather than [`Self::cancel_task`], which collapses both boundaries into
+    /// one error.
+    pub fn cancel_task_detailed(
+        &mut self,
+        id: &TaskId,
+        now_ms: i64,
+    ) -> Result<
+        orxnud_store::task_repo::CancellationDisposition,
+        orxnud_store::task_repo::CancellationFailure,
+    > {
+        self.repo().request_cancel_detailed(id, now_ms)
+    }
+
     /// Reclaims work abandoned by a restart, returning how many rows changed.
     ///
     /// # Errors
@@ -717,11 +735,12 @@ impl DurableEngine {
 
     // ---------------------------------------------------------- approvals
 
-    /// Records an approval for one attempt.
+    /// Records an approval for one attempt (unit tests only).
     ///
     /// # Errors
     ///
     /// [`EngineError`] of kind `InvalidInput` if the attempt already has one.
+    #[cfg(test)]
     pub fn record_approval(&mut self, approval: &ApprovalRow) -> Result<(), EngineError> {
         self.repo()
             .record_approval(approval)
@@ -751,12 +770,13 @@ impl DurableEngine {
             .map_err(EngineError::from)
     }
 
-    /// Marks an approval consumed. Single-use.
+    /// Marks an approval consumed. Single-use (unit tests only).
     ///
     /// # Errors
     ///
     /// [`EngineError`] of kind `InvalidInput` if the attempt has no unconsumed
     /// approval.
+    #[cfg(test)]
     pub fn consume_approval(
         &mut self,
         id: &TaskId,
@@ -794,45 +814,43 @@ impl DurableEngine {
 
     // ------------------------------------------------- governed action proposals
 
-    /// Records an approval for a step, replacing one that expired without being used.
-    ///
-    /// The engine's route to the one replacement the store permits. It exists because
-    /// "can this attempt be approved again?" is a question about durable state, and the
-    /// runtime cannot answer it without reading the approval row itself — which is how a
-    /// caller ends up re-deriving the expiry rule in three places.
+    /// Atomically persists or replaces an expired approval and decides the proposal in
+    /// one transaction.
     ///
     /// # Errors
     ///
-    /// [`EngineError`] as
-    /// [`orxnud_store::task_repo::TaskRepository::record_approval_replacing_expired`].
-    pub fn record_approval_replacing_expired(
+    /// [`EngineError`] describing any repository, cancellation, state, or binding refusal.
+    pub fn approve_proposal(
         &mut self,
-        approval: &orxnud_store::task_repo::ApprovalRow,
+        expected_proposal: &orxnud_store::task_repo::ExpectedProposalBinding<'_>,
+        approval: &ApprovalRow,
         now_ms: i64,
-    ) -> Result<orxnud_store::task_repo::ApprovalOutcome, EngineError> {
+    ) -> Result<orxnud_store::task_repo::ProposalApprovalOutcome, EngineError> {
         self.repo()
-            .record_approval_replacing_expired(approval, now_ms)
+            .approve_proposal(expected_proposal, approval, now_ms)
             .map_err(EngineError::from)
     }
 
-    /// Removes an approval for an attempt.
-    ///
-    /// A thin pass-through to the repository, which owns the transaction. It exists
-    /// for the one case where an approval was written and the proposal it belongs
-    /// to could not be decided: the row is removed so that "an approval exists" and
-    /// "the proposal was decided" stay the same statement.
+    /// Atomically replaces an unconsumed `filesystem/read-text` approval row during
+    /// daemon restart recovery (when the in-memory read authorization was lost).
     ///
     /// # Errors
     ///
-    /// [`EngineError`] of kind `Storage`.
-    pub fn delete_approval(
+    /// [`EngineError`] describing any repository, cancellation, state, or binding refusal.
+    pub fn replace_unconsumed_read_approval_for_recovery(
         &mut self,
-        task_id: &orxnud_domain::ids::TaskId,
-        step_no: u32,
-        attempt_no: u32,
-    ) -> Result<bool, EngineError> {
+        expected_proposal: &orxnud_store::task_repo::ExpectedProposalBinding<'_>,
+        expected_prior: &orxnud_store::task_repo::ExpectedPriorApproval<'_>,
+        replacement: &ApprovalRow,
+        now_ms: i64,
+    ) -> Result<orxnud_store::task_repo::ProposalApprovalOutcome, EngineError> {
         self.repo()
-            .delete_approval(task_id, step_no, attempt_no)
+            .replace_unconsumed_read_approval_for_recovery(
+                expected_proposal,
+                expected_prior,
+                replacement,
+                now_ms,
+            )
             .map_err(EngineError::from)
     }
 
@@ -938,44 +956,22 @@ impl DurableEngine {
         Ok(self.repo_ref().proposal_by_id(proposal_id)?)
     }
 
-    /// Records a human decision on a proposal.
+    /// Takes the execution lease and spends the approval for that attempt atomically,
+    /// verifying exact binding across task, proposal, approval, digest, expiry, and
+    /// cancellation state.
     ///
     /// # Errors
     ///
-    /// [`EngineError`] of kind `Storage`.
-    pub fn decide_proposal(
-        &mut self,
-        proposal_id: &str,
-        status: &'static str,
-        now_ms: i64,
-    ) -> Result<orxnud_store::task_repo::ProposalRow, EngineError> {
-        Ok(self.repo().decide_proposal(proposal_id, status, now_ms)?)
-    }
-
-    /// Begins execution of an approved proposal: a fresh lease, and back to `running`.
-    ///
-    /// # Errors
-    ///
-    /// [`EngineError`] of kind `Storage`.
-    /// Takes the execution lease and spends the approval for that attempt, atomically.
-    ///
-    /// The daemon's only way to begin a governed execution. See
-    /// [`orxnud_store::task_repo::TaskRepository::begin_execution_spending_approval`]
-    /// for why the two are one operation.
-    ///
-    /// # Errors
-    ///
-    /// [`EngineError`] of the cause the repository reports: the proposal is missing or
-    /// not approved, the task is not waiting, or the attempt has no unconsumed approval.
+    /// [`EngineError`] describing any repository, cancellation, state, or binding refusal.
     pub fn begin_execution_spending_approval(
         &mut self,
-        proposal_id: &str,
+        expected: &orxnud_store::task_repo::ExpectedExecutionApproval<'_>,
         worker: &str,
         now_ms: i64,
     ) -> Result<ExecutionClaim, EngineError> {
         let lease_ms = self.limits.lease_duration_ms;
         self.repo()
-            .begin_execution_spending_approval(proposal_id, worker, now_ms, lease_ms)
+            .begin_execution_spending_approval(expected, worker, now_ms, lease_ms)
             .map_err(EngineError::from)
     }
 

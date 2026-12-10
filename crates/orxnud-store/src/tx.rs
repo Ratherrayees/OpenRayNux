@@ -79,9 +79,41 @@ mod tests {
     /// a test written on them would pass for the wrong reason -- which is the failure
     /// mode this whole milestone is about.
     fn path(tag: &str) -> std::path::PathBuf {
-        let p = std::env::temp_dir().join(format!("orxnud-v95-tx-{}-{tag}.db", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
+        // Phase D.16: private parent dir (exclusive, 0700 on Unix); the DB
+        // file inside it inherits protection from the ancestor.
+        for attempt in 0..64u32 {
+            let base =
+                std::env::temp_dir().join(format!("orxnud-v95-tx-{}-{tag}", std::process::id()));
+            let dir = if attempt == 0 {
+                base
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&dir)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {dir:?}");
+                    }
+                    return dir.join("t.db");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     fn open(p: &std::path::Path) -> Connection {

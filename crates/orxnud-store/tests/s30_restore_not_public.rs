@@ -897,16 +897,126 @@ fn a_damaged_cache_is_rebuilt_rather_than_trusted() {
     // because cargo leaves a path dependency where it is. The fixture therefore
     // has the shape a real vendored tree has, rather than one that vendors a
     // path dependency.
-    let dir = std::env::temp_dir().join(format!("orxnud-s30-damaged-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let base = std::env::temp_dir().join(format!("orxnud-s30-damaged-{}", std::process::id()));
+    let dir = {
+        let mut created = None;
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
 
-    let crate_dir = dir.join("crates").join("orxnud-store");
-    std::fs::create_dir_all(&crate_dir).expect("scratch crate dir");
+    let base = dir.join("crates").join("orxnud-store");
+    let crate_dir = {
+        let mut created = None;
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").expect("manifest");
     let platform_fs = dir.join("crates").join("orxnud-platform-fs");
-    let workspace_root = dir.join("workspace");
-    std::fs::create_dir_all(&workspace_root).expect("scratch workspace dir");
+    let base = dir.join("workspace");
+    let workspace_root = {
+        let mut created = None;
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let workspace_lock_text = "version = 3\n\n\
         [[package]]\nname = \"bitflags\"\nversion = \"2.13.2\"\n\
          source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
@@ -1209,8 +1319,43 @@ fn a_damaged_cache_is_rebuilt_rather_than_trusted() {
 /// modified.
 #[test]
 fn a_failure_that_is_not_a_privacy_diagnostic_does_not_satisfy_the_visibility_check() {
-    let dir = std::env::temp_dir().join(format!("orxnud-s30-wrongreason-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = {
+        let base =
+            std::env::temp_dir().join(format!("orxnud-s30-wrongreason-{}", std::process::id()));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
 
     // A throwaway crate with the same SHAPE as the one under test, except that
     // `restore` and `RestoreGuard` are public -- which is what the bypass would
@@ -1373,14 +1518,124 @@ fn a_failure_that_is_not_a_privacy_diagnostic_does_not_satisfy_the_visibility_ch
 /// proceeding with a resolution nobody chose.
 #[test]
 fn preparation_refuses_when_the_workspace_lockfile_is_missing() {
-    let dir = std::env::temp_dir().join(format!("orxnud-prep-nolock-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
-    let crate_dir = dir.join("crates").join("orxnud-store");
-    std::fs::create_dir_all(&crate_dir).expect("scratch crate dir");
+    let base = std::env::temp_dir().join(format!("orxnud-prep-nolock-{}", std::process::id()));
+    let dir = {
+        let mut created = None;
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
+    let base = dir.join("crates").join("orxnud-store");
+    let crate_dir = {
+        let mut created = None;
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").expect("manifest");
-    let workspace_root = dir.join("workspace");
-    std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+    let base = dir.join("workspace");
+    let workspace_root = {
+        let mut created = None;
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     // Deliberately no Cargo.lock in workspace_root.
 
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -1428,9 +1683,45 @@ fn preparation_refuses_when_vendoring_fails_even_with_a_populated_registry_cache
         .expect("the crates directory")
         .join("orxnud-platform-fs");
 
-    let dir = std::env::temp_dir().join(format!("orxnud-prep-novendor-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let base = std::env::temp_dir().join(format!("orxnud-prep-novendor-{}", std::process::id()));
+    let dir = {
+        let mut created = None;
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
 
     let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let succeeded_marker = dir.join("real-vendor-succeeded");

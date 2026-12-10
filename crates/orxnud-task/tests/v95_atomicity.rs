@@ -48,10 +48,39 @@ const NOW: i64 = 1_767_225_600_000;
 const LEASE_MS: i64 = 30_000;
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnud-v95-atomicity-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base =
+        std::env::temp_dir().join(format!("orxnud-v95-atomicity-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn db_in(d: &Path) -> PathBuf {
@@ -95,7 +124,7 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str, executor: &str
         params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
         issued_at_ms: NOW,
         expires_at_ms: NOW + 60_000,
-        proposal_id: None,
+        proposal_id: Some("proposal-under-test".to_owned()),
         consumed_at_ms: None,
     })
     .expect("record approval");
@@ -118,6 +147,37 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str, executor: &str
         .proposal_id;
     repo.decide_proposal(&proposal, "approved", NOW)
         .expect("approve");
+}
+
+fn expected_for<'a>(
+    task_id: &'a orxnud_domain::ids::TaskId,
+    digest_hex: &'a str,
+) -> orxnud_store::task_repo::ExpectedExecutionApproval<'a> {
+    orxnud_store::task_repo::ExpectedExecutionApproval {
+        proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+            proposal_id: "proposal-under-test",
+            task_id,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: r#"{"kind":"human"}"#,
+            authority_root: None,
+        },
+        approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+            task_id,
+            step_no: 1,
+            attempt_no: 1,
+            proposal_id: "proposal-under-test",
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            digest_hex,
+            issued_at_ms: NOW,
+            expires_at_ms: NOW + 60_000,
+        },
+    }
 }
 
 /// The four answers, gathered once so no case can quietly skip one.
@@ -176,9 +236,12 @@ fn the_window_baseline_commits_state_authority_and_event_together() {
     approved_waiting_task(&db, "t", &"ab".repeat(32), "w");
 
     {
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&task_t, &digest);
         let mut e = open_engine(&db);
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
+        repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
             .expect("begin execution");
     }
 
@@ -216,9 +279,12 @@ fn a_failure_at_the_first_write_rolls_back_the_whole_operation() {
     }
 
     let err = {
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&task_t, &digest);
         let mut e = open_engine(&db);
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
+        repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
             .expect_err("the injected abort must propagate")
     };
     assert!(
@@ -264,9 +330,12 @@ fn a_failure_after_the_state_mutation_leaves_no_mutation_and_no_event() {
     }
 
     {
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&task_t, &digest);
         let mut e = open_engine(&db);
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
+        repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
             .expect_err("the injected abort must propagate");
     }
 
@@ -309,9 +378,12 @@ fn a_failure_after_the_event_leaves_no_event_and_no_mutation() {
     }
 
     {
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&task_t, &digest);
         let mut e = open_engine(&db);
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
+        repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
             .expect_err("the injected abort must propagate");
     }
 
@@ -345,9 +417,12 @@ fn a_task_refused_by_a_failed_attempt_is_still_fully_retryable() {
             .expect("trigger");
     }
     {
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&task_t, &digest);
         let mut e = open_engine(&db);
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
+        repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
             .expect_err("injected");
     }
 
@@ -359,9 +434,12 @@ fn a_task_refused_by_a_failed_attempt_is_still_fully_retryable() {
             .expect("drop trigger");
     }
     {
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&task_t, &digest);
         let mut e = open_engine(&db);
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
+        repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
             .expect("the retry must succeed: nothing durable blocked it");
     }
 

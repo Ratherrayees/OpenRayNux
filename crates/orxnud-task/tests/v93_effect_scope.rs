@@ -56,10 +56,38 @@ const IDEMPOTENT: &str = "text/word-count";
 const WORKER: &str = "w1";
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnud-v93-scope-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnud-v93-scope-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn db_in(d: &Path) -> PathBuf {
@@ -202,14 +230,41 @@ fn complete_step(e: &mut DurableEngine, id: &str, step_no: u32, max_steps: u32) 
             params: r#"{"path":"in.txt"}"#.to_owned(),
             issued_at_ms: NOW,
             expires_at_ms: LATER,
-            proposal_id: None,
+            proposal_id: Some(proposal.clone()),
             consumed_at_ms: None,
         })
         .expect("record approval");
         // Spend the approval and take the lease in one operation, which is what
         // production does before it dispatches.
+        let task_t = tid(id);
+        let digest = "ab".repeat(32);
+        let expected = orxnud_store::task_repo::ExpectedExecutionApproval {
+            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                proposal_id: &proposal,
+                task_id: &task_t,
+                step_no,
+                attempt_no: 1,
+                capability: NON_IDEMPOTENT,
+                target: Some("in.txt"),
+                params: r#"{"path":"in.txt"}"#,
+                proposer_json: r#"{"kind":"human"}"#,
+                authority_root: None,
+            },
+            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                task_id: &task_t,
+                step_no,
+                attempt_no: 1,
+                proposal_id: &proposal,
+                capability: NON_IDEMPOTENT,
+                target: Some("in.txt"),
+                params: r#"{"path":"in.txt"}"#,
+                digest_hex: &digest,
+                issued_at_ms: NOW,
+                expires_at_ms: LATER,
+            },
+        };
         let claim = repo
-            .begin_execution_spending_approval(&proposal, WORKER, NOW, LEASE_MS)
+            .begin_execution_spending_approval(&expected, WORKER, NOW, LEASE_MS)
             .expect("begin execution");
         claim_generation = claim.claim_generation;
     }

@@ -53,10 +53,38 @@ impl SecretsContract for NoSecrets {
 }
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnud-tasks-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnud-tasks-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 /// Multi-threaded: these drive a blocking client while the runtime serves elsewhere.
@@ -923,6 +951,75 @@ fn a_pending_task_can_be_cancelled() {
             "cancelled",
             "visible through task/list"
         );
+        s.stop().await;
+    });
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "Unix-socket evidence: this test reaches the daemon through a real \
+             Unix domain socket, and the local IPC transport refuses on Windows \
+             rather than binding a named pipe (crates/orxnud-platform-ipc)"
+)]
+#[test]
+fn cancellation_outcomes_are_distinct_over_the_socket() {
+    rt().block_on(async {
+        let s = Serving::start(dir("cancel-outcomes")).await;
+        send(
+            &s.endpoint,
+            "1",
+            "task/create",
+            json!({"id": "t-1", "kind": "query", "content": "x"}),
+        );
+
+        let completed = send(&s.endpoint, "2", "task/cancel", json!({"id": "t-1"}));
+        assert_eq!(
+            completed["result"]["cancellation_outcome"], "cancellation-completed",
+            "{completed}"
+        );
+        assert_eq!(completed["result"]["cancelled"], true);
+        assert_eq!(completed["result"]["cancel_requested"], true);
+        assert_eq!(completed["result"]["task"]["state"], "cancelled");
+
+        let repeated = send(&s.endpoint, "3", "task/cancel", json!({"id": "t-1"}));
+        assert_eq!(
+            repeated["result"]["cancellation_outcome"],
+            "cancellation-completed"
+        );
+        assert_eq!(repeated["result"]["cancelled"], true);
+
+        // An already-completed task is a refusal in a successful, truthful reply.
+        send(
+            &s.endpoint,
+            "4",
+            "task/create",
+            json!({"id": "t-2", "kind": "query", "content": "x"}),
+        );
+        let claimed = send(
+            &s.endpoint,
+            "5",
+            "task/claim",
+            json!({"id": "t-2", "worker": "w1"}),
+        );
+        send(
+            &s.endpoint,
+            "6",
+            "task/complete",
+            json!({
+                "id": "t-2",
+                "worker": "w1",
+                "claim_generation": claimed["result"]["claim_generation"],
+            }),
+        );
+        let refused = send(&s.endpoint, "7", "task/cancel", json!({"id": "t-2"}));
+        assert_eq!(
+            refused["result"]["cancellation_outcome"], "cancellation-refused",
+            "{refused}"
+        );
+        assert_eq!(refused["result"]["cancelled"], false);
+        assert_eq!(refused["result"]["cancel_requested"], false);
+        assert_eq!(refused["result"]["task"]["state"], "completed");
+
         s.stop().await;
     });
 }
@@ -2809,4 +2906,20 @@ fn a_fully_approved_write_is_refused_by_default_and_writes_nothing() {
             .collect();
         assert!(leaked.is_empty(), "the payload reached {leaked:?}");
     });
+}
+
+#[test]
+fn dir_helper_rejects_preexisting_collision_and_never_reuses_it() {
+    // Phase D.16: exclusive creation means a second call with the same tag
+    // must not adopt or delete the first workspace.
+    let first = dir("collision-check");
+    let second = dir("collision-check");
+    assert_ne!(first, second, "collision must yield a distinct workspace");
+    assert!(first.is_dir() && second.is_dir());
+    let _ = std::fs::remove_dir_all(&second);
+    assert!(
+        first.is_dir(),
+        "cleanup of the second workspace must not touch the first: {first:?}"
+    );
+    let _ = std::fs::remove_dir_all(&first);
 }

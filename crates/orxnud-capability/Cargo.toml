@@ -9,6 +9,12 @@ repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[features]
+# Test-only override used exclusively by workspace dev-dependencies (`orxnud-daemon`)
+# so Cargo unit-test binaries running under `target/<profile>/build/.../out/` can point
+# explicitly at the compiled `orxnud-fsread` helper without altering production discovery.
+read-helper-test-override = []
+
 [dependencies]
 zeroize = { workspace = true }
 serde = { workspace = true }

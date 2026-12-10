@@ -240,6 +240,13 @@ fn handle_conversation_key<R: Rpc>(
             workflow::cancel(app.client(), conversation.session_mut(), confirmed);
             return;
         }
+        // Phase C.1 F-05: real in-session inspection/reconciliation. Plain
+        // `i` still types into the composer; only Alt+i (or its fallback)
+        // reaches this arm, before any insertion.
+        KeyCode::Char('i') if alt || fallback => {
+            workflow::inspect_task(app.client(), conversation.session_mut());
+            return;
+        }
         _ => {}
     }
 
@@ -312,7 +319,7 @@ fn render_status(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 app.endpoint().display()
             )
         }
-        None => " OpenRayNux  daemon=unknown (press r to refresh)".to_owned(),
+        None => " OpenRayNux  daemon=unknown (status unavailable)".to_owned(),
     };
     frame.render_widget(
         Paragraph::new(line).block(
@@ -1666,6 +1673,85 @@ mod tests {
                 .unwrap()
                 .text
                 .contains("confirmed by the daemon")
+        );
+    }
+
+    /// Phase C.1 F-05/F-11: Alt+i is a real inspection action in the shipped
+    /// key handler — it fires exactly one `task/list`, reconciles a pending
+    /// cancellation from the fresh snapshot, and never hijacks plain `i`
+    /// typing or issues another cancellation.
+    #[test]
+    fn alt_i_inspects_and_reconciles_a_pending_cancellation() {
+        let id = "tui-0000000000000001";
+        let mut replies = conversation_replies();
+        replies.pop(); // drop the scripted completed-cancel reply
+        replies.push(Ok(json!({
+            "task": { "id": id, "state": "waiting-for-user", "cancel_requested_at_ms": 42 },
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancellation_outcome": "cancellation-requested",
+            "task_id": id,
+        })));
+        replies.push(Ok(json!({
+            "tasks": [{ "id": id, "state": "cancelled", "cancel_requested_at_ms": 42 }],
+            "count": 1,
+        })));
+        let fake = ConversationalFake::new(replies);
+        let mut app = App::with_client(fake);
+        let mut conv = Conversation::new();
+        orxnuctl::workflow::submit(
+            app.client(),
+            conv.session_mut(),
+            "Count the words in my notes",
+        );
+        let press_alt = |code| crossterm::event::KeyEvent::new(code, KeyModifiers::ALT);
+        handle_conversation_key(&mut app, &mut conv, press_alt(KeyCode::Char('c')), 20);
+        handle_conversation_key(&mut app, &mut conv, press_alt(KeyCode::Char('c')), 20);
+        assert!(conv.session().cancel_requested_pending());
+
+        // Plain letters still compose, including `i`.
+        for letter in ['h', 'i'] {
+            handle_conversation_key(
+                &mut app,
+                &mut conv,
+                crossterm::event::KeyEvent::new(KeyCode::Char(letter), KeyModifiers::NONE),
+                20,
+            );
+        }
+        assert_eq!(conv.composer().text(), "hi");
+
+        handle_conversation_key(&mut app, &mut conv, press_alt(KeyCode::Char('i')), 20);
+        assert_eq!(
+            conv.composer().text(),
+            "hi",
+            "Alt+i must not type into the composer"
+        );
+        assert_eq!(
+            app.client()
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "task/list")
+                .count(),
+            1,
+            "Alt+i performed exactly one inspection"
+        );
+        assert_eq!(
+            app.client()
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "task/cancel")
+                .count(),
+            1,
+            "inspection issued no automatic retry"
+        );
+        assert!(!conv.session().cancel_requested_pending());
+        assert_eq!(
+            conv.session().done_outcome(),
+            Some(orxnuctl::workflow::DoneOutcome::Cancelled)
         );
     }
 

@@ -545,11 +545,56 @@ mod tests {
     /// Every hygiene assertion below searches for exactly this.
     const SENTINEL: &str = "SENTINEL-CONTENT-MUST-NOT-LEAK-4f2a9c";
 
+    /// Creates a fresh private temporary workspace directory (Phase D.15).
+    ///
+    /// Exclusive `create_dir` (never `create_dir_all`, never removes a
+    /// pre-existing path) with mode `0o700` supplied at creation time on
+    /// Unix, retrying with a fresh suffix on collision. The suffix is a
+    /// per-process counter plus low nanos bits, keeping the full path short
+    /// enough for the evidence-length bound in the refutation test.
+    fn create_private_workspace(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..64 {
+            let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "orxnud-fsread-{}-{tag}-{counter:x}-{:x}",
+                std::process::id(),
+                nanos as u64 & 0xffff_ffff,
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&dir)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {dir:?}");
+                    }
+                    return dir;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir for {tag}");
+    }
+
     fn workspace(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("orxnud-fsread-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
+        create_private_workspace(tag)
     }
 
     fn write(dir: &Path, rel: &str, contents: &[u8]) -> PathBuf {

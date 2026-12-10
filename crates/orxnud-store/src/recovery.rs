@@ -575,7 +575,40 @@ mod tests {
     use super::*;
 
     fn db() -> PathBuf {
-        std::env::temp_dir().join(format!("orxnud-recovery-{}", std::process::id()))
+        // Phase D.16: create the workspace dir privately and exclusively;
+        // callers join their DB filename onto the returned directory.
+        let base = std::env::temp_dir().join(format!("orxnud-recovery-{}", std::process::id()));
+        for attempt in 0..64u32 {
+            let dir = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&dir)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {dir:?}");
+                    }
+                    return dir;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     #[test]
@@ -951,10 +984,38 @@ mod rollforward {
     use rusqlite::{Connection, OpenFlags};
 
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("orxnud-rollf-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("mkdir");
-        d
+        let base = std::env::temp_dir().join(format!("orxnud-rollf-{}-{tag}", std::process::id()));
+        for attempt in 0..64u32 {
+            let d = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&d) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&d)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                    }
+                    return d;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {d:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     /// A migrated database carrying `PRE-SNAPSHOT-ONLY`.
@@ -1200,10 +1261,39 @@ mod scenarios {
     fn scratch(tag: &str) -> PathBuf {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!("orxnud-f26b-{}-{tag}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("mkdir");
-        d
+        let base =
+            std::env::temp_dir().join(format!("orxnud-f26b-{}-{tag}-{n}", std::process::id()));
+        for attempt in 0..64u32 {
+            let d = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&d) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&d)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                    }
+                    return d;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {d:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     /// A migrated database whose `audit_note` table holds `text`.
@@ -2016,10 +2106,39 @@ mod ordering {
     fn scratch(tag: &str) -> PathBuf {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let d = std::env::temp_dir().join(format!("orxnud-order-{}-{tag}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("mkdir");
-        d
+        let base =
+            std::env::temp_dir().join(format!("orxnud-order-{}-{tag}-{n}", std::process::id()));
+        for attempt in 0..64u32 {
+            let d = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&d) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&d)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                    }
+                    return d;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {d:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     fn db_with(d: &Path, name: &str, text: &str) -> PathBuf {

@@ -75,7 +75,17 @@ pub const PROPERTY_DESCRIPTIONS: [(&str, &str); 12] = [
 /// Returns a [`ConformanceReport`] listing all twelve properties. The caller
 /// decides what to do with it; the suite never reports success itself, because a
 /// harness that declares its own tests passing is not a harness.
+///
+/// `identity` is the caller's filesystem-identity capability: TP-7 uses it to
+/// owner-restrict its scratch workspace before any victim data is written
+/// there (Phase D.19). It must be the same identity used for the suite's
+/// filesystem effects; there is deliberately no default, because a default
+/// would silently create unprotected workspaces.
 #[must_use]
-pub fn run_suite(factory: EngineFactory, seed: u64) -> ConformanceReport {
-    properties::run_all(factory, seed)
+pub fn run_suite(
+    factory: EngineFactory,
+    seed: u64,
+    identity: &dyn orxnud_domain::platform::FilesystemIdentity,
+) -> ConformanceReport {
+    properties::run_all(factory, seed, identity)
 }

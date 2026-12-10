@@ -46,9 +46,42 @@ fn tid(s: &str) -> TaskId {
 }
 
 fn db(tag: &str) -> (PathBuf, Connection) {
-    let d = std::env::temp_dir().join(format!("v97id-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
+    let base = std::env::temp_dir().join(format!("v97id-{}-{tag}", std::process::id()));
+    let d = {
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let p = d.join("state.db");
     let c = Connection::open(&p).expect("open");
     Pragma::critical().apply(&c).expect("pragmas");
@@ -242,7 +275,7 @@ fn the_two_unique_keys_produce_two_different_refusals() {
             params: "{}".to_owned(),
             issued_at_ms: NOW + 2,
             expires_at_ms: NOW + 200_000,
-            proposal_id: None,
+            proposal_id: Some("p1".to_owned()),
             consumed_at_ms: None,
         })
         .expect("record approval");
@@ -250,7 +283,34 @@ fn the_two_unique_keys_produce_two_different_refusals() {
             .expect("decide");
         // Re-enters `running` under a fresh lease WITHOUT advancing `attempts` or
         // `steps_completed` -- the property that made a second proposal reachable at all.
-        repo.begin_execution_spending_approval("p1", "w1", NOW + 4, LEASE)
+        let task_t = tid("t");
+        let digest = "00".repeat(32);
+        let expected = orxnud_store::task_repo::ExpectedExecutionApproval {
+            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                proposal_id: "p1",
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: 1,
+                capability: "filesystem/write-text",
+                target: Some("out.txt"),
+                params: "{}",
+                proposer_json: "{}",
+                authority_root: None,
+            },
+            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: 1,
+                proposal_id: "p1",
+                capability: "filesystem/write-text",
+                target: Some("out.txt"),
+                params: "{}",
+                digest_hex: &digest,
+                issued_at_ms: NOW + 2,
+                expires_at_ms: NOW + 200_000,
+            },
+        };
+        repo.begin_execution_spending_approval(&expected, "w1", NOW + 4, LEASE)
             .expect("re-enter running");
     }
 

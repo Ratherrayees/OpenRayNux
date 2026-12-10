@@ -316,9 +316,45 @@ fn the_credential_reaches_no_file_the_daemon_owns() {
         .build()
         .expect("a runtime");
     rt.block_on(async {
-        let root = std::env::temp_dir().join(format!("orxnud-cred-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("a state root");
+        let base = std::env::temp_dir().join(format!("orxnud-cred-{}", std::process::id()));
+        let root = {
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
 
         // A real daemon, a real store, a real proposal — and the credential present in the
         // store the whole time.
@@ -420,9 +456,45 @@ fn there_is_no_second_provider_to_fall_back_to() {
         .build()
         .expect("a runtime");
     rt.block_on(async {
-        let root = std::env::temp_dir().join(format!("orxnud-one-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("a state root");
+        let base = std::env::temp_dir().join(format!("orxnud-one-{}", std::process::id()));
+        let root = {
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
 
         let runtime = Runtime::start_unconfigured(
             prepare_state_paths(Paths::under(&root))

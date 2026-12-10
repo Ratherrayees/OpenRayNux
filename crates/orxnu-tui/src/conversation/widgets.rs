@@ -119,14 +119,17 @@ fn contextual_hint(conv: &Conversation) -> &'static str {
     if s.cancel_stage() == CancelStage::AwaitingConfirmation {
         return "Alt+c confirm cancellation · Esc go back";
     }
+    if s.cancel_requested_pending() {
+        return "Cancellation requested · Alt+i inspect · Ctrl+D advanced";
+    }
     if s.review().is_some() {
         return "Alt+y approve when fully visible · Alt+d decline always";
     }
     if s.phase() == Phase::ReadyToExecute {
         return if s.cancel_in_doubt() {
-            "Alt+e execute · Cancel outcome unknown · Ctrl+D advanced"
+            "Alt+e execute · Cancel outcome unknown · Alt+i inspect · Ctrl+D advanced"
         } else if s.cancel_non_cancellable() {
-            "Alt+e execute · Cancel rejected (inspect task) · Ctrl+D advanced"
+            "Alt+e execute · Cancel refused · Alt+i inspect · Ctrl+D advanced"
         } else {
             "Alt+e execute · Alt+c cancel · Ctrl+D advanced"
         };
@@ -140,26 +143,29 @@ fn contextual_hint(conv: &Conversation) -> &'static str {
         if s.task_id().is_some() && !s.cancel_in_doubt() && !s.cancel_non_cancellable() {
             return match s.recovery_cause() {
                 Some(RecoveryCause::ExecutionMayHaveOccurred) => {
-                    "Execution uncertain · Alt+c cancel twice or inspect task · Ctrl+D advanced"
+                    "Execution uncertain · Alt+c cancel twice or Alt+i inspect · Ctrl+D advanced"
                 }
                 Some(RecoveryCause::ExecutionPreparationNeedsRecovery) => {
-                    "Stopped before dispatch · Alt+c cancel twice or inspect · Ctrl+D advanced"
+                    "Stopped before dispatch · Alt+c cancel twice or Alt+i inspect · Ctrl+D advanced"
                 }
                 Some(RecoveryCause::ApprovalMayBeCommitted) => {
-                    "Approval unconfirmed · Alt+c cancel twice or inspect · Ctrl+D advanced"
+                    "Approval unconfirmed · Alt+c cancel twice or Alt+i inspect · Ctrl+D advanced"
                 }
-                _ => "Outcome unresolved · Alt+c cancel twice or inspect task · Ctrl+D advanced",
+                _ => "Outcome unresolved · Alt+c cancel twice or Alt+i inspect · Ctrl+D advanced",
             };
+        }
+        if s.cancel_non_cancellable() {
+            return "Cancel refused · Alt+i inspect · Ctrl+D advanced";
         }
         return match (s.cancel_in_doubt(), s.recovery_cause()) {
             (true, Some(RecoveryCause::ExecutionMayHaveOccurred)) => {
-                "Execution & cancel uncertain · inspect task · Ctrl+D advanced"
+                "Execution & cancel uncertain · Alt+i inspect · Ctrl+D advanced"
             }
             (true, Some(RecoveryCause::ApprovalMayBeCommitted)) => {
-                "Approval & cancel uncertain · inspect task · Ctrl+D advanced"
+                "Approval & cancel uncertain · Alt+i inspect · Ctrl+D advanced"
             }
-            (true, _) => "Cancel outcome unconfirmed · inspect task · Ctrl+D advanced",
-            (false, _) => "Outcome unresolved · inspect task · Ctrl+D advanced",
+            (true, _) => "Cancel outcome unconfirmed · Alt+i inspect · Ctrl+D advanced",
+            (false, _) => "Outcome unresolved · Alt+i inspect · Ctrl+D advanced",
         };
     }
     match s.phase() {

@@ -29,11 +29,13 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod cancellation;
 pub mod error;
 pub mod frame;
 pub mod method;
 pub mod version;
 
+pub use cancellation::CancellationOutcome;
 pub use error::{ProtocolError, RpcError, RpcErrorCode};
 pub use frame::{Notification, Request, Response, Success};
 pub use method::Method;

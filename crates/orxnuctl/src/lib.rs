@@ -32,6 +32,8 @@ pub mod schedule;
 pub mod task;
 pub mod workflow;
 
+pub use orxnud_protocol::CancellationOutcome;
+
 use orxnud_protocol::{PROTOCOL_VERSION, RpcErrorCode};
 use task::TaskCommand;
 

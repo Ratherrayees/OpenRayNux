@@ -952,12 +952,33 @@ fn rejecting_bundle(id: &str) -> Registry {
 /// `Unknown`, and the journal records `Uncertain` rather than a disproof.
 #[test]
 fn a_capability_whose_effect_happened_is_never_recorded_as_not_run() {
-    let dir = std::env::temp_dir().join(format!(
-        "orxnud-effect-then-unknown-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
+    let dir = {
+        let base = std::env::temp_dir().join(format!(
+            "orxnud-effect-then-unknown-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let written = dir.join("effect.txt");
     let _ = std::fs::remove_file(&written);
 
@@ -1024,12 +1045,33 @@ fn a_capability_whose_effect_happened_is_never_recorded_as_not_run() {
 /// only way to observe it is to look at what each backend did to the world.
 #[test]
 fn a_refusal_that_reports_nothing_attempted_leaves_no_effect_and_is_a_denial() {
-    let dir = std::env::temp_dir().join(format!(
-        "orxnud-refuse-before-effect-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
+    let dir = {
+        let base = std::env::temp_dir().join(format!(
+            "orxnud-refuse-before-effect-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let written = dir.join("must-not-exist.txt");
     let _ = std::fs::remove_file(&written);
 
@@ -1083,12 +1125,33 @@ fn a_refusal_that_reports_nothing_attempted_leaves_no_effect_and_is_a_denial() {
 /// where a retry is most tempting and the temptation is what would replay the approval.
 #[test]
 fn an_unknown_execution_spends_the_approval_and_the_approval_stays_spent() {
-    let dir = std::env::temp_dir().join(format!(
-        "orxnud-unknown-approval-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
+    let dir = {
+        let base = std::env::temp_dir().join(format!(
+            "orxnud-unknown-approval-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let written = dir.join("approved.txt");
     let _ = std::fs::remove_file(&written);
 
@@ -1180,12 +1243,33 @@ fn an_unknown_execution_spends_the_approval_and_the_approval_stays_spent() {
 /// asked nicely.
 #[test]
 fn restoring_a_journal_reports_what_the_previous_process_left_unsettled() {
-    let dir = std::env::temp_dir().join(format!(
-        "orxnud-settlement-restore-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
+    let dir = {
+        let base = std::env::temp_dir().join(format!(
+            "orxnud-settlement-restore-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let db = dir.join("state.db");
 
     {
@@ -1288,12 +1372,33 @@ fn restoring_a_journal_reports_what_the_previous_process_left_unsettled() {
 /// a detector that reports everything.
 #[test]
 fn a_clean_journal_reports_settled_on_restore() {
-    let dir = std::env::temp_dir().join(format!(
-        "orxnud-settlement-clean-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
+    let dir = {
+        let base = std::env::temp_dir().join(format!(
+            "orxnud-settlement-clean-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let db = dir.join("state.db");
 
     {

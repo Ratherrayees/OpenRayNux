@@ -7552,3 +7552,98 @@ rendered with safe next-step guidance. Provider failures are presented as plain-
 next steps in normal mode while their exact categories remain visible in advanced mode.
 No new protocol method, provider configuration path, credential path or policy change is
 introduced.
+
+## ADR-0061 — Cancellation is two durable facts; completion is proven only by persisted `cancelled` state
+
+**Context.** `task/cancel` writes in two transactions: Tx1 commits
+`cancel_requested_at_ms` (the durable fence), Tx2 transitions the task to
+`cancelled`. The original single-result API collapsed both boundaries, so a
+committed request whose finalization failed surfaced as an internal error, and
+a successful RPC could be presented as completion from a bare boolean. Phase C
+audits found the deeper hazards: Tx2 could report completion and log a
+`cancelled` event while transitioning zero rows, the daemon hardcoded result
+booleans over unverified snapshots, and `complete_verified_step` — alone among
+settlement paths — never read the fence.
+
+**Decision.**
+
+- The store exposes the boundary explicitly: `CancellationDisposition`
+  (`AlreadyTerminal`, `RequestRecorded`, `Completed`) and `CancellationFailure`
+  (`Refused` pre-Tx1, `FinalizationFailed` post-Tx1, `CommitUncertain`).
+  `Completed` requires Tx2's affected-row count to prove exactly one genuine
+  transition; a `cancelled` event is inserted only for that transition, in the
+  same transaction. Zero rows trigger an in-transaction re-read and classify
+  by persisted state.
+- The task service validates every snapshot against its disposition (task id,
+  persisted state, fence) and downgrades mismatches to Requested or Unknown;
+  the daemon derives `cancelled`/`cancel_requested` from the validated
+  snapshot, never independently. `cancellation-completed` and
+  `cancelled: true` are permitted only when persisted state is `Cancelled`.
+- Four outcomes exist on the wire (`cancellation-completed`,
+  `cancellation-requested`, `cancellation-outcome-unknown`,
+  `cancellation-refused`); Unknown omits unavailable fields rather than
+  inventing them. In-band Refused is only the already-terminal success path;
+  pre-Tx1 refusals remain structured JSON-RPC errors.
+- `complete_verified_step` checks `cancel_requested_at_ms` inside its existing
+  `IMMEDIATE` transaction before recording any step result, and repeats the
+  predicate in its final UPDATE. Effect settlement itself already happened in
+  `resolve_effect` and remains callable after cancellation — the fence stops
+  progression, never falsifies an occurred effect.
+
+**Consequences.** A committed request can no longer be mistaken for completion
+at any layer, and a failed finalization is a partial success (Requested), not
+an error. Clients must branch on four outcomes plus the RPC-error shape for
+refusals. Legacy replies without the outcome field are classified from
+snapshot state plus fence, failing closed to Unknown.
+
+**Revisit conditions.** A future single-transaction cancel design would need
+to preserve the same observable contract (fence before transition, event only
+on genuine transition, snapshot-validated booleans) before the two-transaction
+shape could be simplified.
+
+## ADR-0062 — Cancellation recovery restrictions are owned, and committed-cancellation evidence is type-sealed
+
+**Context.** Phase C.1 added in-session inspection (`inspect_task`, Alt+i), but
+it inferred ownership of the recovery latch from its visible shape. Execution
+and approval pre-spending refusals independently produce the identical shape
+(`NeedsReconciliation`, `TaskNeedsInspection`, both uncertainty flags false),
+so cancellation inspection could clear a restriction it never created. Phase
+C.1 also minted revocation proof from a bare boolean, and treated a missing
+`cancel_requested_at_ms` field as unfenced evidence during inspection.
+
+**Decision.**
+
+- The workflow records explicit provenance:
+  `Session::cancel_recovery_owned: Option<(RecoveryDisposition, RecoveryCause)>`,
+  set only when a cancellation attempt latches recovery state into a
+  latch-free session. Inspection may clear the latch only while the owned
+  tuple still matches current recovery state and no execution/approval
+  uncertainty has been recorded since. The marker resets at every wholesale
+  recovery clear. Ownership is never inferred from flag shapes.
+- Revocation on known-commit-with-unreadable-snapshot consumes
+  `CommittedCancelRequestEvidence`, a type whose constructor is private to
+  `orxnud-daemon::task_service` — the component that observes the store
+  disposition proving the commit — with no boolean constructor, no
+  `Clone`/`Copy`, and exact task binding. `DurableCancelProof` is built from
+  that evidence inside the governed authorization module; the governed mutex
+  and `SpendHold` borrowing rules are unchanged.
+- Inspection parsing distinguishes explicit null (unfenced), valid
+  non-negative integer (fenced), and every other shape (absent, string, bool,
+  float, negative, out-of-range) as malformed with zero state mutation.
+- Tx1 commit-error handling classifies by authoritative read-back: fence
+  present proceeds, row present unfenced is an evidence-based refusal, row
+  gone is NotFound-shaped, unreadable is `CommitUncertain`; no-write
+  early-terminal paths re-read before classifying.
+
+**Consequences.** Cancellation inspection can clear only restrictions it
+provably introduced, including restrictions arising later survive. Proof of a
+committed cancellation can no longer be asserted by passing `true` anywhere.
+Malformed snapshots cannot clear uncertainty. The row-based
+`verify_durable_cancellation(&TaskRow)` constructor remains as the accepted
+Phase B.1 P3 limitation; it was not widened.
+
+**Revisit conditions.** If a future workflow path can set the identical
+recovery tuple while `no_replay` is latched (today every such setter is
+guard-blocked — see V-120), ownership should move to a unique contribution
+token. If a genuine COMMIT-failure injection seam ever exists, the read-back
+classifiers should gain execution coverage (V-120 limitations).

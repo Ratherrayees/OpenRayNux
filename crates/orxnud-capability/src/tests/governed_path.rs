@@ -790,8 +790,29 @@ fn a_capability_resolution_failure_reaches_the_backend_zero_times() {
 
 #[test]
 fn a_governed_filesystem_probe_is_denied() {
-    let d = std::env::temp_dir().join(format!("orxnud-gov-fs-{}", std::process::id()));
-    std::fs::create_dir_all(&d).expect("mkdir");
+    let d = {
+        let base = std::env::temp_dir().join(format!("orxnud-gov-fs-{}", std::process::id()));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let secret = d.join("secret.txt");
     std::fs::write(&secret, "sensitive").expect("seed");
 
@@ -901,8 +922,29 @@ fn a_governed_descendant_spawn_is_contained() {
     // because `/tmp` inside the sandbox is a private tmpfs. A first version watched
     // `/tmp/orxnud-descendant-alive`, never saw it, and concluded "contained" for the
     // wrong reason -- a false green from looking in the wrong namespace.
-    let marker_dir = std::env::temp_dir().join(format!("orxnud-gov-desc-{}", std::process::id()));
-    std::fs::create_dir_all(&marker_dir).expect("mkdir");
+    let marker_dir = {
+        let base = std::env::temp_dir().join(format!("orxnud-gov-desc-{}", std::process::id()));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let marker = marker_dir.join("alive");
     let _ = std::fs::remove_file(&marker);
 
@@ -1135,6 +1177,10 @@ mod v46 {
         peak_memory_current: u64,
         max_members: usize,
         saw_payload_member: bool,
+        /// Phase D.21: the observer created the release marker, and only ever
+        /// does so immediately after a kernel sample showed co-residence
+        /// (`n > 1`) in this test's own execution cgroup.
+        release_signalled: bool,
         leftover: usize,
         my_path: Option<PathBuf>,
     }
@@ -1146,6 +1192,7 @@ mod v46 {
     fn watch(
         seconds: u64,
         ceiling: &str,
+        release_on_confirm: Option<PathBuf>,
     ) -> (std::thread::JoinHandle<Observed>, Arc<AtomicBool>, CgroupV2) {
         let ceiling = ceiling.to_owned();
         let base = CgroupV2::discover();
@@ -1241,6 +1288,15 @@ mod v46 {
                         // supervisor alone is what shows the *workload* is inside too.
                         if n > 1 {
                             o.saw_payload_member = true;
+                            // Phase D.21: release the held workload only now —
+                            // after this independent kernel sample, never on the
+                            // workload's own ready marker or the ceiling value.
+                            if !o.release_signalled
+                                && let Some(release) = &release_on_confirm
+                                && std::fs::write(release, b"release").is_ok()
+                            {
+                                o.release_signalled = true;
+                            }
                         }
                     }
                 }
@@ -1278,8 +1334,103 @@ mod v46 {
             adapter: b,
             resources,
             grant_rw: Vec::new(),
+            grant_ro: Vec::new(),
             deadline_ms: 20_000,
         })
+    }
+
+    /// Phase D.21: like [`bundle`], but the payload is `fork-many-held`: it
+    /// announces readiness, then holds inside the execution cgroup until the
+    /// host observer creates the release marker after independently sampling
+    /// co-residence in `cgroup.procs`. The hold is bounded inside the helper
+    /// (15 s) and by the bundle deadline (20 s), either of which fails the
+    /// workload honestly instead of hanging.
+    fn bundle_held(
+        resources: ResourcePolicy,
+        ready_dir: &std::path::Path,
+        release_dir: &std::path::Path,
+    ) -> Arc<dyn AdapterBundle + Send + Sync> {
+        let ready = ready_dir.join("ready");
+        let release = release_dir.join("release");
+        let mode = format!(
+            "fork-many-held\u{1}8\u{1}{}\u{1}{}\u{1}15",
+            ready.display(),
+            release.display()
+        );
+        // Phase D.22: readiness and release are in *different* grants. The
+        // workload gets read-write on the ready directory only; the release
+        // directory is read-only (`--ro-bind`), so the payload can observe
+        // the release file's existence but cannot create it — release
+        // authority stays with the host observer.
+        Arc::new(PolicyBundle {
+            adapter: Tier1HelperAdapter::running(&mode),
+            resources,
+            grant_rw: vec![ready_dir.display().to_string()],
+            grant_ro: vec![release_dir.display().to_string()],
+            deadline_ms: 20_000,
+        })
+    }
+
+    /// Whether `path` is a hostile helper speaking protocol 2 (Phase D.22
+    /// identity probe). Executing the candidate is not an option here: gate
+    /// G2 requires every process spawn in this crate to go through the
+    /// execution backend, and a capability probe has no business doing that.
+    /// Instead the candidate's bytes must contain the protocol banner the
+    /// `identity` mode prints — a stale binary predating the protocol cannot
+    /// contain it and is rejected here, before any governed dispatch,
+    /// instead of silently answering `noop` and proving nothing. The needle
+    /// is assembled at runtime so this test binary does not itself contain
+    /// the contiguous banner (which would make the probe accept *itself*).
+    fn probe_held_helper(path: &std::path::Path) -> bool {
+        let mut needle = b"orxnud-hostile-helper protocol=".to_vec();
+        needle.push(b'2');
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        bytes.windows(needle.len()).any(|w| w == needle.as_slice())
+    }
+
+    /// A private host-visible parent for the held-workload marker directories
+    /// (`ready/` read-write for the payload, `release/` read-only for it),
+    /// removed on drop (including panic paths) by [`MarkerGuard`]. Returns
+    /// `(parent, ready_dir, release_dir)`; the parent itself is never granted.
+    fn held_marker_dirs() -> (PathBuf, PathBuf, PathBuf) {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("orxnud-v46-held-{}-{nonce}", std::process::id()));
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    let ready = candidate.join("ready");
+                    let release = candidate.join("release");
+                    std::fs::create_dir_all(&ready).expect("ready marker dir");
+                    std::fs::create_dir_all(&release).expect("release marker dir");
+                    return (candidate, ready, release);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create held-marker dir {candidate:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique held-marker dir");
+    }
+
+    struct MarkerGuard(PathBuf);
+
+    impl Drop for MarkerGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// A bundle whose plan demands a specific resource policy.
@@ -1287,6 +1438,7 @@ mod v46 {
         adapter: Tier1HelperAdapter,
         resources: ResourcePolicy,
         grant_rw: Vec<String>,
+        grant_ro: Vec<String>,
         deadline_ms: u64,
     }
 
@@ -1319,7 +1471,11 @@ mod v46 {
                 env: self.adapter.env.clone(),
                 working_dir: "/".into(),
                 grant_rw: self.grant_rw.clone(),
-                grant_ro: vec![sandbox_helpers_dir().display().to_string()],
+                grant_ro: [
+                    vec![sandbox_helpers_dir().display().to_string()],
+                    self.grant_ro.clone(),
+                ]
+                .concat(),
                 network: false,
                 deadline_ms: self.deadline_ms,
                 output_cap_bytes: 256 * 1024,
@@ -1332,6 +1488,10 @@ mod v46 {
 
     /// A governed Tier-1 request that requires memory control actually runs inside a
     /// dedicated cgroup whose `memory.max` is the ceiling the contract asked for.
+    ///
+    /// The payload holds inside the cgroup until the observer's kernel sample
+    /// confirms co-residence (Phase D.21), so the membership observation is
+    /// deterministic rather than a race against a millisecond workload.
     #[test]
     fn a_required_memory_ceiling_is_applied_by_the_governed_path() {
         let _coverage = coverage::scope("orxnud-capability::suites::governed_path");
@@ -1351,15 +1511,37 @@ mod v46 {
                 cpu_cores: Some(0.5),
             },
         };
+        // Phase D.21: the payload holds inside the execution cgroup until the
+        // observer — having sampled `n > 1` in this execution's own
+        // `cgroup.procs` — creates the release marker. Co-residence is then
+        // deterministic instead of depending on a 3 ms poll landing inside a
+        // millisecond-scale workload lifetime. The marker is only the release
+        // channel: the observer never releases on it, on the ceiling value,
+        // or on the workload's ready file.
+        let (marker_parent, ready_dir, release_dir) = held_marker_dirs();
+        let _markers = MarkerGuard(marker_parent);
+        // Phase D.22: reject a stale helper before dispatch. `helper_path`
+        // picks by modification time; an older binary that predates the held
+        // protocol would answer `noop` and prove nothing about held work.
+        let helper = helper_path();
+        assert!(
+            probe_held_helper(&helper),
+            "selected hostile helper is not protocol-2 compatible (stale?): {}",
+            helper.display()
+        );
+        println!("  helper: {} (protocol=2 verified)", helper.display());
         let id = cap();
         let mut m: BTreeMap<CapabilityId, Arc<dyn AdapterBundle + Send + Sync>> = BTreeMap::new();
-        m.insert(id.clone(), bundle(required.clone()));
+        m.insert(
+            id.clone(),
+            bundle_held(required.clone(), &ready_dir, &release_dir),
+        );
         let mut engine = policy(0, 1_000);
         let secrets = FakeSecrets::new();
         let mut d =
             crate::dispatch::Dispatcher::new(&mut engine, &secrets, Registry::from_bundles(m))
                 .with_execution(Arc::new(SandboxExecutionBackend::new()));
-        let (watcher, stop, _base) = watch(25, MY_CEILING);
+        let (watcher, stop, _base) = watch(25, MY_CEILING, Some(release_dir.join("release")));
         let outcome = d
             .dispatch(
                 request(),
@@ -1378,11 +1560,12 @@ mod v46 {
         let o = watcher.join().expect("observer");
         println!(
             "  observed: child={} strictly_below_base={} max_members={} payload_member={} \
-             memory_max={:?} leftover={}",
+             released={} memory_max={:?} leftover={}",
             o.saw_child,
             o.strictly_below_base,
             o.max_members,
             o.saw_payload_member,
+            o.release_signalled,
             o.memory_max,
             o.leftover
         );
@@ -1406,12 +1589,59 @@ mod v46 {
              inside the cgroup",
             max_members = o.max_members
         );
+        // Phase D.21: the held payload completed its original fork-many work
+        // only because the observer released it after the kernel sample
+        // above. Both halves are asserted: the release signal exists (so the
+        // payload cannot have proceeded unobserved), and its real output
+        // shows the fork-many work ran to completion after release.
+        assert!(
+            o.release_signalled,
+            "the held workload was never released by a kernel co-residence sample"
+        );
+        assert!(
+            format!("{:?}", outcome.execution).contains("spawned 8 of 8"),
+            "the held workload did not complete its fork-many work after release: {:?}",
+            outcome.execution
+        );
+        // Phase D.22: the payload attempts to forge its own release before
+        // holding (see `fork_many_held`). The release directory is granted
+        // read-only, so the attempt must be refused and reported as such —
+        // the workload cannot manufacture the event that releases it.
+        assert!(
+            format!("{:?}", outcome.execution).contains("forge=refused"),
+            "the workload forged its own release (or did not attempt to): {:?}",
+            outcome.execution
+        );
         assert_eq!(
             o.leftover, 0,
             "the dedicated cgroup was not cleaned up after execution"
         );
         coverage::verified(
             "orxnud-capability::suites::governed_path::a_required_memory_ceiling_is_applied_by_the_governed_path",
+        );
+    }
+
+    /// Phase D.22: the identity probe accepts the current helper and rejects
+    /// incompatible executables, without starting any workload. A stale
+    /// (pre-protocol) helper answers `noop` to every mode, so it fails the
+    /// banner check; a non-helper binary fails by producing no banner.
+    #[test]
+    fn the_held_helper_probe_rejects_incompatible_binaries() {
+        let helper = helper_path();
+        assert!(
+            probe_held_helper(&helper),
+            "current helper must pass the protocol-2 probe: {}",
+            helper.display()
+        );
+        assert!(
+            !probe_held_helper(std::path::Path::new("/bin/true")),
+            "a non-helper executable must be rejected"
+        );
+        let exe = std::env::current_exe().expect("current_exe");
+        assert!(
+            !probe_held_helper(&exe),
+            "this test binary itself is not a protocol-2 helper: {}",
+            exe.display()
         );
     }
 
@@ -1622,8 +1852,29 @@ mod v46 {
         }
         // A *directory* is bound, not a file, so the descendant can create and rewrite
         // the marker inside the sandbox.
-        let dir = std::env::temp_dir().join(format!("orxnud-v46-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("marker dir");
+        let dir = {
+            let base = std::env::temp_dir().join(format!("orxnud-v46-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                if candidate.symlink_metadata().is_ok() {
+                    continue;
+                }
+                match orxnud_platform_fs::create_private_dir(&candidate) {
+                    Ok(_) => {
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let marker = dir.join("alive");
         let _ = std::fs::remove_file(&marker);
 
@@ -1648,6 +1899,7 @@ mod v46 {
                 adapter,
                 resources: required.clone(),
                 grant_rw: vec![dir.display().to_string()],
+                grant_ro: Vec::new(),
                 // Short enough that the deadline lands while the descendant is alive.
                 deadline_ms: 2_000,
             }),
@@ -1658,7 +1910,7 @@ mod v46 {
             crate::dispatch::Dispatcher::new(&mut engine, &secrets, Registry::from_bundles(m))
                 .with_execution(Arc::new(SandboxExecutionBackend::new()));
 
-        let (watcher, stop, base) = watch(30, "268435456");
+        let (watcher, stop, base) = watch(30, "268435456", None);
         let outcome = d
             .dispatch(
                 request(),
@@ -1765,6 +2017,7 @@ mod v46 {
                 adapter,
                 resources: required.clone(),
                 grant_rw: Vec::new(),
+                grant_ro: Vec::new(),
                 deadline_ms: 20_000,
             }),
         );
@@ -1774,7 +2027,7 @@ mod v46 {
             crate::dispatch::Dispatcher::new(&mut engine, &secrets, Registry::from_bundles(m))
                 .with_execution(Arc::new(SandboxExecutionBackend::new()));
 
-        let (watcher, stop, _base) = watch(25, mine);
+        let (watcher, stop, _base) = watch(25, mine, None);
         let outcome = d
             .dispatch(
                 request(),
@@ -1924,6 +2177,7 @@ mod v46 {
                 adapter,
                 resources: required.clone(),
                 grant_rw: Vec::new(),
+                grant_ro: Vec::new(),
                 deadline_ms: 20_000,
             }),
         );
@@ -1933,7 +2187,7 @@ mod v46 {
             crate::dispatch::Dispatcher::new(&mut engine, &secrets, Registry::from_bundles(m))
                 .with_execution(Arc::new(SandboxExecutionBackend::new()));
 
-        let (watcher, stop, _base) = watch(25, mine);
+        let (watcher, stop, _base) = watch(25, mine, None);
         let outcome = d
             .dispatch(
                 request(),

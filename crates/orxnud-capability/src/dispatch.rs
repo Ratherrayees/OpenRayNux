@@ -1169,6 +1169,23 @@ impl AdapterRegistry {
         registry
     }
 
+    /// Test-only helper override used when test binaries live in a subdirectory that
+    /// `resolve_helper()` intentionally does not traverse. Compiled only when
+    /// `read-helper-test-override` is enabled (dev-dependencies only).
+    #[cfg(feature = "read-helper-test-override")]
+    #[must_use]
+    pub fn with_read_text_helper(
+        mut self,
+        workspace: &std::path::Path,
+        helper: &std::path::Path,
+    ) -> Self {
+        self.insert(Arc::new(crate::read_text::ReadTextBundle::new(
+            workspace,
+            helper.to_path_buf(),
+        )));
+        self
+    }
+
     /// The registered bundles that place user-supplied content in `argv`, with the most
     /// bytes each can put there.
     ///

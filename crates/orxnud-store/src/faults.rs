@@ -72,8 +72,8 @@ pub enum FaultPoint {
     /// the transaction is open, so this is the only moment at which a crash could leave a
     /// verified step recorded against a task that has not counted it.
     AdvanceStepAfterResultBeforeCounter,
-    /// Inside `cancel`'s first transaction, between marking the tasks row and
-    /// recording the cancellation event.
+    /// Inside `cancel`'s second transaction, after the task row has flipped
+    /// to `cancelled` and before the `cancelled` event is recorded.
     CancelBeforeEvent,
     /// In the daemon's dispatch path, after the side effect has been *reserved* and
     /// before its outcome has been recorded.
@@ -287,13 +287,43 @@ mod atomicity {
     ];
 
     fn db_path(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "orxnud-fault-atomicity-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("mkdir");
-        d.join("t.db")
+        // Phase D.16: exclusive private creation (never removes/reuses a
+        // pre-existing path); the DB file lives inside the private dir.
+        for attempt in 0..64u32 {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-fault-atomicity-{}-{tag}",
+                std::process::id()
+            ));
+            let d = if attempt == 0 {
+                base
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&d) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&d)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                    }
+                    return d.join("t.db");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {d:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     fn open(path: &Path) -> rusqlite::Connection {

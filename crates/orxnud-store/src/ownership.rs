@@ -609,10 +609,39 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let d = std::env::temp_dir().join(format!("s31-own-{}-{tag}-{nonce}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("scratch");
-        d
+        let base =
+            std::env::temp_dir().join(format!("s31-own-{}-{tag}-{nonce}", std::process::id()));
+        for attempt in 0..64u32 {
+            let d = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&d) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&d)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                    }
+                    return d;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {d:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     /// **Lock identity.** Aliases of one database must resolve to one lock.
@@ -739,10 +768,38 @@ mod boundary_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let d = std::env::temp_dir().join(format!("s31-b-{}-{tag}-{nonce}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("scratch");
-        d
+        let base = std::env::temp_dir().join(format!("s31-b-{}-{tag}-{nonce}", std::process::id()));
+        for attempt in 0..64u32 {
+            let d = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&d) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&d)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                    }
+                    return d;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {d:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique private temp dir");
     }
 
     /// **Boundary 2 — shared ownership genuinely coexists, so two daemons may both run.**

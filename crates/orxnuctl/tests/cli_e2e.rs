@@ -57,10 +57,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A temporary state directory, unique per test and per process.
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnuctl-e2e-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnuctl-e2e-{}-{tag}", std::process::id()));
+    {
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    }
 }
 
 /// The `orxnud` binary, next to this test executable in `target/<profile>/deps/`.
@@ -1221,7 +1253,7 @@ fn repeating_a_cancel_is_a_no_op_that_leaves_the_task_cancelled() {
     ignore = "Unix-socket daemon evidence: starts a real orxnud and talks to it over a Unix domain socket; the local IPC transport refuses on Windows rather than binding a named pipe"
 )]
 #[test]
-fn cancelling_a_completed_task_reports_it_unchanged_rather_than_cancelled() {
+fn cancelling_a_completed_task_reports_not_cancelled_with_its_completed_state() {
     let root = dir("cancel-completed");
     let d = Daemon::start(&root);
 
@@ -1250,8 +1282,12 @@ fn cancelling_a_completed_task_reports_it_unchanged_rather_than_cancelled() {
     );
     let said = stdout_of(&out);
     assert!(
-        said.contains("unchanged"),
-        "a completed task was not cancelled, so the CLI must not say it was: {said}"
+        said.contains("not cancelled"),
+        "a completed task was not cancelled, so the CLI must say so plainly: {said}"
+    );
+    assert!(
+        said.contains("id: t-1"),
+        "the task identity is retained: {said}"
     );
     assert!(
         said.contains("completed"),
@@ -1660,7 +1696,7 @@ fn running_a_capability_with_no_daemon_fails_cleanly() {
 /// what the daemon makes.
 fn make_workspace(root: &std::path::Path) -> std::path::PathBuf {
     let ws = root.join("workspace");
-    std::fs::create_dir_all(&ws).expect("mkdir the workspace");
+    std::fs::create_dir_all(&ws).expect("workspace");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -3200,8 +3236,42 @@ fn model_initiated_read_body(mode: ReadStartup) {
     // authenticate at all -- so the daemon above succeeded because of the
     // synthetic credential, and not because the machine happened to hold a usable
     // secret.
-    let ambient_root = root.join("ambient");
-    std::fs::create_dir_all(&ambient_root).expect("mkdir the ambient daemon's root");
+    let base = root.join("ambient");
+    let ambient_root = {
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let ambient = Daemon::start_with_env(
         &ambient_root,
         &[("DBUS_SESSION_BUS_ADDRESS", BROKEN_SESSION_BUS)],
@@ -3626,16 +3696,23 @@ fn a_sandbox_refusal_leaves_the_task_cancellable() {
     );
     assert_eq!(again["error"]["data"]["reason"], "conflict", "{again}");
 
-    // 3. Re-approval is refused because the approval was consumed.
+    // 3. Re-approval is refused by the task-state pre-check: the task is
+    //    running, not waiting-for-user, so the consumed-approval check is
+    //    never reached (precedence pinned by daemon taxonomy test 6a).
     let reapproved = rpc_call(
         &root.join("orxnud.sock"),
         "capability/approve",
         serde_json::json!({"proposal": proposal_id, "ttl_ms": 60_000}),
     );
+    assert_eq!(reapproved["error"]["code"], -32041, "{reapproved}");
     assert_eq!(
-        reapproved["error"]["data"]["reason"], "approval-already-consumed",
-        "the approval was already consumed: {reapproved}"
+        reapproved["error"]["data"]["reason"], "proposal-already-decided",
+        "the running task cannot be re-approved: {reapproved}"
     );
+    let detail = reapproved["error"]["data"]["detail"]
+        .as_str()
+        .expect("detail");
+    assert!(detail.contains("not waiting-for-user"), "{reapproved}");
 
     // 4. Re-claiming by another worker is refused: the task is not claimable.
     let reclaimed = rpc_call(
@@ -3851,11 +3928,50 @@ impl TlsProvider {
         let address = listener.local_addr().expect("an address").to_string();
         // Unique per provider: the tests run in parallel in one process, and two
         // providers sharing one certificate file would trust each other's.
-        let cert_file = std::env::temp_dir().join(format!(
-            "orxnuctl-e2e-{}-provider-{}.pem",
-            std::process::id(),
-            address.rsplit(':').next().expect("a port")
-        ));
+        let cert_dir = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnuctl-e2e-{}-provider-{}",
+                std::process::id(),
+                address.rsplit(':').next().expect("a port")
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
+        let cert_file = cert_dir.join("cert.pem");
         std::fs::write(&cert_file, certificate.pem()).expect("write the provider certificate");
 
         let contacted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4067,9 +4183,47 @@ struct RecordingProxy {
 impl RecordingProxy {
     /// Starts a proxy in front of `target`.
     fn start(target: &std::path::Path, tag: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("orxnuctl-e2e-{}-{tag}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let proxy_dir = {
+            let base =
+                std::env::temp_dir().join(format!("orxnuctl-e2e-{}-{tag}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
+        let path = proxy_dir.join("p.sock");
         let listener =
             std::os::unix::net::UnixListener::bind(&path).expect("bind the proxy socket");
         let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -4189,6 +4343,9 @@ impl Drop for RecordingProxy {
     fn drop(&mut self) {
         let _ = self.handle.take();
         let _ = std::fs::remove_file(&self.path);
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 }
 

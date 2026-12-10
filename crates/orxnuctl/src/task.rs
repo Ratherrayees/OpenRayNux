@@ -270,7 +270,7 @@ pub fn run(command: &TaskCommand, client: &Client) -> Result<String, ClientError
         }
         TaskCommand::Cancel { id } => {
             let reply = client.call("task/cancel", json!({ "id": id }))?;
-            Ok(render_cancel(&reply))
+            Ok(render_cancel(&reply, id))
         }
     }
 }
@@ -545,27 +545,142 @@ fn render_proposal(reply: &Value) -> String {
     out
 }
 
+/// What a reply snapshot actually proves, independent of any typed outcome
+/// word (Phase C.1 F-01/F-06). The snapshot is authoritative: a typed outcome
+/// that contradicts it loses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotCancellation {
+    Completed,
+    Requested,
+    Refused,
+    Unknown,
+}
+
+const TERMINAL_TASK_STATES: [&str; 6] = [
+    "paused",
+    "cancelled",
+    "completed",
+    "failed",
+    "dead-lettered",
+    "needs-verification",
+];
+
+/// Classifies a cancel reply from its snapshot alone: matching task id,
+/// persisted `state`, the cancellation fence (`cancel_requested_at_ms` in the
+/// snapshot or the daemon-derived `cancel_requested` boolean), and the
+/// `cancelled` boolean's consistency with `state`. Anything missing or
+/// contradictory is `Unknown` — never completion, never a guessed refusal.
+fn snapshot_cancellation(reply: &Value, expected_id: &str) -> SnapshotCancellation {
+    let Some(task) = reply.get("task") else {
+        return SnapshotCancellation::Unknown;
+    };
+    if task.get("id").and_then(Value::as_str) != Some(expected_id) {
+        return SnapshotCancellation::Unknown;
+    }
+    let Some(state) = task.get("state").and_then(Value::as_str) else {
+        return SnapshotCancellation::Unknown;
+    };
+    if let Some(cancelled) = reply.get("cancelled").and_then(Value::as_bool)
+        && cancelled != (state == "cancelled")
+    {
+        return SnapshotCancellation::Unknown;
+    }
+    if state == "cancelled" {
+        return SnapshotCancellation::Completed;
+    }
+    let fenced = !task
+        .get("cancel_requested_at_ms")
+        .is_none_or(Value::is_null)
+        || reply.get("cancel_requested").and_then(Value::as_bool) == Some(true);
+    if TERMINAL_TASK_STATES.contains(&state) {
+        SnapshotCancellation::Refused
+    } else if fenced {
+        SnapshotCancellation::Requested
+    } else {
+        SnapshotCancellation::Unknown
+    }
+}
+
+fn render_cancel_unknown(reply: &Value, expected_id: &str) -> String {
+    let mut out = format!("cancellation outcome unknown (task: {expected_id})\n");
+    if reply
+        .get("cancel_request_known_committed")
+        .and_then(Value::as_bool)
+        == Some(true)
+        || reply.get("cancel_requested").and_then(Value::as_bool) == Some(true)
+    {
+        out.push_str("  a cancellation request is known to have been recorded\n");
+    }
+    if let Some(detail) = reply.get("detail").and_then(Value::as_str) {
+        out.push_str(&format!("  {detail}\n"));
+    }
+    out.push_str("  inspect the task status before retrying; nothing was retried\n");
+    out
+}
+
+fn render_cancel_snapshot(reply: &Value, expected_id: &str, class: SnapshotCancellation) -> String {
+    match class {
+        SnapshotCancellation::Completed => render_task_field(reply, "cancelled"),
+        SnapshotCancellation::Requested => {
+            let mut out = render_task_field(reply, "cancellation requested");
+            out.push_str(
+                "  cancellation was requested but the task has not reached the cancelled state\n",
+            );
+            if let Some(detail) = reply.get("detail").and_then(Value::as_str) {
+                out.push_str(&format!("  {detail}\n"));
+            }
+            out
+        }
+        SnapshotCancellation::Refused => {
+            let mut out = render_task_field(reply, "not cancelled");
+            let state = reply
+                .get("task")
+                .and_then(|t| t.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if TERMINAL_TASK_STATES.contains(&state) {
+                out.push_str("  (the daemon reported this task as already terminal)\n");
+            }
+            if let Some(detail) = reply.get("detail").and_then(Value::as_str) {
+                out.push_str(&format!("  {detail}\n"));
+            }
+            out
+        }
+        SnapshotCancellation::Unknown => render_cancel_unknown(reply, expected_id),
+    }
+}
+
 /// Renders `task/cancel`.
 ///
-/// The heading is chosen from the state the **daemon** reported, not from the fact
-/// that a cancel was requested. The two differ: cancelling an already-terminal task is
-/// a no-op that succeeds, so a client that printed `cancelled` unconditionally would be
-/// reporting something that is not true of a task that was already `completed`.
-///
-/// This is one comparison against a wire value, not a rule about which states are
-/// cancellable — that set belongs to the engine, and re-deriving it here is how a
-/// client starts disagreeing with its daemon.
-fn render_cancel(reply: &Value) -> String {
-    let cancelled = reply
-        .get("cancelled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let heading = if cancelled { "cancelled" } else { "unchanged" };
-    let mut out = render_task_field(reply, heading);
-    if !cancelled {
-        out.push_str("  (the daemon reported this task as already terminal)\n");
+/// Phase C.1: the persisted snapshot decides what may be claimed. A typed
+/// outcome that contradicts its snapshot loses to the snapshot; a present but
+/// unparseable `cancellation_outcome` is unknown, never a silent legacy
+/// downgrade (the legacy fallback applies only when the field is genuinely
+/// absent, i.e. an older daemon). A committed request whose follow-up failed
+/// is shown as "requested"; an unknown result has no snapshot and no booleans.
+fn render_cancel(reply: &Value, expected_id: &str) -> String {
+    let Some(outcome_field) = reply.get("cancellation_outcome") else {
+        // Legacy daemon: classify from the snapshot fields it does send,
+        // including the durable fence, instead of the bare boolean.
+        return render_cancel_snapshot(
+            reply,
+            expected_id,
+            snapshot_cancellation(reply, expected_id),
+        );
+    };
+    let outcome: Result<crate::CancellationOutcome, _> =
+        serde_json::from_value(outcome_field.clone());
+    let Ok(outcome) = outcome else {
+        return render_cancel_unknown(reply, expected_id);
+    };
+    match outcome {
+        crate::CancellationOutcome::Unknown => render_cancel_unknown(reply, expected_id),
+        _ => render_cancel_snapshot(
+            reply,
+            expected_id,
+            snapshot_cancellation(reply, expected_id),
+        ),
     }
-    out
 }
 
 /// Renders the fields of a single task, from the daemon's own projection.
@@ -1326,5 +1441,163 @@ mod disclosure_preview_tests {
             text.contains("\\u{1b}"),
             "the control character must be shown as a code point: {text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod cancellation_render_tests {
+    use super::*;
+    use crate::CancellationOutcome;
+
+    fn snapshot(state: &str) -> Value {
+        json!({"task": {"id": "t-1", "state": state, "kind": "query"}})
+    }
+
+    #[test]
+    fn a_completed_outcome_is_rendered_as_completed() {
+        let mut reply = snapshot("cancelled");
+        reply["cancelled"] = json!(true);
+        reply["cancel_requested"] = json!(true);
+        reply["cancellation_outcome"] = json!(CancellationOutcome::Completed);
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.starts_with("cancelled"), "{text}");
+        assert!(text.contains("state: cancelled"), "{text}");
+    }
+
+    #[test]
+    fn a_committed_request_is_never_rendered_as_completed() {
+        let mut reply = snapshot("waiting-for-user");
+        reply["cancelled"] = json!(false);
+        reply["cancel_requested"] = json!(true);
+        reply["cancellation_outcome"] = json!(CancellationOutcome::Requested);
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.starts_with("cancellation requested"), "{text}");
+        assert!(
+            text.contains("has not reached the cancelled state"),
+            "{text}"
+        );
+        assert!(!text.starts_with("cancelled"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_outcome_has_no_snapshot_and_no_false_boolean() {
+        let reply = json!({
+            "task_id": "t-1",
+            "cancellation_outcome": "cancellation-outcome-unknown",
+            "cancel_request_known_committed": true,
+            "cancel_requested": true,
+            "detail": "inspect the task before retrying",
+        });
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.contains("unknown"), "{text}");
+        assert!(text.contains("t-1"), "{text}");
+        assert!(text.contains("inspect"), "{text}");
+        assert!(!text.starts_with("cancelled"), "{text}");
+        assert!(!text.contains("state:"), "{text}");
+    }
+
+    #[test]
+    fn a_refused_outcome_is_not_a_cancellation() {
+        let mut reply = snapshot("completed");
+        reply["cancelled"] = json!(false);
+        reply["cancel_requested"] = json!(false);
+        reply["cancellation_outcome"] = json!(CancellationOutcome::Refused);
+        reply["detail"] = json!("the task is already in a terminal state");
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.starts_with("not cancelled"), "{text}");
+        assert!(text.contains("already in a terminal state"), "{text}");
+        assert!(!text.starts_with("cancelled"), "{text}");
+    }
+
+    #[test]
+    fn a_contradictory_outcome_is_not_rendered_as_success() {
+        // A `completed` outcome paired with a non-cancelled snapshot is a
+        // contradiction; the safe rendering is uncertainty.
+        let mut reply = snapshot("waiting-for-user");
+        reply["cancelled"] = json!(false);
+        reply["cancellation_outcome"] = json!(CancellationOutcome::Completed);
+        reply["task_id"] = json!("t-1");
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.contains("unknown"), "{text}");
+        assert!(!text.starts_with("cancelled"), "{text}");
+    }
+
+    /// Phase C.1 F-01: `cancelled: true` beside a non-cancelled snapshot state
+    /// must not head the rendering "cancelled" — the snapshot wins.
+    #[test]
+    fn completed_outcome_with_cancelled_bool_but_completed_state_is_not_rendered_cancelled() {
+        let mut reply = snapshot("completed");
+        reply["cancelled"] = json!(true);
+        reply["cancellation_outcome"] = json!(CancellationOutcome::Completed);
+        let text = render_cancel(&reply, "t-1");
+        assert!(!text.starts_with("cancelled"), "{text}");
+        assert!(text.contains("unknown"), "{text}");
+    }
+
+    /// Phase C.1 F-10: a present but unrecognized outcome word is unknown,
+    /// never a silent legacy downgrade — even over a cancelled snapshot.
+    #[test]
+    fn malformed_outcome_word_is_unknown_not_legacy() {
+        let mut reply = snapshot("cancelled");
+        reply["cancelled"] = json!(true);
+        reply["cancellation_outcome"] = json!("cancellation-mystery");
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.contains("unknown"), "{text}");
+        assert!(!text.starts_with("cancelled"), "{text}");
+    }
+
+    /// Phase C.1 F-10: a snapshot for a different task proves nothing here.
+    #[test]
+    fn snapshot_for_another_task_is_unknown() {
+        let mut reply = json!({"task": {"id": "t-2", "state": "cancelled", "kind": "query"}});
+        reply["cancelled"] = json!(true);
+        reply["cancellation_outcome"] = json!(CancellationOutcome::Completed);
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.contains("unknown"), "{text}");
+        assert!(!text.starts_with("cancelled"), "{text}");
+    }
+
+    /// Phase C.1 F-06: legacy (no outcome field) replies classify from the
+    /// snapshot fence, not the bare boolean.
+    #[test]
+    fn legacy_terminal_task_is_not_cancelled_and_says_so() {
+        let mut reply = snapshot("completed");
+        reply["cancelled"] = json!(false);
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.starts_with("not cancelled"), "{text}");
+        assert!(text.contains("already terminal"), "{text}");
+    }
+
+    #[test]
+    fn legacy_partial_cancellation_is_requested_not_terminal() {
+        let mut reply = snapshot("waiting-for-user");
+        reply["task"]["cancel_requested_at_ms"] = json!(4242);
+        reply["cancelled"] = json!(false);
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.starts_with("cancellation requested"), "{text}");
+        assert!(
+            text.contains("has not reached the cancelled state"),
+            "{text}"
+        );
+        assert!(!text.contains("already terminal"), "{text}");
+    }
+
+    #[test]
+    fn legacy_completed_cancellation_is_rendered_completed() {
+        let mut reply = snapshot("cancelled");
+        reply["task"]["cancel_requested_at_ms"] = json!(4242);
+        reply["cancelled"] = json!(true);
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.starts_with("cancelled"), "{text}");
+        assert!(text.contains("state: cancelled"), "{text}");
+    }
+
+    #[test]
+    fn legacy_reply_without_evidence_is_unknown_not_terminal() {
+        let mut reply = snapshot("waiting-for-user");
+        reply["cancelled"] = json!(false);
+        let text = render_cancel(&reply, "t-1");
+        assert!(text.contains("unknown"), "{text}");
+        assert!(!text.contains("already terminal"), "{text}");
     }
 }

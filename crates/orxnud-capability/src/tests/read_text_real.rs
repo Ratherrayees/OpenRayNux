@@ -97,10 +97,25 @@ fn request(path: &str) -> ActionRequest {
 }
 
 fn workspace(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnud-rt-real-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnud-rt-real-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        if d.symlink_metadata().is_ok() {
+            continue;
+        }
+        match orxnud_platform_fs::create_private_dir(&d) {
+            Ok(_) => {
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn seed(ws: &Path, rel: &str, contents: &[u8]) -> PathBuf {
@@ -205,9 +220,29 @@ fn a_real_sandboxed_read_of_a_nested_file_is_verified() {
 #[test]
 fn a_real_sandboxed_read_cannot_reach_outside_the_workspace() {
     let ws = workspace("outside");
-    let outside_dir =
-        std::env::temp_dir().join(format!("orxnud-rt-outside-{}", std::process::id()));
-    std::fs::create_dir_all(&outside_dir).expect("mkdir");
+    let outside_dir = {
+        let base = std::env::temp_dir().join(format!("orxnud-rt-outside-{}", std::process::id()));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let outside = outside_dir.join("secret.txt");
     std::fs::write(&outside, SENTINEL).expect("seed outside");
 
@@ -408,10 +443,30 @@ fn a_file_exactly_at_the_ceiling_is_read() {
 fn a_hard_linked_file_from_outside_the_workspace_is_refused_by_the_helper() {
     let ws = workspace("hardlink");
     // A directory beside the workspace, on the same filesystem, holding the real file.
-    let outside =
-        std::env::temp_dir().join(format!("orxnud-rt-outside-{}-hardlink", std::process::id()));
-    let _ = std::fs::remove_dir_all(&outside);
-    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    let outside = {
+        let base =
+            std::env::temp_dir().join(format!("orxnud-rt-outside-{}-hardlink", std::process::id()));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
 
     // A unique, synthetic, non-sensitive sentinel.
     let sentinel = "HARDLINK-SENTINEL-7f3c1d9a-THIS-IS-NOT-A-REAL-FILE";

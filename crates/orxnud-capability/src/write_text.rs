@@ -601,9 +601,45 @@ mod tests {
     // stop reporting a true postcondition.
     #[test]
     fn a_write_that_occurred_and_was_later_overwritten_is_refuted_and_survives_admission() {
-        let ws = std::env::temp_dir().join(format!("f17-verdict-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&ws);
-        std::fs::create_dir_all(&ws).expect("mkdir");
+        let ws = {
+            let base = std::env::temp_dir().join(format!("f17-verdict-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
 
         // The capability was asked to write "wanted".
         let requested = "wanted";
@@ -668,9 +704,45 @@ mod tests {
     /// to *do* with that answer, and that is `certainty_of`, not this function.
     #[test]
     fn an_absent_file_is_still_refuted_but_refutes_nothing_about_execution() {
-        let ws = std::env::temp_dir().join(format!("f17-control-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&ws);
-        std::fs::create_dir_all(&ws).expect("mkdir");
+        let ws = {
+            let base = std::env::temp_dir().join(format!("f17-control-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
 
         let params = serde_json::json!({ "path": "missing.txt", "contents": "wanted" });
         let out = verifier_for(&ws)

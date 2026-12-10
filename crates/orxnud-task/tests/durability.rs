@@ -82,10 +82,38 @@ fn claim_limits() -> EngineLimits {
 fn dir(tag: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!("orxnud-dur-{}-{tag}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnud-dur-{}-{tag}-{n}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn db_in(dir: &Path) -> PathBuf {
@@ -356,7 +384,9 @@ fn an_approval_recorded_before_a_restart_is_still_scoped_to_its_attempt() {
         e.enqueue_new(&NewTask::new(tid("t"), TaskKind::Workflow, NOW), NOW)
             .expect("enqueue");
         let _ = e.claim_task("w", NOW).expect("claim");
-        e.record_approval(&approval).expect("record");
+        orxnud_store::task_repo::TaskRepository::new(e.conn_mut())
+            .record_approval(&approval)
+            .expect("record");
     }
     let e = engine(&path);
     assert!(e.approval_for(&tid("t"), 1, 1).expect("read").is_some());

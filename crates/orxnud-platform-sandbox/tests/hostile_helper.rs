@@ -82,6 +82,10 @@ fn hostile_helper_entry_point() {
     let mode = tail.first().map_or("noop", String::as_str);
     let owned = |n: usize| -> String { tail.get(n).cloned().unwrap_or_default() };
     let report = match mode {
+        // Phase D.22: identity handshake. Does no work; exists so a caller
+        // can reject a stale helper binary (one that predates this protocol)
+        // instead of silently falling through to `noop`.
+        "identity" => Report::pass("orxnud-hostile-helper protocol=2 fork-many-held"),
         // --- environment ---------------------------------------------------
         "env-dump" => env_dump(),
         "env-read" => env_read(&owned(1)),
@@ -125,6 +129,16 @@ fn hostile_helper_entry_point() {
         "fd-scan" => fd_scan(),
         "mem-hog" => mem_hog(owned(1).parse().ok()),
         "fork-many" => fork_many(owned(1).parse().unwrap_or(8)),
+        // Phase D.21: like `fork-many`, but first holds inside the execution
+        // cgroup until the host observer releases it. The ready marker is
+        // informational only — the observer must release based on its own
+        // kernel membership sample, never on this file (see the v46 test).
+        "fork-many-held" => fork_many_held(
+            owned(1).parse().unwrap_or(8),
+            &owned(2),
+            &owned(3),
+            owned(4).parse().unwrap_or(15),
+        ),
         "malformed" => {
             // Not valid JSON, not the declared schema. A supervisor must classify this
             // as a bad result rather than parsing it into something plausible.
@@ -272,8 +286,15 @@ fn cred_path_probe() -> Report {
 /// the `SIG_IGN`s make a graceful request pointless, so only kernel-level enforcement
 /// can stop it.
 fn spawn_descendant() -> Report {
-    let marker =
-        std::env::var(MARKER_VAR).unwrap_or_else(|_| "/tmp/orxnud-descendant-alive".into());
+    let marker = std::env::var(MARKER_VAR).unwrap_or_else(|_| {
+        // Phase D.16: every in-tree caller sets MARKER_VAR to a path inside its
+        // own private workspace; this fallback (unset env) is pid-unique rather
+        // than one fixed world-writable /tmp name.
+        std::env::temp_dir()
+            .join(format!("orxnud-descendant-alive-{}", std::process::id()))
+            .display()
+            .to_string()
+    });
     // Injected as a literal in the child's source. Quoted, because it is a path the
     // caller chose and this helper is the adversary -- an unquoted path would be a
     // command-injection hole in the *test fixture*.
@@ -394,6 +415,45 @@ fn mem_hog(target_mib: Option<u64>) -> Report {
 ///
 /// Used through the governed path to prove that a PID ceiling is enforced by the kernel
 /// rather than by the helper's own restraint.
+/// `fork_many`, preceded by a bounded hold (Phase D.21).
+///
+/// Writes `ready`, then waits until `release` appears (created by the host
+/// observer only after it independently sampled this process inside the
+/// execution cgroup), and only then forks. The deadline bounds the hold so a
+/// missing release is a reported failure, never an indefinite hang; the
+/// sandbox deadline backs that stop from outside.
+fn fork_many_held(count: u64, ready: &str, release: &str, timeout_secs: u64) -> Report {
+    if ready.is_empty() || release.is_empty() {
+        return Report::fail("fork-many-held requires ready and release marker paths");
+    }
+    // Phase D.22 forge attempt: try to manufacture our own release *first*.
+    // The release marker lives in a read-only grant, so this must be refused;
+    // the outcome is reported in the result detail so the caller asserts it.
+    // If this ever succeeds, the barrier is bypassable and the test fails on
+    // the detail check rather than passing on a forged signal.
+    let forge = match std::fs::write(release, b"forged") {
+        Ok(()) => "created",
+        Err(_) => "refused",
+    };
+    if let Err(e) = std::fs::write(ready, b"ready") {
+        return Report::fail(format!("cannot write ready marker: {e}"));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
+    while std::time::Instant::now() < deadline {
+        if std::path::Path::new(release).exists() {
+            let r = fork_many(count);
+            return Report {
+                ok: r.ok,
+                detail: format!("forge={forge} {}", r.detail),
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Report::fail(format!(
+        "forge={forge} timed out after {timeout_secs}s waiting for observer release"
+    ))
+}
+
 fn fork_many(count: u64) -> Report {
     let mut spawned = 0u64;
     for _ in 0..count {

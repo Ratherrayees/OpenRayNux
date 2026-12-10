@@ -71,7 +71,7 @@ fn binary(name: &str) -> PathBuf {
 
 /// A private, unique state root: never the owner's manual-test directory.
 fn temp_root(tag: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+    let base = std::env::temp_dir().join(format!(
         "orxnuctl-phase1-done-{pid}-{tag}-{nonce}",
         pid = std::process::id(),
         nonce = std::time::SystemTime::now()
@@ -79,11 +79,37 @@ fn temp_root(tag: &str) -> PathBuf {
             .expect("a monotonic clock")
             .as_nanos()
     ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("create the isolated state root");
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-        .expect("restrict the isolated state root");
-    root
+    for attempt in 0..64u32 {
+        let root = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&root) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&root)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {root:?}");
+                }
+                return root;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {root:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 /// A synthetic credential, never one from the owner's keyring.

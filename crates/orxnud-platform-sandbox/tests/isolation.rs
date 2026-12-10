@@ -172,9 +172,38 @@ impl Scratch {
 }
 
 fn scratch(tag: &str) -> Scratch {
-    let d = std::env::temp_dir().join(format!("orxnud-iso-{}-{tag}", std::process::id()));
-    std::fs::create_dir_all(&d).expect("mkdir");
-    Scratch(d)
+    let base = std::env::temp_dir().join(format!("orxnud-iso-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return Scratch(d);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 #[test]
@@ -287,8 +316,42 @@ fn a_denied_paths_contents_are_invisible_even_though_the_directory_exists() {
     // empty directory rather than leaving the path missing. Asserting non-existence
     // would have tested the wrong property and encouraged a weaker check.
     let d = scratch("fs-denied-overlay");
-    let secret = d.join("secret");
-    std::fs::create_dir_all(&secret).expect("mkdir");
+    let base = d.join("secret");
+    let secret = {
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     std::fs::write(secret.join("token.txt"), "must not be visible").expect("seed");
 
     let spec = closed_spec_arg("fs-read", &secret.join("token.txt").display().to_string())

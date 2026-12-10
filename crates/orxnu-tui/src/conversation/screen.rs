@@ -36,17 +36,28 @@ pub fn render(
         session.done_outcome(),
         session.recovery_cause(),
         session.cancel_in_doubt(),
+        session.cancel_requested_pending(),
+        session.cancel_non_cancellable(),
     ) {
-        (orxnuctl::workflow::Phase::Idle, _, _, _) => "ready",
-        (orxnuctl::workflow::Phase::Creating, _, _, _) => "creating task",
-        (orxnuctl::workflow::Phase::Claiming, _, _, _) => "acquiring claim",
-        (orxnuctl::workflow::Phase::Proposing, _, _, _) => "preparing proposal",
-        (orxnuctl::workflow::Phase::AwaitingReview, _, _, _) => "awaiting your decision",
-        (orxnuctl::workflow::Phase::ReadyToExecute, _, _, true) => "approved · cancel unconfirmed",
-        (orxnuctl::workflow::Phase::ReadyToExecute, _, _, false) => "approved · awaiting execution",
+        (orxnuctl::workflow::Phase::Idle, _, _, _, _, _) => "ready",
+        (orxnuctl::workflow::Phase::Creating, _, _, _, _, _) => "creating task",
+        (orxnuctl::workflow::Phase::Claiming, _, _, _, _, _) => "acquiring claim",
+        (orxnuctl::workflow::Phase::Proposing, _, _, _, _, _) => "preparing proposal",
+        (orxnuctl::workflow::Phase::AwaitingReview, _, _, _, _, _) => "awaiting your decision",
+        (orxnuctl::workflow::Phase::ReadyToExecute, _, _, true, _, _) => {
+            "approved · cancel unconfirmed"
+        }
+        (orxnuctl::workflow::Phase::ReadyToExecute, _, _, false, _, true) => {
+            "approved · cancel refused"
+        }
+        (orxnuctl::workflow::Phase::ReadyToExecute, _, _, false, _, _) => {
+            "approved · awaiting execution"
+        }
         (
             orxnuctl::workflow::Phase::Done,
             Some(orxnuctl::workflow::DoneOutcome::StepBoundary),
+            _,
+            _,
             _,
             _,
         ) => "step completed · next step pending",
@@ -55,10 +66,14 @@ pub fn render(
             Some(orxnuctl::workflow::DoneOutcome::Declined),
             _,
             _,
+            _,
+            _,
         ) => "declined · task still waiting",
         (
             orxnuctl::workflow::Phase::Done,
             Some(orxnuctl::workflow::DoneOutcome::Cancelled),
+            _,
+            _,
             _,
             _,
         ) => "cancelled",
@@ -67,37 +82,57 @@ pub fn render(
             Some(orxnuctl::workflow::DoneOutcome::Completed) | None,
             _,
             _,
+            _,
+            _,
         ) => "completed",
-        (orxnuctl::workflow::Phase::Failed, _, _, true) => "stopped · cancel outcome unknown",
+        (orxnuctl::workflow::Phase::Failed, _, _, true, _, _) => "stopped · cancel outcome unknown",
+        // A committed request without a confirmed terminal state stays visible as
+        // partial. It must never render as "cancelled".
+        (orxnuctl::workflow::Phase::Failed, _, _, false, true, _) => {
+            "cancellation requested · not finished"
+        }
+        // Phase C.1 F-11: refusal is its own visible state, distinct from
+        // unknown and from generic stopped.
+        (orxnuctl::workflow::Phase::Failed, _, _, false, false, true) => "stopped · cancel refused",
         (
             orxnuctl::workflow::Phase::Failed,
             _,
             Some(orxnuctl::workflow::RecoveryCause::ExecutionMayHaveOccurred),
             false,
+            _,
+            _,
         ) => "outcome uncertain · inspect execution",
         (
             orxnuctl::workflow::Phase::Failed,
             _,
             Some(orxnuctl::workflow::RecoveryCause::ExecutionPreparationNeedsRecovery),
             false,
+            _,
+            _,
         ) => "stopped before dispatch · task needs recovery",
         (
             orxnuctl::workflow::Phase::Failed,
             _,
             Some(orxnuctl::workflow::RecoveryCause::ApprovalMayBeCommitted),
             false,
+            _,
+            _,
         ) => "approval unconfirmed · inspect task",
         (
             orxnuctl::workflow::Phase::Failed,
             _,
             Some(orxnuctl::workflow::RecoveryCause::PreviewNeedsRecovery),
             false,
+            _,
+            _,
         ) => "preview interrupted · inspect or replace",
         (
             orxnuctl::workflow::Phase::Failed,
             _,
             Some(orxnuctl::workflow::RecoveryCause::TaskNeedsInspection) | None,
             false,
+            _,
+            _,
         ) => "stopped · inspect task",
     };
     let header_content = widgets::header_lines(
@@ -157,8 +192,8 @@ pub fn render(
             [
                 "  Enter send · Shift+Enter/Ctrl+J newline · ? help · Ctrl+D advanced",
                 "  PageUp/PageDown scroll · End bottom · Alt+y approve · Alt+d decline",
-                "  Alt+e execute · Alt+c cancel twice · Alt+s status/settings · Ctrl+T theme",
-                "  If Alt is intercepted: Ctrl+Shift+y/d/e, Ctrl+Shift+x cancel.",
+                "  Alt+e execute · Alt+c cancel twice · Alt+i inspect task · Alt+s settings",
+                "  Ctrl+T theme · If Alt is intercepted: Ctrl+Shift+y/d/e/x, Ctrl+Shift+i inspect.",
             ]
             .iter()
             .map(|line| Line::from((*line).to_owned())),

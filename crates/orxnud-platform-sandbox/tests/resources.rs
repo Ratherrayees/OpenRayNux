@@ -175,9 +175,44 @@ fn cgroup_kill_terminates_a_member_that_forked_a_descendant() {
     // Put a live, descendant-spawning process in the cgroup. The shell records each
     // descendant pid so this test can clean up anything cgroup.kill does not reap on
     // this host; an untracked background process would be reported as a leak.
-    let pidfile =
-        std::env::temp_dir().join(format!("orxnud-cgroup-descendants-{}", std::process::id()));
-    let _ = std::fs::remove_file(&pidfile);
+    let pid_dir = {
+        let base =
+            std::env::temp_dir().join(format!("orxnud-cgroup-descendants-{}", std::process::id()));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
+    let pidfile = pid_dir.join("pids.txt");
     let mut child = std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg("sleep 300 & echo $! >> \"$1\"; sleep 300 & echo $! >> \"$1\"; sleep 300 & echo $! >> \"$1\"; wait")
@@ -210,6 +245,7 @@ fn cgroup_kill_terminates_a_member_that_forked_a_descendant() {
         }
     }
     let _ = std::fs::remove_file(&pidfile);
+    let _ = std::fs::remove_dir(&pid_dir);
     cgroup.remove();
     coverage::verified(
         "orxnud-platform-sandbox::resources::cgroup_kill_terminates_a_member_that_forked_a_descendant",

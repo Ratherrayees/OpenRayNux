@@ -81,9 +81,42 @@ fn tid(s: &str) -> TaskId {
 
 /// A **file**, because the lease and the recovery both depend on one.
 fn db(tag: &str) -> (PathBuf, Connection) {
-    let d = std::env::temp_dir().join(format!("v97-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
+    let base = std::env::temp_dir().join(format!("v97-{}-{tag}", std::process::id()));
+    let d = {
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&candidate)
+                            .expect("workspace metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "temp workspace must be private: {candidate:?}");
+                    }
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
     let p = d.join("state.db");
     let c = Connection::open(&p).expect("open");
     Pragma::critical().apply(&c).expect("pragmas");
@@ -155,11 +188,39 @@ fn in_flight(repo: &mut TaskRepository<'_>, task: &str) -> InFlight {
             NOW + 1,
         )
         .expect("propose");
-    repo.record_approval(&approval(task, "00")).expect("record");
+    let mut ap = approval(task, "00");
+    ap.proposal_id = Some("p1".to_owned());
+    repo.record_approval(&ap).expect("record");
     repo.decide_proposal("p1", "approved", NOW + 3)
         .expect("decide");
+    let task_t = tid(task);
+    let expected = orxnud_store::task_repo::ExpectedExecutionApproval {
+        proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+            proposal_id: "p1",
+            task_id: &task_t,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: "{}",
+            proposer_json: "{}",
+            authority_root: None,
+        },
+        approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+            task_id: &task_t,
+            step_no: 1,
+            attempt_no: 1,
+            proposal_id: "p1",
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: "{}",
+            digest_hex: &ap.digest_hex,
+            issued_at_ms: ap.issued_at_ms,
+            expires_at_ms: ap.expires_at_ms,
+        },
+    };
     let begun = repo
-        .begin_execution_spending_approval("p1", "w1", NOW + 4, LEASE)
+        .begin_execution_spending_approval(&expected, "w1", NOW + 4, LEASE)
         .expect("begin execution");
     InFlight {
         proposal_id: p.proposal_id,

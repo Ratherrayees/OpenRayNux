@@ -32,16 +32,44 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "orxnud-state-root-{}-{tag}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).expect("scratch");
-        Self(path)
+        // Phase D.15: exclusive private creation. `create_dir` (never
+        // `create_dir_all`) with mode 0o700 supplied at creation time on
+        // Unix; a collision retries with a fresh nonce and never removes or
+        // reuses a pre-existing path.
+        for _ in 0..64 {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "orxnud-state-root-{}-{tag}-{nonce}",
+                std::process::id()
+            ));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = std::fs::metadata(&path)
+                            .expect("scratch metadata")
+                            .permissions()
+                            .mode()
+                            & 0o777;
+                        assert_eq!(mode, 0o700, "scratch dir must be private: {path:?}");
+                    }
+                    return Self(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create scratch dir {path:?}: {e}"),
+            }
+        }
+        panic!("could not create a unique scratch dir for {tag}");
     }
 
     fn join(&self, rest: &str) -> PathBuf {

@@ -98,6 +98,8 @@ pub(crate) enum ChallengeError {
     Mismatch,
     /// The store is full. No live challenge was evicted to make room.
     AtCapacity,
+    /// Adding the challenge lifetime overflows monotonic timestamp bounds.
+    DeadlineOverflow,
 }
 
 impl std::fmt::Display for ChallengeError {
@@ -106,6 +108,9 @@ impl std::fmt::Display for ChallengeError {
             Self::Unknown => "the preview challenge is unknown, expired, or already used",
             Self::Mismatch => "the preview challenge does not match what is being approved",
             Self::AtCapacity => "too many preview challenges are pending; try again shortly",
+            Self::DeadlineOverflow => {
+                "the preview challenge deadline overflows monotonic timestamp bounds"
+            }
         })
     }
 }
@@ -162,15 +167,28 @@ impl ChallengeStore {
         if self.pending.len() >= MAX_LIVE_CHALLENGES {
             return Err(ChallengeError::AtCapacity);
         }
+        let expires_at_ms = now_ms
+            .checked_add(CHALLENGE_TTL_MS)
+            .ok_or(ChallengeError::DeadlineOverflow)?;
         let id = uuid::Uuid::new_v4().to_string();
         self.pending.insert(
             id.clone(),
             Challenge {
                 binding,
-                expires_at_ms: now_ms.saturating_add(CHALLENGE_TTL_MS),
+                expires_at_ms,
             },
         );
         Ok(id)
+    }
+
+    /// Revokes every pending disclosure challenge bound to `task_id`.
+    ///
+    /// Leaves challenges for all other tasks intact. Idempotent.
+    pub(crate) fn revoke_task(&mut self, task_id: &TaskId) -> usize {
+        let before = self.pending.len();
+        self.pending
+            .retain(|_, challenge| &challenge.binding.task_id != task_id);
+        before - self.pending.len()
     }
 
     /// Redeems the challenge `id` against the `expected` binding at `now_ms`.
@@ -484,6 +502,46 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn allocate_rejects_monotonic_deadline_overflow_without_saturating() {
+        let mut store = ChallengeStore::default();
+        let b = binding("ai:m");
+        assert_eq!(
+            store.allocate(b, i64::MAX),
+            Err(ChallengeError::DeadlineOverflow)
+        );
+    }
+
+    #[test]
+    fn revoke_task_removes_only_matching_task_challenges_and_is_idempotent() {
+        let mut store = ChallengeStore::default();
+        let mut b1 = binding("ai:m");
+        b1.proposal_id = "p-1".to_owned();
+        b1.task_id = TaskId::new("task-rev");
+        let mut b1b = binding("ai:m");
+        b1b.proposal_id = "p-2".to_owned();
+        b1b.task_id = TaskId::new("task-rev");
+        let mut b2 = binding("ai:m");
+        b2.proposal_id = "p-3".to_owned();
+        b2.task_id = TaskId::new("task-other");
+
+        let c1 = store.allocate(b1.clone(), NOW).expect("c1");
+        let c1b = store.allocate(b1b.clone(), NOW).expect("c1b");
+        let c2 = store.allocate(b2.clone(), NOW).expect("c2");
+
+        assert_eq!(store.revoke_task(&TaskId::new("task-rev")), 2);
+        assert_eq!(store.revoke_task(&TaskId::new("task-rev")), 0);
+        assert_eq!(
+            store.redeem(&c1, &b1, NOW + 1),
+            Err(ChallengeError::Unknown)
+        );
+        assert_eq!(
+            store.redeem(&c1b, &b1b, NOW + 1),
+            Err(ChallengeError::Unknown)
+        );
+        assert_eq!(store.redeem(&c2, &b2, NOW + 1), Ok(()));
+    }
 }
 
 /// A monotonic, runtime-relative clock.
@@ -543,6 +601,11 @@ impl ChallengeState {
     ) -> Result<(), ChallengeError> {
         let now = self.clock.now_ms();
         self.store.redeem(id, expected, now)
+    }
+
+    /// Revokes every pending challenge bound to `task_id`. Idempotent.
+    pub(crate) fn revoke_task(&mut self, task_id: &TaskId) -> usize {
+        self.store.revoke_task(task_id)
     }
 }
 

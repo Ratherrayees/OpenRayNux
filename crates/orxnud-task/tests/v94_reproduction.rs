@@ -31,10 +31,38 @@ const NOW: i64 = 1_767_225_600_000;
 const LEASE: i64 = 5_000;
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnud-v94-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnud-v94-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn db_in(d: &Path) -> PathBuf {
@@ -114,6 +142,39 @@ fn propose(e: &mut DurableEngine, task: &str, id: &str) -> String {
     )
     .expect("propose")
     .proposal_id
+}
+
+fn expected_for<'a>(
+    proposal_id: &'a str,
+    task_id: &'a orxnud_domain::ids::TaskId,
+    attempt_no: u32,
+    digest_hex: &'a str,
+) -> orxnud_store::task_repo::ExpectedExecutionApproval<'a> {
+    orxnud_store::task_repo::ExpectedExecutionApproval {
+        proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+            proposal_id,
+            task_id,
+            step_no: 1,
+            attempt_no,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: r#"{"kind":"human"}"#,
+            authority_root: None,
+        },
+        approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+            task_id,
+            step_no: 1,
+            attempt_no,
+            proposal_id,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            digest_hex,
+            issued_at_ms: NOW,
+            expires_at_ms: NOW + 60_000,
+        },
+    }
 }
 
 // ===========================================================================
@@ -497,10 +558,13 @@ fn p1_17_record_approval_distinguishes_a_duplicate_from_an_invalid_insert() {
     let mut e = engine(&db_in(&d));
     let attempts = claimed_task(&mut e, "t");
 
-    e.record_approval(&approval_row("t", attempts, "ab".repeat(32)))
+    TaskRepository::new(e.conn_mut())
+        .record_approval(&approval_row("t", attempts, "ab".repeat(32)))
         .expect("first approval");
 
-    let dup = e.record_approval(&approval_row("t", attempts, "ab".repeat(32)));
+    let dup = TaskRepository::new(e.conn_mut())
+        .record_approval(&approval_row("t", attempts, "ab".repeat(32)))
+        .map_err(orxnud_task::EngineError::from);
     assert!(
         matches!(dup, Err(orxnud_task::EngineError { .. })),
         "the duplicate must be refused, got {dup:?}"
@@ -509,7 +573,7 @@ fn p1_17_record_approval_distinguishes_a_duplicate_from_an_invalid_insert() {
     // An invalid one: `step_no = 0` violates the table's CHECK.
     let mut bad = approval_row("t", attempts, "cd".repeat(32));
     bad.step_no = 0;
-    let invalid = e.record_approval(&bad);
+    let invalid = TaskRepository::new(e.conn_mut()).record_approval(&bad);
     assert!(
         invalid.is_err(),
         "a CHECK violation must be refused: {invalid:?}"
@@ -772,9 +836,12 @@ fn absence_of_an_approval_is_a_refusal_not_an_execution() {
     claimed_task(&mut e, "t");
     let proposal = propose(&mut e, "t", "p-unapproved");
     let mut repo = TaskRepository::new(e.conn_mut());
+    let task_t = tid("t");
+    let digest = "ab".repeat(32);
+    let expected = expected_for(&proposal, &task_t, 1, &digest);
     // Deliberately not approved, and deliberately no approval row.
     let err = repo
-        .begin_execution_spending_approval(&proposal, "w1", NOW, LEASE)
+        .begin_execution_spending_approval(&expected, "w1", NOW, LEASE)
         .expect_err("an unapproved proposal must not begin an execution");
     assert!(
         matches!(err, TaskRepoError::ProposalNotInState { .. }),
@@ -800,14 +867,18 @@ fn an_already_spent_approval_is_a_refusal_not_a_second_execution() {
     let proposal = propose(&mut e, "t", "p-once");
     {
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.record_approval(&approval_row("t", attempts, "ab".repeat(32)))
-            .expect("approval");
+        let mut ap = approval_row("t", attempts, "ab".repeat(32));
+        ap.proposal_id = Some(proposal.clone());
+        repo.record_approval(&ap).expect("approval");
         repo.decide_proposal(&proposal, "approved", NOW)
             .expect("approve");
-        repo.begin_execution_spending_approval(&proposal, "w1", NOW, LEASE)
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&proposal, &task_t, attempts, &digest);
+        repo.begin_execution_spending_approval(&expected, "w1", NOW, LEASE)
             .expect("first execution");
         assert!(
-            repo.begin_execution_spending_approval(&proposal, "w2", NOW, LEASE)
+            repo.begin_execution_spending_approval(&expected, "w2", NOW, LEASE)
                 .is_err(),
             "a spent approval must not authorise a second execution"
         );
@@ -872,8 +943,9 @@ fn the_production_operation_refuses_a_zero_row_state_change_too() {
     let proposal = propose(&mut e, "t", "p-zero");
     {
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.record_approval(&approval_row("t", attempts, "ab".repeat(32)))
-            .expect("approval");
+        let mut ap = approval_row("t", attempts, "ab".repeat(32));
+        ap.proposal_id = Some(proposal.clone());
+        repo.record_approval(&ap).expect("approval");
         repo.decide_proposal(&proposal, "approved", NOW)
             .expect("approve");
     }
@@ -886,8 +958,11 @@ fn the_production_operation_refuses_a_zero_row_state_change_too() {
         .expect("trigger");
 
     let mut repo = TaskRepository::new(e.conn_mut());
+    let task_t = tid("t");
+    let digest = "ab".repeat(32);
+    let expected = expected_for(&proposal, &task_t, attempts, &digest);
     let err = repo
-        .begin_execution_spending_approval(&proposal, "w1", NOW, LEASE)
+        .begin_execution_spending_approval(&expected, "w1", NOW, LEASE)
         .expect_err("a zero-row state change must not report success");
     assert!(
         matches!(err, TaskRepoError::ProposalNotInState { .. }),
@@ -947,11 +1022,15 @@ fn every_execution_begun_event_has_the_durable_state_it_claims() {
     let proposal = propose(&mut e, "t", "p-evt");
     {
         let mut repo = TaskRepository::new(e.conn_mut());
-        repo.record_approval(&approval_row("t", attempts, "ab".repeat(32)))
-            .expect("approval");
+        let mut ap = approval_row("t", attempts, "ab".repeat(32));
+        ap.proposal_id = Some(proposal.clone());
+        repo.record_approval(&ap).expect("approval");
         repo.decide_proposal(&proposal, "approved", NOW)
             .expect("approve");
-        repo.begin_execution_spending_approval(&proposal, "w1", NOW, LEASE)
+        let task_t = tid("t");
+        let digest = "ab".repeat(32);
+        let expected = expected_for(&proposal, &task_t, attempts, &digest);
+        repo.begin_execution_spending_approval(&expected, "w1", NOW, LEASE)
             .expect("begin");
     }
 

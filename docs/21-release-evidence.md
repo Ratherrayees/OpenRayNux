@@ -861,3 +861,396 @@ qualification and reconciliation entries remain historical.
 2026-12-02 final signed sequence: **FOUR SIGNED LOCAL COMMITS CREATED — LOCAL
 RELEASE VERIFICATION PASSED**; GitHub verification and hosted CI for the new
 commits remain pending because no push was authorized.
+
+
+## Phase D reconciliation — 2026-12-09
+
+This section is documentation-only. No source, test, manifest, or configuration
+was changed by Phase D; the two ADR additions, three verification rows, and six
+pending owner decisions it produced are listed below. Earlier sections are
+historical records for other trees and are preserved unchanged; in particular
+the 2026-12-02 qualification above was measured on branch
+`feat/tui-preview-correctness` at `9e42f1ac…`, **not** on the current tree.
+
+### Tested source-tree identity
+
+- Branch: `fix/windows-test-cfg-v0.5.0`; HEAD:
+  `c1abba029337c314e5b15a93dc2750ec8cd36a3a`; upstream
+  `origin/fix/windows-test-cfg-v0.5.0`, ahead 12.
+- Worktree at verification: not clean — 33 tracked files modified (Phase
+  A/B/B.1/C/C.1/C.2 cumulative, unstaged) plus one untracked file
+  (`crates/orxnud-protocol/src/cancellation.rs`). Tracked diff hash
+  (`git diff | sha256sum`) `d88a73fa…` before Phase D documentation edits.
+- Toolchain: `rustc 1.98.1`/`cargo 1.98.1` are **not** what this host provides;
+  measured here: `rustc 1.100.0 (Fedora 1.100.0-1.fc45)`,
+  `cargo 1.100.0`, `Linux 7.3.4-300.fc45.x86_64 x86_64`.
+- Schema and version claims from earlier sections were not re-measured in
+  Phase D and are not restated as current-tree facts.
+
+### Commands executed in Phase D (this tree)
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | PASS (exit 0) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS (pre-existing manifest warnings only) |
+| `cargo build --bins` | PASS |
+| `cargo test -p orxnud-protocol` | PASS: 32 passed |
+| `cargo test -p orxnud-store` | PASS: lib 409 passed, 1 ignored; all suites ok |
+| `cargo test -p orxnud-task` | PASS: 17 suites ok (270 passed, 5 ignored) |
+| `cargo test -p orxnuctl --lib` | PASS: 147 passed |
+| `cargo test -p orxnu-tui` | PASS: 114 lib + 47 bin passed |
+| `cargo test -p orxnud-daemon --lib` (cargo layout) | 283 passed, 2 failed — environmental helper-discovery pair |
+| daemon lib binary copied beside helpers (`/tmp`) | PASS: 285 passed, 0 failed |
+| daemon `tasks` binary copied beside helpers | PASS: 39 passed, 0 failed |
+| CLI E2E copied layout | 44 passed, 1 failed (`a_sandbox_refusal_leaves_the_task_cancellable`, inherited; V-122) |
+| `CI=true RUSTFLAGS="-D warnings" ./scripts/ci-gates.sh` | FAIL (exit 1): G5, G8, G9, G11, G12 failed; G1, G2, G2d, G3, G4, G6, G7, G10, G13 (183 self-tests), G14, G15, G16, G17 passed |
+
+Gate failure classification (exact log lines): G5 `wasm32-unknown-unknown is not
+installed`; G8 `cargo-deny is not installed`; G11 `cargo-audit is not installed`;
+G12 `cargo-semver-checks is not installed` (and no release tag exists); G9 fails
+in the coverage-provenance pre-step with `no hostile_helper-* binary in
+target/debug/build/orxnud-capability/<hash>/out` — the established environmental
+binary-layout mechanism. None of these is a code failure reproduced in the
+component suites above, and none is relabelled a pass.
+
+### Documentation produced by Phase D
+
+- ADR-0061 (truthful cancellation outcomes; two-transaction fence) and
+  ADR-0062 (recovery ownership and type-sealed committed-cancellation
+  evidence), appended to `docs/09-decisions.md` following its conventions.
+- V-120 (Phase C.2 AUD-01..04 verified), V-121 (this gate evidence), V-122
+  (inherited E2E failure, FAILED-visible) in `docs/12-verification-register.md`.
+- OD-027..OD-032 (all **PENDING**) in `docs/19-owner-decisions.md`: R-01 guard,
+  R-02 COMMIT-injection evidence, R-03 row-proof acceptance, mandatory-gate
+  definition, inherited E2E disposition, and the `orxnu`→`ornux` / Review
+  Item 4 deferral (no prior record exists in the repository).
+- This section. `docs/README.md` ADR/V-row counts corrected to the measured
+  values (60 primary ADRs through ADR-0062; 122 V rows through V-122).
+
+### Readiness conclusion for this tree
+
+**BLOCKED.** The canonical gate set recorded as MVP CORE in the 2026-12-02
+section above (G1–G11, G13–G17, with G12 as a publishing prerequisite) did not
+pass on this tree: G5/G8/G11/G12 lack their tools in this environment, G9 is
+blocked by the environmental binary layout, no release tag exists for G12, the
+copied-layout CLI E2E suite retains one inherited failure, and OD-027..OD-032
+are unresolved owner decisions. Component suites and the copied-layout daemon
+suites pass, and no new code defect was found by Phase D; but that is not a
+release-readiness verdict for this tree. No tag, release, or publication action
+was taken.
+
+
+## Phase D.1 investigation — 2026-12-09
+
+Documentation-only investigation on the same tree as the Phase D section
+above (branch `fix/windows-test-cfg-v0.5.0`, HEAD `c1abba0…`, 36 tracked
+files modified including Phase D's five documentation files). No source,
+test, manifest, or configuration was changed.
+
+### G9 root cause (verified by experiment)
+
+G9's coverage-provenance pre-step runs the payload test
+`suites::governed_path::v46::the_payload_is_constrained_before_it_executes_work`.
+That test locates its sandbox payload by scanning its own executable
+directory for `hostile_helper-*`
+(`crates/orxnud-capability/src/tests/support/mod.rs` `helper_path`); the
+helper is the test binary of
+`crates/orxnud-platform-sandbox/tests/hostile_helper.rs`. On this host
+(rustc/cargo 1.100.0) the capability lib-test binary cargo executes sits
+alone in `target/debug/build/orxnud-capability/<hash>/out/`, while
+`hostile_helper-*` binaries exist under `target/debug/deps/` and the
+sandbox package's own build-out directory. Experiment (outside the
+repository): the same test binary fails alone with the G9 assert message and
+passes with a `hostile_helper-*` sibling copied beside it, recording real
+kernel cgroup intervention. Classification: **BLOCKED (environmental
+toolchain layout)**, not a code failure. Remediation options for a future
+authorized change: run gates on a toolchain/host whose test binaries land
+in the shared `deps/` directory; teach the test-support scan a
+`deps/`-relative candidate (test-support only); or copy the helper beside
+the test binary in the gate script (test-infrastructure only). None was
+applied in Phase D.1. This is the same root mechanism as the daemon-suite
+copied-layout workaround, but G9's script invokes `cargo test` internally,
+so that workaround does not apply to it.
+
+### Gate classification (proposal, not policy change)
+
+Readiness gates (must pass in a prepared environment for a Linux MVP
+readiness declaration): G1 format, G2 dependency graph, G2d authority
+boundary, G3 platform boundary, G4 unsafe, G5 portable core (wasm), G6
+clippy, G7 workspace members, G8 licences/supply chain, G9 tests, G10 secret
+hygiene, G11 vulnerabilities, G13 boundary-gate self-tests, G14 CI toolchain
+pinning, G15 rustdoc, G16 migration snapshot path, G17 recovery-aware opens.
+Publishing-only: G12 semver (requires a release tag; docs/21 already records
+it as a publishing prerequisite). Platform/hosted-specific CI jobs
+(windows-check, windows-portability, sandbox-integration,
+resource-enforcement, portable-core) are not local readiness gates; per
+OD-025 they belong to the deferred v1.0.0 scope. Formal adoption is OD-030,
+still **PENDING** owner decision.
+
+### V-122 diagnosis (summary; full text in V-122)
+
+Test-only stale expectation. Post-sandbox-refusal state is `running` with
+the approval spent; re-approval is refused by the task-state pre-check
+(`proposal-already-decided`) before the consumed check is reachable —
+consistent with the approved Phase A/B taxonomy and the same test's step 2.
+Fail-closed either way; no security regression indicated. Proposed
+correction (not applied): assert `proposal-already-decided` on this path.
+Disposition: OD-031, PENDING. V-122 remains FAILED until corrected and
+re-verified under separate authorization.
+
+### Residual limitations reassessed
+
+- **R-01 (P3):** `decide()` has no explicit `no_replay` guard; protection is
+  the phase invariant (identical-tuple setters all set `Failed`;
+  `AwaitingReview` only post-clear). No reachable bypass found. Smallest
+  future hardening: add `no_replay` to decide's entry guard. → OD-027.
+- **R-02 (P3):** genuine Tx1 COMMIT error still unexecuted; rusqlite 0.41.1
+  source + read-back classifiers (`commit_error_readback_classifications_are_exact`)
+  are the evidence. A dedicated injection seam would be test-infrastructure
+  work with no production-code change. → OD-028.
+- **R-03 (P3, accepted B.1):** row-based `verify_durable_cancellation`
+  remains crate-mintable; C.2 sealed the evidence path without widening the
+  row path (same callers). → OD-029 (confirmation pending).
+
+### OD-032 reconciliation
+
+The `orxnu` → `ornux` migration and Review Item 4 are recorded in OD-032 as
+**OWNER DECISION CONFIRMED — DEFERRED BEYOND v0.5.0**. Repository evidence is
+consistent: no rename work has begun, names are unchanged, and neither item
+appears in the v0.5.0 MVP scope above. No implementation was started.
+
+### Remaining verification plan (dependency-ordered)
+
+| # | Item | Prerequisite | Exact documented command | Blocks |
+|---|---|---|---|---|
+| 1 | G5 wasm target | install `wasm32-unknown-unknown` (gate message: `rustup target add wasm32-unknown-unknown`) | `./scripts/ci-gates.sh G5` | readiness |
+| 2 | G8 cargo-deny | install pinned tool (ci.yml install-action) | `./scripts/ci-gates.sh G8` | readiness |
+| 3 | G11 cargo-audit | install pinned tool | `./scripts/ci-gates.sh G11` | readiness |
+| 4 | G9 layout | toolchain/host with shared `deps/` layout, or authorized test-support scan fix | `./scripts/ci-gates.sh G9` | readiness |
+| 5 | V-122 correction | owner authorization (OD-031) | copied-layout CLI E2E (expect 45/45) | readiness evidence |
+| 6 | Full canonical run | 1–4 prepared | `CI=true RUSTFLAGS="-D warnings" ./scripts/ci-gates.sh` | readiness |
+| 7 | G12 semver | `cargo-semver-checks` + release tag at publishing | `./scripts/ci-gates.sh G12` | publishing only |
+| 8 | PTY TUI | ignored harness exists | `cargo test -p orxnuctl --test phase1_done_tui_e2e -- --ignored` | readiness evidence (owner may require) |
+| 9 | Mutation | clean/committed tree (`scripts/mutate.sh` refuses dirty trees) | `scripts/mutate.sh` | deferred evidence |
+| 10 | Windows / Tier-1 cross-host | hosted runners / capable host | `.github/workflows/ci.yml` windows jobs; `scripts/run-sandbox-tests.sh --host` | deferred platform (v1.0.0) |
+| 11 | COMMIT injection | seam decision (OD-028) | new fault test (not yet existing) | accepted limitation unless owner requires |
+
+No readiness declaration is made by this section.
+
+
+## Phase D.2 preparation — 2026-12-09
+
+Preparation only: no patch applied, no owner decision resolved, no runtime or
+test source changed. Baseline re-verified identical to the Phase D end-state
+(36 tracked modified, hash `a77da615…` before this section).
+
+### V-122 proposed correction (NOT APPLIED — awaiting owner authorization, OD-031)
+
+Diagnosis re-verified at current line numbers. After the sandbox refusal the
+task is `running` under its lease with the approval spent. Re-approval hits
+the task-state pre-check in `approve_proposal`
+(`crates/orxnud-daemon/src/runtime.rs:5019`: `state != WaitingForUser` →
+Conflict `proposal-already-decided`) before the consumed-approval check
+(`:5102`, reachable only when the task is waiting again). The sibling daemon
+test at `runtime.rs:8661-8726` pins both precedences deliberately:
+already-decided when not waiting, `approval-already-consumed` when waiting
+with a consumed row. The E2E expectation at `crates/orxnuctl/tests/cli_e2e.rs:3640`
+is therefore stale; behavior is fail-closed (steps 2/4/5 of the same test
+pass: re-execute refused, re-claim refused, cancel succeeds with lease
+cleared).
+
+Proposed minimal test-only patch (unified diff; NOT APPLIED):
+
+```diff
+--- a/crates/orxnuctl/tests/cli_e2e.rs
++++ b/crates/orxnuctl/tests/cli_e2e.rs
+@@ -3633,13 +3633,17 @@
+-    // 3. Re-approval is refused because the approval was consumed.
++    // 3. Re-approval is refused by the task-state pre-check: the task is
++    //    running, not waiting-for-user, so the consumed-approval check is
++    //    never reached (precedence pinned by daemon taxonomy test 6a).
+     let reapproved = rpc_call(
+         &root.join("orxnud.sock"),
+         "capability/approve",
+         serde_json::json!({"proposal": proposal_id, "ttl_ms": 60_000}),
+     );
++    assert_eq!(reapproved["error"]["code"], -32041, "{reapproved}");
+     assert_eq!(
+-        reapproved["error"]["data"]["reason"], "approval-already-consumed",
+-        "the approval was already consumed: {reapproved}"
++        reapproved["error"]["data"]["reason"], "proposal-already-decided",
++        "the running task cannot be re-approved: {reapproved}"
+     );
++    let detail = reapproved["error"]["data"]["detail"].as_str().expect("detail");
++    assert!(detail.contains("not waiting-for-user"), "{reapproved}");
+```
+
+The `approval-already-consumed` invariant remains covered where it is
+reachable (waiting task, consumed row) by the daemon taxonomy test; no
+security assertion is removed — the patch strengthens this step by also
+pinning the error code and detail. Post-authorization verification:
+copied-layout single test, then full copied-layout CLI E2E (expected
+45 passed, 0 failed), `cargo test -p orxnuctl --lib`,
+`cargo test -p orxnud-daemon --lib phase_a_refusal_reasons_and_jsonrpc_wire_mapping_are_preserved`
+(already passing pre-patch), `cargo fmt --check`, clippy on the test target.
+
+### Owner decision brief (all remain PENDING except OD-032)
+
+Prepared in full in the Phase D.2 report: OD-008 (numeric exit codes for
+undetermined outcomes; direction already SELECTED in OD-008, numerics
+pending — current binary exits 0 for in-band Unknown per the documented
+binary contract in `crates/orxnuctl/src/main.rs`), OD-027 (R-01 decide
+guard), OD-028 (R-02 COMMIT-injection evidence depth), OD-029 (R-03
+row-proof acceptance carry-forward), OD-030 (readiness vs publishing gate
+split — G12 publishing-only proposed), OD-031 (V-122 disposition: authorize
+the test-only patch above, accept known-red, or revisit taxonomy).
+OD-032 remains CONFIRMED DEFERRED BEYOND v0.5.0. No decision was resolved
+by this phase; V-122 remains FAILED.
+
+
+## Phase D.4 reconciliation — 2026-12-09
+
+Documentation-only reconciliation following the owner-authorized Phase D.3
+correction. No source, test, manifest, or configuration was changed in this
+phase; the V-122 correction itself was applied and verified in Phase D.3.
+
+- **V-122 is now VERIFIED (copied-layout):** the authorized test-only
+  correction in `crates/orxnuctl/tests/cli_e2e.rs` asserts error code
+  `-32041`, reason `proposal-already-decided`, and the not-waiting-for-user
+  detail for re-approval of a running task whose approval was spent. Phase
+  D.3 evidence: corrected individual test 1 passed; complete copied-layout
+  CLI E2E 45 passed, 0 failed; CLI library 147 passed; daemon taxonomy test
+  `phase_a_refusal_reasons_and_jsonrpc_wire_mapping_are_preserved` passed;
+  `cargo fmt --check` and CLI Clippy clean. Native-layout execution remains
+  NOT VERIFIED (`spawn orxnud: Os { code: 2, kind: NotFound }`); the
+  copied-layout pass does not claim native execution.
+- **OD-031 is RESOLVED:** OWNER DECISION CONFIRMED — OPTION A AUTHORIZED;
+  IMPLEMENTED AND VERIFIED (test-only scope; runtime taxonomy unchanged).
+- **V-121 evidence updated, status unchanged:** the CLI E2E sub-evidence is
+  now 45/45 copied-layout, but V-121 remains **NOT VERIFIED / BLOCKED**
+  because G5 (missing wasm32 target), G8 (missing cargo-deny), G9
+  (environmental binary layout), G11 (missing cargo-audit), and G12
+  (missing cargo-semver-checks; publishing prerequisite, no tag) remain
+  unresolved, and OD-030 (gate policy adoption) is still pending.
+- **Other owner decisions unchanged:** OD-008 and OD-027…OD-030 remain
+  PENDING; OD-032 remains CONFIRMED DEFERRED BEYOND v0.5.0.
+- **Overall release readiness remains BLOCKED.** This reconciliation closes
+  the inherited CLI E2E failure only; it does not declare any readiness
+  gate green.
+
+
+## Phase D.7 owner decision reconciliation — 2026-12-09
+
+Documentation-only reconciliation. The project owner explicitly approved all
+five recommended options from Phase D.6; this section records them. No code,
+test, gate, or configuration was changed, and no verification was newly
+executed in this phase.
+
+### A. Owner decisions
+
+- **OD-008 — Option C:** numerical CLI exit-code specification deferred
+  beyond v0.5.0. The previously selected direction (dedicated non-zero code
+  for undetermined outcomes) remains selected and is not reversed; the
+  documented 0/1 contract remains in force for v0.5.0. No exit-code values
+  are decided by this decision.
+- **OD-027 — Option A:** P3 `no_replay` phase-invariant limitation accepted
+  for v0.5.0; explicit guard deferred to a future workflow hardening change.
+- **OD-028 — Option A:** P3 genuine COMMIT-injection evidence limitation
+  accepted for v0.5.0; dedicated seam deferred.
+- **OD-029 — Option A:** Phase B.1 acceptance of the row-based durable
+  cancellation proof constructor carried forward for v0.5.0; narrowing
+  deferred.
+- **OD-030 — Option B:** readiness and publishing gates separated (below).
+
+### B. Gate-policy adoption
+
+Readiness (must pass in a prepared environment): G1–G11 and G13–G17.
+Publishing prerequisite: G12, mandatory before the publishing operation.
+G12 must not force a publishing tag merely to declare pre-publication
+readiness. This formally adopts the split already proposed above; it
+changes no gate definition or script behaviour, and separating G12 does
+not make any other gate pass.
+
+### C. Accepted security limitations
+
+R-01, R-02, and R-03 are accepted v0.5.0 limitations on their original
+technical evidence (Phase D.5/D.6 investigations; V-120). No new security
+hardening was implemented and no test coverage was added by these
+decisions; the limitations remain visible for future milestones
+(explicit `decide()` guard; genuine COMMIT-call injection; constructor
+narrowing).
+
+### D. CLI contract decision
+
+The documented 0/1 CLI contract remains in effect for v0.5.0; numerical
+expansion is deferred beyond v0.5.0 under OD-008 Option C.
+
+### E. Remaining readiness work
+
+G5 (missing wasm32 target), G8 (missing `cargo-deny`), G9 (binary-layout/
+provenance), and G11 (missing `cargo-audit`) remain readiness blockers in
+this environment; the complete canonical readiness set must still pass in
+a prepared environment. G12 is now a publishing prerequisite under the
+adopted policy. OD-031 remains resolved (implemented and verified in
+Phase D.3, recorded in Phase D.4); OD-032 remains confirmed deferred
+beyond v0.5.0.
+
+### F. Overall status
+
+**RELEASE READINESS: BLOCKED**
+
+The policy decisions are complete; the technical readiness gates above
+remain unfinished. Historical Phase D through D.6 evidence above is
+unchanged.
+
+---
+
+## Phase D.23/D.24 reconciliation — 2026-12-10 (superseding status update)
+
+This section supersedes the status statements above **for the current
+cumulative tree only**. Every historical result above (including the
+BLOCKED status at F and the Dec-9 gate/tool state) is retained unchanged
+as the record of its own time.
+
+- **Owner decisions.** OD-008 (numerical CLI exit codes deferred beyond
+  v0.5.0; 0/1 contract stands), OD-027, OD-028, OD-029 (P3 limitations
+  accepted for v0.5.0), OD-030 (readiness gates G1–G11 + G13–G17; G12 a
+  publishing prerequisite), OD-031 (V-122 correction implemented and
+  verified) and OD-032 (deferred beyond v0.5.0) are all RESOLVED in
+  `docs/19-owner-decisions.md`. Statements above that they were pending
+  describe the Dec-9 position, not the current one.
+- **Technical readiness evidence.** In the prepared isolated environment
+  (Rust 1.98.1; Fedora 45, kernel 7.3.4-300.fc45, x86_64, cgroup v2
+  delegated), the adopted gate set G1–G11 + G13–G17 passed in full in
+  Phase D.22: G9 ran **2441 passed, 7 skipped, 0 failed** with coverage
+  provenance verified; G11 reported 7 warning-class findings (not
+  failures) per `deny.toml` policy. The Dec-9 tool-availability blockers
+  (G5/G8/G9/G11) were resolved by that prepared environment, not by
+  changing any gate. This evidence is for the single named host above;
+  other distributions/kernels remain unverified, as §2 already states.
+- **Security work since the snapshot above.** D.19 made the TP7
+  conformance workspace private (exclusive creation + owner restriction
+  through `FilesystemIdentity`, fail-closed); D.21/D.22 made the v46
+  cgroup observation deterministic (observer-confirmed release;
+  workload forge attempts refused by read-only release grant) and
+  validated hostile-helper protocol compatibility before dispatch.
+- **PTY evidence.** The ignored PTY acceptance harness
+  (`phase1_done_tui_e2e`, real PTY 120×40, real daemon + TUI) passed on
+  the current cumulative tree on 2026-12-10 (pre-commit): 1 passed in
+  0.92s. This supersedes reliance on the Dec-02 PTY run for the current
+  tree; automated TUI suites in G9 are separate evidence and were not
+  substituted for it.
+- **G12.** NOT RUN. `cargo-semver-checks` is not installed in the
+  verification environment and no release tag exists; under OD-030 G12
+  is a publishing prerequisite, run at publishing time against a tag
+  baseline. It is not a readiness gate and its absence does not make
+  the technical evidence above incomplete.
+- **Declaration vs publishing.** Technical readiness *evidence* (the
+  gate set above) exists for the current cumulative tree. A release
+  *declaration* still requires the release candidate to be committed
+  under explicit owner authorization and re-verified on that committed
+  tree (Phase D.24 prepared the candidate and stopped at the
+  authorization checkpoint; no staging or commit was performed by the
+  agent). *Publishing* (tag, G12, artifacts, GitHub release) is not
+  authorized by anything in this document and has not occurred. No
+  release is declared or published by this evidence.

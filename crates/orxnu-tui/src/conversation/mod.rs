@@ -411,6 +411,7 @@ impl Conversation {
             cancel_stage: self.session.cancel_stage(),
             cancel_in_doubt: self.session.cancel_in_doubt(),
             cancel_non_cancellable: self.session.cancel_non_cancellable(),
+            cancel_requested_pending: self.session.cancel_requested_pending(),
             no_replay: self.session.no_replay(),
             outstanding: self.session.outstanding().to_vec(),
             outstanding_overflow: self.session.outstanding_overflow(),
@@ -449,6 +450,7 @@ pub struct FrameKey {
     cancel_stage: CancelStage,
     cancel_in_doubt: bool,
     cancel_non_cancellable: bool,
+    cancel_requested_pending: bool,
     no_replay: bool,
     outstanding: Vec<OutstandingWork>,
     outstanding_overflow: usize,
@@ -1066,6 +1068,38 @@ mod tests {
     }
 
     #[test]
+    fn phase_c_partial_cancellation_header_and_hint_never_claim_completion() {
+        let mut conv = Conversation::new();
+        approved_flow(&mut conv, "tui-0000000000000001", "p-pc");
+        let fake = Fake::with_replies(vec![Ok(json!({
+            "task": { "id": "tui-0000000000000001", "state": "waiting-for-user" },
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancellation_outcome": "cancellation-requested",
+            "task_id": "tui-0000000000000001",
+        }))]);
+        orxnuctl::workflow::cancel(&fake, conv.session_mut(), true);
+        let shown = render_text_with_notice(&conv, None, 120, 40);
+        assert!(
+            shown.contains("cancellation requested · not finished"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Cancellation requested · Alt+i inspect"),
+            "{shown}"
+        );
+        assert!(
+            conv.session().cancel_requested_pending(),
+            "partial state must remain visible"
+        );
+        assert_eq!(
+            conv.session().task_id(),
+            Some("tui-0000000000000001"),
+            "task context survives an uncertain cancellation"
+        );
+    }
+
+    #[test]
     fn t2a1_header_labels_and_composer_hints_distinguish_recovery_and_cancel_states() {
         // 1. ExecutionPreparationNeedsRecovery vs ExecutionMayHaveOccurred.
         let mut conv_prep = Conversation::new();
@@ -1124,7 +1158,7 @@ mod tests {
             "{shown_cd}"
         );
         assert!(
-            shown_cd.contains("Cancel outcome unconfirmed · inspect task"),
+            shown_cd.contains("Cancel outcome unconfirmed · Alt+i inspect"),
             "{shown_cd}"
         );
         assert!(!shown_cd.contains("Alt+c cancel twice"), "{shown_cd}");
@@ -1141,7 +1175,7 @@ mod tests {
         );
         let combined = render_text_with_notice(&conv_exec, None, 120, 40);
         assert!(
-            combined.contains("Execution & cancel uncertain · inspect task"),
+            combined.contains("Execution & cancel uncertain · Alt+i inspect"),
             "{combined}"
         );
         assert!(!combined.contains("Type a new request"), "{combined}");

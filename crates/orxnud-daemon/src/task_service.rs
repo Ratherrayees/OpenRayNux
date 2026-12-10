@@ -135,6 +135,8 @@ pub struct TaskService {
     /// Set by [`TaskService::shutdown`]. A shut-down service refuses to claim,
     /// which is what makes "stop accepting work" different from "forget to stop".
     stopped: bool,
+    #[cfg(test)]
+    test_clock_offset_ms: i64,
 }
 
 impl TaskService {
@@ -270,6 +272,8 @@ impl TaskService {
             limits,
             opened,
             stopped: false,
+            #[cfg(test)]
+            test_clock_offset_ms: 0,
         })
     }
 
@@ -468,10 +472,46 @@ mod tests {
     const NOW: i64 = 1_767_225_600_000;
 
     fn db(tag: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("orxnud-task-service-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("mkdir");
+        let d = {
+            let base = std::env::temp_dir()
+                .join(format!("orxnud-task-service-{}-{tag}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         d.join("tasks.db")
     }
 
@@ -672,6 +712,15 @@ pub enum TaskFault {
     Fenced,
     /// The service is shutting down.
     Stopped,
+    /// A typed store refusal carrying an exact machine-readable reason code.
+    Refused {
+        /// Task-domain refusal category.
+        cause: orxnud_task::TaskCause,
+        /// Stable wire reason word (`orxnuctl` vocabulary).
+        reason: &'static str,
+        /// Non-secret human diagnostic detail.
+        detail: String,
+    },
     /// A task-domain failure, with the reason it was one.
     Engine {
         /// Why the domain refused. Typed, and the only thing the daemon classifies with.
@@ -696,6 +745,7 @@ impl TaskFault {
             Self::NotClaimable(_) => "not-claimable",
             Self::Fenced => "fenced",
             Self::Stopped => "stopped",
+            Self::Refused { reason, .. } => reason,
             Self::Engine { cause, .. } => cause.as_str(),
         }
     }
@@ -708,6 +758,7 @@ impl TaskFault {
     pub fn detail(&self) -> Option<&str> {
         match self {
             Self::NotClaimable(r) => Some(r.as_str()),
+            Self::Refused { detail, .. } => Some(detail),
             // The engine's own message, which is the only thing that says *which* storage
             // failure or *which* corrupt row. It never crossed this boundary before, because
             // the variant held a summary that `detail()` never read — and a refusal whose
@@ -718,6 +769,100 @@ impl TaskFault {
     }
 }
 
+fn engine_to_fault(e: orxnud_task::EngineError) -> TaskFault {
+    if let Some(reason) = e.refusal_reason() {
+        TaskFault::Refused {
+            cause: e.cause,
+            reason,
+            detail: e.to_string(),
+        }
+    } else {
+        TaskFault::Engine {
+            cause: e.cause,
+            detail: e.to_string(),
+        }
+    }
+}
+
+/// Phase C.2 AUD-02: typed evidence that a durable cancellation request
+/// committed for one exact task, minted only by this module — the component
+/// that observes the store disposition proving the commit (transaction 1
+/// committed, or a fence read from the durable row in the same call). The
+/// fields and constructor are private to `task_service`; no boolean or
+/// task-id supplied by any other code can construct one. Deliberately not
+/// `Clone`/`Copy`: the single value moves to the one governed revocation
+/// call, so duplication cannot become a second revocation authority.
+#[derive(Debug)]
+pub struct CommittedCancelRequestEvidence {
+    task_id: TaskId,
+}
+
+impl CommittedCancelRequestEvidence {
+    /// Minted only at the points in `cancel_task_outcome` where the store
+    /// result positively establishes the durable commit.
+    fn new(task_id: TaskId) -> Self {
+        Self { task_id }
+    }
+
+    /// The exact task this evidence is bound to.
+    #[must_use]
+    pub fn task_id(&self) -> &TaskId {
+        &self.task_id
+    }
+}
+
+/// A successful cancellation response that remains truthful about how far the
+/// durable operation actually got (see variants). The daemon constructs the
+/// wire outcome from these, never from a function's bare `Ok`.
+#[derive(Debug)]
+pub enum CancellationSuccess {
+    /// Both transactions committed and the fresh snapshot proves `Cancelled`.
+    Completed {
+        /// The authoritative task snapshot.
+        task: TaskRow,
+    },
+    /// Transaction 1 committed; the fresh snapshot does not show `Cancelled`.
+    Requested {
+        /// The authoritative task snapshot, carrying the durable request.
+        task: TaskRow,
+    },
+    /// No fresh snapshot could be read, so no current state is asserted.
+    Unknown {
+        /// Task identity is retained so the caller can inspect it.
+        task_id: TaskId,
+        /// Typed evidence transaction 1's commit is positively known, when
+        /// established; `None` asserts nothing about the commit.
+        evidence: Option<CommittedCancelRequestEvidence>,
+        /// The last state observed before the attempt, explicitly not current.
+        state_before_cancel_attempt: Option<TaskState>,
+    },
+    /// A terminal task was left alone; this call recorded no new request.
+    AlreadyTerminal {
+        /// The authoritative task snapshot.
+        task: TaskRow,
+    },
+}
+
+/// Evidence from a fence already present on the pre-attempt snapshot read in
+/// this same call (durable row evidence, not a new commit by this attempt).
+fn before_fence_evidence(before: &TaskRow) -> Option<CommittedCancelRequestEvidence> {
+    before
+        .cancel_requested_at_ms
+        .is_some()
+        .then(|| CommittedCancelRequestEvidence::new(before.id.clone()))
+}
+
+/// Test-only: make the post-cancellation snapshot read unavailable.
+#[cfg(test)]
+fn cancel_snapshot_unavailable() -> bool {
+    crate::runtime::take_persistence_fault(crate::runtime::PersistenceFault::CancelSnapshotRead)
+}
+
+#[cfg(not(test))]
+fn cancel_snapshot_unavailable() -> bool {
+    false
+}
+
 impl TaskService {
     /// The clock this service uses, in ms since the epoch.
     ///
@@ -725,7 +870,19 @@ impl TaskService {
     /// "now" from two places that disagree.
     #[must_use]
     pub fn clock_now_ms(&self) -> i64 {
-        now_ms()
+        #[cfg(test)]
+        {
+            now_ms().saturating_add(self.test_clock_offset_ms)
+        }
+        #[cfg(not(test))]
+        {
+            now_ms()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_clock_ms(&mut self, delta_ms: i64) {
+        self.test_clock_offset_ms = self.test_clock_offset_ms.saturating_add(delta_ms);
     }
 
     /// Enqueues a task and returns the row as stored.
@@ -1307,46 +1464,46 @@ impl TaskService {
             })
     }
 
-    /// Records an approval for a step, replacing one that expired without being used.
+    /// Atomically persists an approval and decides the pending proposal, or atomically
+    /// replaces an expired, unconsumed approval for an already-approved proposal.
     ///
     /// # Errors
     ///
-    /// [`TaskFault`] if it cannot be written.
-    pub fn record_approval_replacing_expired(
+    /// [`TaskFault`] describing any cancellation, state, binding, or storage failure.
+    pub fn approve_proposal(
         &mut self,
+        expected_proposal: &orxnud_store::task_repo::ExpectedProposalBinding<'_>,
         approval: &orxnud_store::task_repo::ApprovalRow,
         now_ms: i64,
-    ) -> Result<orxnud_store::task_repo::ApprovalOutcome, TaskFault> {
+    ) -> Result<orxnud_store::task_repo::ProposalApprovalOutcome, TaskFault> {
         self.guard_running()?;
         self.engine
-            .record_approval_replacing_expired(approval, now_ms)
-            .map_err(|e| TaskFault::Engine {
-                cause: e.cause,
-                detail: e.to_string(),
-            })
+            .approve_proposal(expected_proposal, approval, now_ms)
+            .map_err(engine_to_fault)
     }
 
-    /// Removes an approval for an attempt.
-    ///
-    /// Used to compensate for a proposal decision that failed after its approval
-    /// was written: the row is removed so the two do not disagree.
+    /// Atomically replaces an unconsumed `filesystem/read-text` approval row during
+    /// daemon restart recovery when the in-memory read authorization was lost.
     ///
     /// # Errors
     ///
-    /// [`TaskFault`] if it cannot be removed.
-    pub fn delete_approval(
+    /// [`TaskFault`] for stopped service, cancellation, conflict, or binding mismatch.
+    pub fn replace_unconsumed_read_approval_for_recovery(
         &mut self,
-        task_id: &orxnud_domain::ids::TaskId,
-        step_no: u32,
-        attempt_no: u32,
-    ) -> Result<bool, TaskFault> {
+        expected_proposal: &orxnud_store::task_repo::ExpectedProposalBinding<'_>,
+        expected_prior: &orxnud_store::task_repo::ExpectedPriorApproval<'_>,
+        replacement: &orxnud_store::task_repo::ApprovalRow,
+        now_ms: i64,
+    ) -> Result<orxnud_store::task_repo::ProposalApprovalOutcome, TaskFault> {
         self.guard_running()?;
         self.engine
-            .delete_approval(task_id, step_no, attempt_no)
-            .map_err(|e| TaskFault::Engine {
-                cause: e.cause,
-                detail: e.to_string(),
-            })
+            .replace_unconsumed_read_approval_for_recovery(
+                expected_proposal,
+                expected_prior,
+                replacement,
+                now_ms,
+            )
+            .map_err(engine_to_fault)
     }
 
     /// Reads a proposal.
@@ -1363,50 +1520,24 @@ impl TaskService {
             })
     }
 
-    /// Records a human decision on a proposal. Does not change the task's state.
+    /// Begins a governed execution: takes the lease and spends the approval atomically,
+    /// enforcing exact binding across task, proposal, approval, digest, expiry, and
+    /// cancellation state.
     ///
     /// # Errors
     ///
-    /// [`TaskFault`] if the proposal is unknown or already decided.
-    pub fn decide_proposal(
-        &mut self,
-        proposal_id: &str,
-        status: &'static str,
-        now_ms: i64,
-    ) -> Result<ProposalRow, TaskFault> {
-        self.guard_running()?;
-        self.engine
-            .decide_proposal(proposal_id, status, now_ms)
-            .map_err(|e| TaskFault::Engine {
-                cause: e.cause,
-                detail: e.to_string(),
-            })
-    }
-
-    /// Takes the fresh execution lease for an approved proposal and resumes the task.
-    ///
-    /// # Errors
-    ///
-    /// [`TaskFault`] if the proposal is not approved, or the task is not waiting.
-    /// Begins a governed execution: takes the lease and spends the approval, atomically.
-    ///
-    /// # Errors
-    ///
-    /// [`TaskFault`] of the repository's cause. Every one of them is a refusal, and
-    /// every one of them leaves the task exactly as it was.
+    /// [`TaskFault`] of the repository's cause. Every refusal leaves the task and approval
+    /// unchanged.
     pub fn begin_execution_spending_approval(
         &mut self,
-        proposal_id: &str,
+        expected: &orxnud_store::task_repo::ExpectedExecutionApproval<'_>,
         worker: &str,
         now_ms: i64,
     ) -> Result<orxnud_store::task_repo::ExecutionClaim, TaskFault> {
         self.guard_running()?;
         self.engine
-            .begin_execution_spending_approval(proposal_id, worker, now_ms)
-            .map_err(|e| TaskFault::Engine {
-                cause: e.cause,
-                detail: e.to_string(),
-            })
+            .begin_execution_spending_approval(expected, worker, now_ms)
+            .map_err(engine_to_fault)
     }
 
     /// Cancels a task through the engine's existing cancellation.
@@ -1443,6 +1574,117 @@ impl TaskService {
                 detail: e.to_string(),
             })?
             .ok_or(TaskFault::NotFound)
+    }
+
+    /// Cancels a task and reports which durable boundary was reached.
+    ///
+    /// Unlike [`Self::cancel_task`], a failure of the *second* transaction is not
+    /// collapsed into an error: transaction 1 has already committed the durable
+    /// request and that fact must survive in the response. A pre-transaction
+    /// refusal still returns `Err` with its original classification, so no
+    /// authorization or effect fence is weakened.
+    pub fn cancel_task_outcome(
+        &mut self,
+        id: &TaskId,
+        now_ms: i64,
+    ) -> Result<CancellationSuccess, TaskFault> {
+        self.guard_running()?;
+        let before = self
+            .engine
+            .task(id)
+            .map_err(engine_to_fault)?
+            .ok_or(TaskFault::NotFound)?;
+        let state_before_cancel_attempt = Some(before.state);
+
+        use orxnud_store::task_repo::{CancellationDisposition, CancellationFailure};
+        match self.engine.cancel_task_detailed(id, now_ms) {
+            Ok(CancellationDisposition::Completed) => {
+                if cancel_snapshot_unavailable() {
+                    return Ok(CancellationSuccess::Unknown {
+                        task_id: id.clone(),
+                        evidence: Some(CommittedCancelRequestEvidence::new(id.clone())),
+                        state_before_cancel_attempt,
+                    });
+                }
+                // Phase C.1 F-01: a Completed disposition is believed only
+                // when the fresh snapshot proves it. A snapshot that does not
+                // show `Cancelled` is never relabelled completed: a fenced
+                // non-cancelled snapshot downgrades to Requested, anything
+                // else is Unknown with the committed request preserved.
+                match self.engine.task(id) {
+                    Ok(Some(task)) if task.id == *id && task.state == TaskState::Cancelled => {
+                        Ok(CancellationSuccess::Completed { task })
+                    }
+                    Ok(Some(task)) if task.id == *id && task.cancel_requested_at_ms.is_some() => {
+                        Ok(CancellationSuccess::Requested { task })
+                    }
+                    _ => Ok(CancellationSuccess::Unknown {
+                        task_id: id.clone(),
+                        evidence: Some(CommittedCancelRequestEvidence::new(id.clone())),
+                        state_before_cancel_attempt,
+                    }),
+                }
+            }
+            Ok(CancellationDisposition::AlreadyTerminal) => {
+                if cancel_snapshot_unavailable() {
+                    return Ok(CancellationSuccess::Unknown {
+                        task_id: id.clone(),
+                        evidence: before_fence_evidence(&before),
+                        state_before_cancel_attempt,
+                    });
+                }
+                match self.engine.task(id) {
+                    Ok(Some(task)) if task.id == *id => {
+                        Ok(CancellationSuccess::AlreadyTerminal { task })
+                    }
+                    _ => Ok(CancellationSuccess::Unknown {
+                        task_id: id.clone(),
+                        evidence: before_fence_evidence(&before),
+                        state_before_cancel_attempt,
+                    }),
+                }
+            }
+            Ok(CancellationDisposition::RequestRecorded)
+            | Err(CancellationFailure::FinalizationFailed(_)) => {
+                // Transaction 1 committed. A follow-up failure does not undo that.
+                if cancel_snapshot_unavailable() {
+                    return Ok(CancellationSuccess::Unknown {
+                        task_id: id.clone(),
+                        evidence: Some(CommittedCancelRequestEvidence::new(id.clone())),
+                        state_before_cancel_attempt,
+                    });
+                }
+                // Phase C.1 F-01: the snapshot, not the disposition, decides.
+                // A snapshot that converged to `Cancelled` (e.g. recovery or a
+                // concurrent writer) is Completed; a fenced non-cancelled
+                // snapshot is Requested; anything else is Unknown — the
+                // committed request stays known-committed, never refused.
+                match self.engine.task(id) {
+                    Ok(Some(task)) if task.id == *id && task.state == TaskState::Cancelled => {
+                        Ok(CancellationSuccess::Completed { task })
+                    }
+                    Ok(Some(task)) if task.id == *id && task.cancel_requested_at_ms.is_some() => {
+                        Ok(CancellationSuccess::Requested { task })
+                    }
+                    _ => Ok(CancellationSuccess::Unknown {
+                        task_id: id.clone(),
+                        evidence: Some(CommittedCancelRequestEvidence::new(id.clone())),
+                        state_before_cancel_attempt,
+                    }),
+                }
+            }
+            Err(CancellationFailure::CommitUncertain(_)) => {
+                // Phase C.1 F-08: neither commit nor rollback was established
+                // for Tx1. Report Unknown; the only committed-request evidence
+                // available is a fence observed before this attempt.
+                Ok(CancellationSuccess::Unknown {
+                    task_id: id.clone(),
+                    evidence: before_fence_evidence(&before),
+                    state_before_cancel_attempt,
+                })
+            }
+            Err(CancellationFailure::Refused(e)) => Err(engine_to_fault(EngineError::from(e))),
+        }
     }
 
     fn guard_running(&self) -> Result<(), TaskFault> {

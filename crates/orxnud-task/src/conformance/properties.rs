@@ -758,7 +758,11 @@ pub type EngineFactory = Box<dyn Fn() -> Box<dyn TaskEngine>>;
 /// TP-7 and TP-8/TP-9 delegate to their own modules: TP-7 needs a child process
 /// to kill, and TP-8/TP-9 are arithmetic over time rather than over a queue.
 #[must_use]
-pub fn run_all(factory: EngineFactory, seed: u64) -> crate::conformance::report::ConformanceReport {
+pub fn run_all(
+    factory: EngineFactory,
+    seed: u64,
+    identity: &dyn orxnud_domain::platform::FilesystemIdentity,
+) -> crate::conformance::report::ConformanceReport {
     type Outcome = crate::conformance::report::PropertyOutcome;
     let mut results: BTreeMap<&'static str, Outcome> = BTreeMap::new();
 
@@ -796,7 +800,7 @@ pub fn run_all(factory: EngineFactory, seed: u64) -> crate::conformance::report:
     results.insert(
         "TP-7",
         isolate(&factory, |e, c| {
-            crate::conformance::power_loss::tp7_power_loss_cannot_corrupt(e, c, seed)
+            crate::conformance::power_loss::tp7_power_loss_cannot_corrupt(e, c, seed, identity)
         }),
     );
     results.insert(

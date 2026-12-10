@@ -113,11 +113,48 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_held_lock_blocks_a_second_acquirer_in_the_same_process() {
-        let root = std::env::temp_dir().join(format!(
-            "orxnud-instance-lock-{}-same-process",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("root");
+        let root = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-instance-lock-{}-same-process",
+                std::process::id()
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let first = InstanceOwnership::acquire(&root).expect("first owner");
         assert!(first.path().ends_with("daemon.lock"));
         assert!(matches!(
@@ -137,9 +174,46 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canonical_root_aliases_derive_one_lock_path() {
-        let base =
-            std::env::temp_dir().join(format!("orxnud-instance-lock-alias-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = {
+            let base = std::env::temp_dir()
+                .join(format!("orxnud-instance-lock-alias-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let real = base.join("real");
         std::fs::create_dir_all(&real).expect("real root");
         let alias = base.join("alias");
@@ -157,11 +231,48 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlink_lock_target_is_refused() {
-        let root = std::env::temp_dir().join(format!(
-            "orxnud-instance-lock-{}-symlink",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("root");
+        let root = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-instance-lock-{}-symlink",
+                std::process::id()
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let target = root.join("elsewhere.lock");
         std::fs::write(&target, b"").expect("target");
         let link = root.join("daemon.lock");
@@ -194,11 +305,48 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cross_process_ownership_is_exclusive_and_released_on_exit() {
-        let root = std::env::temp_dir().join(format!(
-            "orxnud-instance-lock-{}-cross-process",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("root");
+        let root = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-instance-lock-{}-cross-process",
+                std::process::id()
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let exe = std::env::current_exe().expect("current exe");
         let mut child = std::process::Command::new(exe)
             .arg("--exact")

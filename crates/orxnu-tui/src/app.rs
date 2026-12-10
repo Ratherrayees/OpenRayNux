@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use orxnuctl::CancellationOutcome;
 use orxnuctl::approval::{
     self, ApprovalFailure, ApprovalFailureOrigin, ApprovalStage, ApprovalStart, PreviewRequests,
     Review,
@@ -583,13 +584,13 @@ impl<R: Rpc> App<R> {
                     let partial = state.map_or_else(
                         || {
                             "task/create: unexpected reply; creation unconfirmed and may \
-                            already exist; press r to inspect."
+                            already exist; Alt+i."
                                 .to_owned()
                         },
                         |state| {
                             format!(
                                 "task/create: unexpected reply (state: {state}); \
-                                 unconfirmed; may already exist; press r."
+                                 unconfirmed; may already exist; Alt+i."
                             )
                         },
                     );
@@ -607,13 +608,13 @@ impl<R: Rpc> App<R> {
                     RefreshOutcome::StatusFailed => {
                         self.notice = Some(Notice::error(format!(
                             "Task {returned_id} was created successfully (state: {state}); \
-                             status refresh failed; may be stale; press r."
+                             status refresh failed; may be stale; Alt+i."
                         )));
                     }
                     RefreshOutcome::TaskListFailed => {
                         self.notice = Some(Notice::error(format!(
                             "Task {returned_id} was created successfully (state: {state}); \
-                             list refresh failed; may be stale; press r."
+                             list refresh failed; may be stale; Alt+i."
                         )));
                     }
                 }
@@ -1182,10 +1183,10 @@ impl<R: Rpc> App<R> {
                     let partial = match state {
                         Some(state) => format!(
                             "Unexpected reply (state: {state}); unconfirmed; may be completed; \
-                             reclaim; press r to inspect."
+                             reclaim; Alt+i."
                         ),
                         None => "Unexpected reply; unconfirmed; may be completed; reclaim; \
-                                 press r to inspect."
+                                 Alt+i."
                             .to_owned(),
                     };
                     self.claim = None;
@@ -1203,13 +1204,13 @@ impl<R: Rpc> App<R> {
                     RefreshOutcome::StatusFailed => {
                         self.notice = Some(Notice::error(format!(
                             "Task {returned_id} marked completed; effect not verified; \
-                             status refresh failed; may be stale; press r."
+                             status refresh failed; may be stale; Alt+i."
                         )));
                     }
                     RefreshOutcome::TaskListFailed => {
                         self.notice = Some(Notice::error(format!(
                             "Task {returned_id} marked completed; effect not verified; \
-                             list refresh failed; may be stale; press r."
+                             list refresh failed; may be stale; Alt+i."
                         )));
                     }
                 }
@@ -1242,40 +1243,140 @@ impl<R: Rpc> App<R> {
                     .and_then(Value::as_str)
                     .filter(|value| KNOWN_TASK_STATES.contains(value));
                 let cancelled = reply.get("cancelled").and_then(Value::as_bool);
-                let valid = match (returned_id, state, cancelled) {
-                    (Some(returned_id), Some(state), Some(cancelled))
-                        if returned_id == id && cancelled == (state == "cancelled") =>
-                    {
-                        Some((returned_id.to_owned(), state, cancelled))
+                // Phase C.1 F-06/F-10: legacy means the outcome field is
+                // genuinely absent. A present-but-unrecognized word is
+                // uncertainty, never a legacy downgrade. Legacy snapshots
+                // classify by state + durable fence, not the bare boolean.
+                let outcome_field = reply.get("cancellation_outcome");
+                let typed: Option<CancellationOutcome> =
+                    outcome_field.and_then(|v| serde_json::from_value(v.clone()).ok());
+                let legacy = outcome_field.is_none();
+                let malformed_outcome = outcome_field.is_some() && typed.is_none();
+                let fenced = task
+                    .is_some_and(|t| !t.get("cancel_requested_at_ms").is_none_or(Value::is_null))
+                    || reply.get("cancel_requested").and_then(Value::as_bool) == Some(true);
+                let reply_task_id = reply.get("task_id").and_then(Value::as_str);
+                let wrong_task =
+                    returned_id.is_some_and(|r| r != id) || reply_task_id.is_some_and(|r| r != id);
+
+                // A typed outcome that contradicts its own snapshot is uncertainty,
+                // never a completion. The same is true of a legacy reply that fails
+                // the id/state/cancelled consistency check.
+                let classified = if malformed_outcome || wrong_task {
+                    None
+                } else {
+                    match typed {
+                        Some(CancellationOutcome::Unknown) => None,
+                        Some(CancellationOutcome::Requested) => {
+                            match (returned_id, state, cancelled) {
+                                (Some(returned), Some(state), Some(false))
+                                    if returned == id && state != "cancelled" && fenced =>
+                                {
+                                    Some(CancellationOutcome::Requested)
+                                }
+                                _ => None,
+                            }
+                        }
+                        Some(CancellationOutcome::Refused) => match returned_id {
+                            Some(returned) if returned == id => Some(CancellationOutcome::Refused),
+                            _ => None,
+                        },
+                        Some(CancellationOutcome::Completed) => {
+                            match (returned_id, state, cancelled) {
+                                (Some(returned), Some("cancelled"), Some(true))
+                                    if returned == id =>
+                                {
+                                    Some(CancellationOutcome::Completed)
+                                }
+                                _ => None,
+                            }
+                        }
+                        None => match (returned_id, state, cancelled) {
+                            (Some(returned), Some("cancelled"), Some(true)) if returned == id => {
+                                Some(CancellationOutcome::Completed)
+                            }
+                            (Some(returned), Some(state), Some(false))
+                                if returned == id
+                                    && fenced
+                                    && !matches!(
+                                        state,
+                                        "paused"
+                                            | "completed"
+                                            | "failed"
+                                            | "dead-lettered"
+                                            | "needs-verification"
+                                    ) =>
+                            {
+                                Some(CancellationOutcome::Requested)
+                            }
+                            (Some(returned), Some(state), Some(false))
+                                if returned == id
+                                    && matches!(
+                                        state,
+                                        "paused"
+                                            | "completed"
+                                            | "failed"
+                                            | "dead-lettered"
+                                            | "needs-verification"
+                                    ) =>
+                            {
+                                Some(CancellationOutcome::Refused)
+                            }
+                            _ => None,
+                        },
                     }
-                    _ => None,
                 };
-                let Some((returned_id, state, cancelled)) = valid else {
-                    let partial = state.map_or_else(
-                        || {
-                            "Outcome unconfirmed; cancellation may have succeeded; \
-                             press r to inspect."
-                                .to_owned()
-                        },
-                        |state| {
-                            format!(
-                                "Outcome unconfirmed (state: {state}); cancellation may \
-                                 have succeeded; press r."
-                            )
-                        },
-                    );
-                    self.claim = None;
-                    self.notice = Some(Notice::error(partial));
+
+                self.claim = None;
+                let Some(kind) = classified else {
+                    if legacy {
+                        // Older daemons gave only a snapshot; reproduce the legacy
+                        // wording so their answer is not silently reinterpreted.
+                        let partial = state.map_or_else(
+                            || {
+                                "Outcome unconfirmed; cancellation may have succeeded; \
+                                 Alt+i."
+                                    .to_owned()
+                            },
+                            |state| {
+                                format!(
+                                    "Outcome unconfirmed (state: {state}); cancellation may \
+                                     have succeeded; Alt+i."
+                                )
+                            },
+                        );
+                        self.notice = Some(Notice::error(partial));
+                    } else {
+                        let known_id = reply.get("task_id").and_then(Value::as_str).unwrap_or(&id);
+                        let shown = display_task_id(known_id);
+                        self.notice = Some(Notice::error(format!(
+                            "{shown}: cancellation outcome unconfirmed; may have succeeded; Alt+i. Nothing was retried."
+                        )));
+                    }
                     return;
                 };
-                self.claim = None;
-                let shown_id = display_task_id(&returned_id);
-                let outcome = if cancelled {
-                    format!(
+
+                let shown_id = display_task_id(returned_id.unwrap_or(&id));
+                let detail = reply.get("detail").and_then(Value::as_str);
+                let outcome = match kind {
+                    CancellationOutcome::Completed => format!(
                         "{shown_id} cancelled; in-flight work may continue; effects not reversed"
-                    )
-                } else {
-                    format!("{shown_id} unchanged; state {state}; no cancellation")
+                    ),
+                    CancellationOutcome::Requested => format!(
+                        "{shown_id} cancellation requested but not finished (state: {}); Alt+i inspects",
+                        state.unwrap_or("unknown")
+                    ),
+                    CancellationOutcome::Refused if legacy => format!(
+                        "{shown_id} unchanged; state {}; no cancellation",
+                        state.unwrap_or("unknown")
+                    ),
+                    CancellationOutcome::Refused => format!(
+                        "{shown_id} not cancelled ({}); no cancellation was requested",
+                        detail.unwrap_or_else(|| state.unwrap_or("daemon refusal"))
+                    ),
+                    CancellationOutcome::Unknown => {
+                        format!("{shown_id}: cancellation outcome unconfirmed; Alt+i inspects")
+                    }
                 };
                 match self.refresh_outcome() {
                     RefreshOutcome::Refreshed => {
@@ -1622,6 +1723,88 @@ mod tests {
             },
             "cancelled": cancelled
         })
+    }
+
+    fn typed_cancel_reply(outcome: &str, cancelled: Option<bool>, state: Option<&str>) -> Value {
+        let mut reply = cancelled_reply(cancelled.unwrap_or(false), state.unwrap_or("unknown"));
+        reply["cancellation_outcome"] = json!(outcome);
+        reply["task_id"] = json!("t1");
+        if let Some(value) = cancelled {
+            reply["cancelled"] = json!(value);
+        } else {
+            reply.as_object_mut().expect("object").remove("cancelled");
+        }
+        reply
+    }
+
+    #[test]
+    fn phase_c_partial_cancellation_is_not_shown_as_completed() {
+        let mut app = app_with_claim(vec![
+            Ok(typed_cancel_reply(
+                "cancellation-requested",
+                Some(false),
+                Some("waiting-for-user"),
+            )),
+            Ok(json!({"status": "running"})),
+            Ok(json!({"tasks": [{"id": "t1", "state": "waiting-for-user"}]})),
+        ]);
+        app.cancel_selected();
+        let notice = &app.notice.as_ref().expect("notice").text;
+        assert!(notice.contains("cancellation requested"), "{notice}");
+        assert!(notice.contains("not finished"), "{notice}");
+        assert!(notice.contains("waiting-for-user"), "{notice}");
+        assert!(!notice.starts_with("t1 cancelled"), "{notice}");
+    }
+
+    #[test]
+    fn phase_c_unknown_outcome_keeps_uncertainty_and_task_context() {
+        let unknown = json!({
+            "task_id": "t1",
+            "cancellation_outcome": "cancellation-outcome-unknown",
+            "cancel_request_known_committed": true,
+            "cancel_requested": true,
+        });
+        let mut app = app_with_claim(vec![Ok(unknown)]);
+        app.cancel_selected();
+        let notice = &app.notice.as_ref().expect("notice").text;
+        assert!(notice.contains("unconfirmed"), "{notice}");
+        assert!(notice.contains("t1"), "{notice}");
+        assert!(!notice.contains("cancelled; in-flight"), "{notice}");
+    }
+
+    #[test]
+    fn phase_c_refused_outcome_is_not_reported_as_a_cancellation() {
+        let mut reply = typed_cancel_reply("cancellation-refused", Some(false), Some("completed"));
+        reply["detail"] = json!("already terminal");
+        let mut app = app_with_claim(vec![
+            Ok(reply),
+            Ok(json!({"status": "running"})),
+            Ok(json!({"tasks": [{"id": "t1", "state": "completed"}]})),
+        ]);
+        app.cancel_selected();
+        let notice = &app.notice.as_ref().expect("notice").text;
+        assert!(notice.contains("not cancelled"), "{notice}");
+        assert!(notice.contains("already terminal"), "{notice}");
+        assert!(!notice.starts_with("t1 cancelled"), "{notice}");
+    }
+
+    #[test]
+    fn phase_c_completed_outcome_is_rendered_as_completed() {
+        let mut app = app_with_claim(vec![
+            Ok(typed_cancel_reply(
+                "cancellation-completed",
+                Some(true),
+                Some("cancelled"),
+            )),
+            Ok(json!({"status": "running"})),
+            Ok(json!({"tasks": [{"id": "t1", "state": "cancelled"}]})),
+        ]);
+        app.cancel_selected();
+        let notice = &app.notice.as_ref().expect("notice").text;
+        assert!(
+            notice.contains("cancelled; in-flight work may continue"),
+            "{notice}"
+        );
     }
 
     fn completed_reply(id: &str, state: &str) -> Value {
@@ -2562,7 +2745,7 @@ mod tests {
             assert!(app.notice.as_ref().expect("notice").is_error, "{notice}");
             assert!(notice.contains("unconfirmed"), "{notice}");
             assert!(notice.contains("may already exist"), "{notice}");
-            assert!(notice.contains("press r"), "{notice}");
+            assert!(notice.contains("Alt+i"), "{notice}");
             assert!(notice.chars().count() <= 96, "footer bound: {notice}");
             assert!(!notice.contains("created successfully"), "{notice}");
             if let Some(state) = partial_state {
@@ -2588,7 +2771,7 @@ mod tests {
         assert!(notice.contains("pending"), "{notice}");
         assert!(notice.contains("status refresh failed"), "{notice}");
         assert!(notice.contains("may be stale"), "{notice}");
-        assert!(notice.contains("press r"), "{notice}");
+        assert!(notice.contains("Alt+i"), "{notice}");
         assert!(notice.chars().count() <= 96, "footer bound: {notice}");
         assert!(!notice.contains("task list refreshed"), "{notice}");
         assert_eq!(app.methods(), vec!["task/create", "daemon/status"]);
@@ -2607,7 +2790,7 @@ mod tests {
         assert!(notice.contains("pending"), "{notice}");
         assert!(notice.contains("list refresh failed"), "{notice}");
         assert!(notice.contains("may be stale"), "{notice}");
-        assert!(notice.contains("press r"), "{notice}");
+        assert!(notice.contains("Alt+i"), "{notice}");
         assert!(notice.chars().count() <= 96, "footer bound: {notice}");
         assert!(!notice.contains("task list refreshed"), "{notice}");
         assert_eq!(
@@ -2797,7 +2980,7 @@ mod tests {
             assert!(notice.contains("unconfirmed"), "{notice}");
             assert!(notice.contains("may be completed"), "{notice}");
             assert!(notice.contains("reclaim"), "{notice}");
-            assert!(notice.contains("press r to inspect"), "{notice}");
+            assert!(notice.contains("Alt+i"), "{notice}");
             assert!(!notice.contains("marked completed"), "{notice}");
             assert!(notice.chars().count() <= 96, "footer bound: {notice}");
             if let Some(state) = partial_state {
@@ -2829,7 +3012,7 @@ mod tests {
         assert!(notice.contains("effect not verified"), "{notice}");
         assert!(notice.contains("status refresh failed"), "{notice}");
         assert!(notice.contains("may be stale"), "{notice}");
-        assert!(notice.contains("press r"), "{notice}");
+        assert!(notice.contains("Alt+i"), "{notice}");
         assert!(!notice.contains("task list refreshed"), "{notice}");
         assert!(notice.chars().count() <= 96, "footer bound: {notice}");
         assert_eq!(
@@ -2852,7 +3035,7 @@ mod tests {
         assert!(notice.contains("marked completed"), "{notice}");
         assert!(notice.contains("list refresh failed"), "{notice}");
         assert!(notice.contains("may be stale"), "{notice}");
-        assert!(notice.contains("press r"), "{notice}");
+        assert!(notice.contains("Alt+i"), "{notice}");
         assert!(!notice.contains("task list refreshed"), "{notice}");
         assert!(notice.chars().count() <= 96, "footer bound: {notice}");
         assert_eq!(
@@ -3096,7 +3279,7 @@ mod tests {
             let notice = &app.notice.as_ref().expect("notice").text;
             assert!(notice.contains("unconfirmed"), "{notice}");
             assert!(notice.contains("may have succeeded"), "{notice}");
-            assert!(notice.contains("press r"), "{notice}");
+            assert!(notice.contains("Alt+i"), "{notice}");
             assert!(
                 !notice.contains("cancelled; in-flight work may continue"),
                 "{notice}"

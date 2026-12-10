@@ -695,8 +695,29 @@ fn r1_payload_sentinel_is_absent_from_every_readable_proc_surface() {
     let sentinel = "R1-PAYLOAD-SENTINEL-7d2e91b4".to_owned();
     let opts = proc_mount_options();
 
-    let workspace = std::path::PathBuf::from("/tmp/orxnud-s17-proc");
-    std::fs::create_dir_all(&workspace).expect("workspace");
+    let workspace = {
+        let base = std::env::temp_dir().join(format!("orxnud-s17-proc-{}", std::process::id()));
+        let mut created = None;
+        for attempt in 0..64u32 {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+            };
+            if candidate.symlink_metadata().is_ok() {
+                continue;
+            }
+            match orxnud_platform_fs::create_private_dir(&candidate) {
+                Ok(_) => {
+                    created = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+            }
+        }
+        created.expect("could not create a unique private temp dir")
+    };
 
     let mut bundles: std::collections::BTreeMap<
         CapabilityId,

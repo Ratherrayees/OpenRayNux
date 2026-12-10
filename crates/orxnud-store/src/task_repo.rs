@@ -253,6 +253,27 @@ pub enum TaskRepoError {
         /// The proposal that already holds the identity.
         existing_id: String,
     },
+
+    /// The task already has a pending or completed cancellation request.
+    #[error("task {id} has a pending cancellation request")]
+    TaskCancelled {
+        /// The cancelled task.
+        id: String,
+    },
+
+    /// An approval or execution spending check did not match the exact binding,
+    /// identity, validity window, or unconsumed invariant required by the store.
+    #[error("proposal {proposal_id} on task {id} failed binding check ({reason}): {detail}")]
+    ApprovalBindingMismatch {
+        /// The task.
+        id: String,
+        /// The proposal identifier.
+        proposal_id: String,
+        /// Stable machine-readable wire reason (`orxnuctl` vocabulary).
+        reason: &'static str,
+        /// Non-secret diagnostic detail.
+        detail: String,
+    },
 }
 
 /// A composition field that was handed a value its task cannot hold.
@@ -465,6 +486,7 @@ impl NewTask {
 /// A value rather than an error because the caller has to report *which* of three things
 /// happened, and each one asks the client to do something different: recorded means execute,
 /// replaced-expired means execute, and a refusal means stop.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalOutcome {
     /// There was no prior approval for this attempt; this one is now the only one.
@@ -479,6 +501,7 @@ pub enum ApprovalOutcome {
 }
 
 /// Why an approval may not be replaced.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalRefusal {
     /// An approval exists for this attempt and has not expired.
@@ -497,6 +520,7 @@ pub enum ApprovalRefusal {
     },
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ApprovalRefusal {
     /// A stable wire spelling, so a peer branches on data rather than on prose.
     #[must_use]
@@ -505,6 +529,218 @@ impl ApprovalRefusal {
             Self::AlreadyValid { .. } => "approval-already-valid",
             Self::AlreadyConsumed { .. } => "approval-already-consumed",
         }
+    }
+}
+
+/// Result of [`TaskRepository::approve_proposal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalApprovalOutcome {
+    /// First approval for this `(task_id, step_no, attempt_no)`; the proposal transitioned
+    /// from `pending` to `approved` in the same transaction.
+    Recorded {
+        /// Updated proposal row read back inside the committing transaction.
+        proposal: ProposalRow,
+    },
+    /// Replaced an expired, unconsumed prior approval row bound to this already-approved
+    /// proposal in the same transaction.
+    ReplacedExpired {
+        /// Proposal row read back inside the committing transaction.
+        proposal: ProposalRow,
+    },
+    /// Replaced an unconsumed `filesystem/read-text` approval row during daemon
+    /// restart recovery (when the process-local read authorization registry was lost).
+    ReplacedForReadRecovery {
+        /// Proposal row read back inside the committing transaction.
+        proposal: ProposalRow,
+    },
+    /// Deterministic refusal without state mutation.
+    Refused(ProposalApprovalRefusal),
+}
+
+/// Why [`TaskRepository::approve_proposal`] refused without persisting anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProposalApprovalRefusal {
+    /// An unexpired, unconsumed approval already exists for this attempt.
+    AlreadyValid {
+        /// Expiry timestamp of the live approval.
+        expires_at_ms: i64,
+    },
+    /// An approval row for this attempt has genuinely been consumed.
+    AlreadyConsumed {
+        /// Consumption timestamp read from `task_approvals.consumed_at_ms`.
+        consumed_at_ms: i64,
+    },
+    /// The proposal's logical step has already concluded (`steps_completed >= step_no`).
+    StepAlreadyConcluded {
+        /// Logical step number on the proposal.
+        step_no: u32,
+        /// Completed steps recorded on the task row.
+        steps_completed: u32,
+    },
+    /// The proposal had already been decided in a state that cannot accept approval.
+    ProposalAlreadyDecided {
+        /// Current proposal status stored in `task_proposals`.
+        status: String,
+    },
+    /// The proposal is marked `approved`, yet no prior approval row exists for this attempt.
+    ApprovalNotFound,
+    /// A prior approval row exists but has `proposal_id = NULL` or is bound to a different
+    /// proposal.
+    ApprovalProposalMismatch {
+        /// Stored `proposal_id` on the existing row (`None` for legacy `NULL`).
+        found_proposal_id: Option<String>,
+        /// Proposal identifier that the caller tried to approve.
+        expected_proposal_id: String,
+    },
+    /// A prior approval row exists but its action tuple disagrees with the proposal.
+    ApprovalActionMismatch {
+        /// Diagnostic reason for the refusal.
+        detail: String,
+    },
+    /// A prior approval row exists for an attempt whose proposal is still `pending`, or an
+    /// expired replacement failed preconditions atomically.
+    IneligibleReplacement {
+        /// Diagnostic reason for the refusal.
+        detail: String,
+    },
+}
+
+/// Expected proposal tuple checked inside [`TaskRepository::approve_proposal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedProposalBinding<'a> {
+    /// Proposal identifier being approved.
+    pub proposal_id: &'a str,
+    /// Owning task identifier.
+    pub task_id: &'a TaskId,
+    /// Logical step number (1-based).
+    pub step_no: u32,
+    /// Attempt number (1-based).
+    pub attempt_no: u32,
+    /// Capability identifier.
+    pub capability: &'a str,
+    /// Optional canonical target string (`None` must match SQL `NULL`).
+    pub target: Option<&'a str>,
+    /// Canonical parameter JSON string.
+    pub params: &'a str,
+    /// Serialized proposer identity JSON.
+    pub proposer_json: &'a str,
+    /// Optional authority root (`None` must match SQL `NULL`).
+    pub authority_root: Option<&'a str>,
+}
+
+/// Expected prior unconsumed approval tuple verified atomically during
+/// [`TaskRepository::replace_unconsumed_read_approval_for_recovery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedPriorApproval<'a> {
+    /// Hex-encoded digest of the unconsumed prior approval observed missing from memory.
+    pub digest_hex: &'a str,
+    /// Issue timestamp recorded on the prior approval row.
+    pub issued_at_ms: i64,
+    /// Expiry timestamp recorded on the prior approval row.
+    pub expires_at_ms: i64,
+}
+
+/// Expected `task_proposals` columns checked atomically by
+/// [`TaskRepository::begin_execution_spending_approval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedExecutionProposal<'a> {
+    /// Proposal identifier.
+    pub proposal_id: &'a str,
+    /// Owning task identifier.
+    pub task_id: &'a TaskId,
+    /// Logical step number (1-based).
+    pub step_no: u32,
+    /// Attempt number (1-based).
+    pub attempt_no: u32,
+    /// Capability identifier.
+    pub capability: &'a str,
+    /// Optional canonical target string (`None` must match SQL `NULL`).
+    pub target: Option<&'a str>,
+    /// Canonical parameter JSON string.
+    pub params: &'a str,
+    /// Serialized proposer identity JSON.
+    pub proposer_json: &'a str,
+    /// Optional authority root (`None` must match SQL `NULL`).
+    pub authority_root: Option<&'a str>,
+}
+
+/// Expected `task_approvals` columns checked atomically by
+/// [`TaskRepository::begin_execution_spending_approval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedApprovalBinding<'a> {
+    /// Owning task identifier.
+    pub task_id: &'a TaskId,
+    /// Logical step number (1-based).
+    pub step_no: u32,
+    /// Attempt number (1-based).
+    pub attempt_no: u32,
+    /// Exact non-null proposal identifier bound on the approval row.
+    pub proposal_id: &'a str,
+    /// Capability identifier.
+    pub capability: &'a str,
+    /// Optional canonical target string (`None` must match SQL `NULL`).
+    pub target: Option<&'a str>,
+    /// Canonical parameter JSON string.
+    pub params: &'a str,
+    /// Lowercase hex digest (32 bytes / 64 hex chars) matching the stored `BLOB`.
+    pub digest_hex: &'a str,
+    /// Approval issuance timestamp in milliseconds.
+    pub issued_at_ms: i64,
+    /// Approval expiry timestamp in milliseconds.
+    pub expires_at_ms: i64,
+}
+
+/// Complete expected bindings verified inside
+/// [`TaskRepository::begin_execution_spending_approval`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpectedExecutionApproval<'a> {
+    /// Expected proposal row binding.
+    pub proposal: ExpectedExecutionProposal<'a>,
+    /// Expected approval row binding.
+    pub approval: ExpectedApprovalBinding<'a>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicApprovalFault {
+    ProposalUpdate,
+    InitialApprovalEvent,
+    ReplacementEvent,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_ATOMIC_APPROVAL_FAULT: std::cell::Cell<Option<AtomicApprovalFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn arm_atomic_approval_fault(fault: AtomicApprovalFault) {
+    NEXT_ATOMIC_APPROVAL_FAULT.with(|slot| slot.set(Some(fault)));
+}
+
+#[cfg(test)]
+fn disarm_atomic_approval_fault() {
+    NEXT_ATOMIC_APPROVAL_FAULT.with(|slot| slot.set(None));
+}
+
+#[cfg(test)]
+fn maybe_fail_atomic_approval(stage: AtomicApprovalFault) -> Result<(), TaskRepoError> {
+    let hit = NEXT_ATOMIC_APPROVAL_FAULT.with(|slot| {
+        if slot.get() == Some(stage) {
+            slot.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        Err(TaskRepoError::Corrupt(Box::new(CorruptRowDetail {
+            id: "injected-fault".to_owned(),
+            reason: format!("test fault at {stage:?}"),
+        })))
+    } else {
+        Ok(())
     }
 }
 
@@ -929,6 +1165,7 @@ struct FenceRow {
     claim_generation: i64,
     max_steps: i64,
     steps_completed: i64,
+    cancel_requested_at_ms: Option<i64>,
 }
 
 /// What a verified logical step is being completed with.
@@ -974,6 +1211,48 @@ pub struct StepAdvance {
     pub state: TaskState,
 }
 
+/// How far a [`TaskRepository::request_cancel_detailed`] call actually got.
+///
+/// The two writes are deliberately separate transactions: a request can be
+/// durable while the terminal transition never happened. This enum is the
+/// narrowest representation of that fact. Phase C.1: `Completed` is returned
+/// only when transaction 2 actually transitioned a row to `cancelled`
+/// (affected-row count checked, re-read on the zero-row path), and a
+/// `cancelled` event is inserted only for a transition this transaction made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancellationDisposition {
+    /// The task was already terminal when transaction 1 read it, or reached a
+    /// terminal state before transaction 2 could transition it. This call
+    /// recorded no `cancelled` event; the snapshot decides the wire outcome
+    /// (completed iff the snapshot state is `cancelled`).
+    AlreadyTerminal,
+    /// Transaction 1 committed `cancel_requested_at_ms`, transaction 2 ran
+    /// cleanly but transitioned no row and the re-read shows no terminal
+    /// state (e.g. the row was removed concurrently). The durable request
+    /// exists; completion is not established.
+    RequestRecorded,
+    /// Transaction 2 transitioned exactly one row to `cancelled` and committed
+    /// the matching `cancelled` event in the same transaction.
+    Completed,
+}
+
+/// Which side of the two-transaction cancel boundary failed.
+///
+/// A `FinalizationFailed` is not a failed cancellation: transaction 1 already
+/// committed the durable request. A `Refused` happened before that commit.
+#[derive(Debug)]
+pub enum CancellationFailure {
+    /// Refused before transaction 1 committed; no durable request was recorded
+    /// by this call.
+    Refused(TaskRepoError),
+    /// Transaction 1 committed; transaction 2 failed afterwards.
+    FinalizationFailed(TaskRepoError),
+    /// Transaction 1's `commit()` returned an error and the follow-up read
+    /// establishing whether the fence committed also failed. Neither
+    /// "recorded" nor "not recorded" may be asserted from that evidence.
+    CommitUncertain(TaskRepoError),
+}
+
 /// The task store. Every SQL statement for the task layer lives here.
 #[derive(Debug)]
 pub struct TaskRepository<'a> {
@@ -982,6 +1261,63 @@ pub struct TaskRepository<'a> {
 
 fn unknown_state(id: String, raw: String) -> TaskRepoError {
     TaskRepoError::UnknownState(Box::new(UnknownStateDetail { id, raw }))
+}
+
+/// Phase C.2 AUD-04: classification of the fence read-back performed after a
+/// Tx1 `commit()` error. Pure so every arm is unit-testable without injecting
+/// a genuine COMMIT failure (which the existing fault facilities cannot do:
+/// rusqlite 0.41 `Transaction::commit` on error drops with rollback, verified
+/// against the pinned vendored source — the read-back is defense in depth).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tx1CommitReadback {
+    /// Fence present: Tx1 committed despite the reported error — proceed.
+    FenceCommitted,
+    /// Row present, fence absent: rolled back — a true pre-commit refusal.
+    RolledBack,
+    /// Row absent at read-back: the task does not exist now; not a refusal.
+    TaskGone,
+    /// Read-back itself failed: commit outcome unestablished.
+    Uncertain,
+}
+
+fn classify_tx1_commit_readback(
+    readback: &Result<Option<Option<i64>>, rusqlite::Error>,
+) -> Tx1CommitReadback {
+    match readback {
+        Ok(Some(Some(_))) => Tx1CommitReadback::FenceCommitted,
+        Ok(Some(None)) => Tx1CommitReadback::RolledBack,
+        Ok(None) => Tx1CommitReadback::TaskGone,
+        Err(_) => Tx1CommitReadback::Uncertain,
+    }
+}
+
+/// Phase C.2 AUD-04: classification of a fresh state read used after a
+/// no-write transaction's commit error (task absent / already-terminal
+/// early returns). Pure for the same reason as above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalReadback {
+    /// Row present in a terminal state.
+    Terminal,
+    /// Row present in a non-terminal state.
+    PresentNonTerminal,
+    /// Row absent.
+    Absent,
+    /// Read failed or state unrecognized.
+    Unreadable,
+}
+
+fn classify_terminal_readback(
+    readback: &Result<Option<String>, rusqlite::Error>,
+) -> TerminalReadback {
+    match readback {
+        Ok(Some(raw)) => match TaskState::from_wire_str(raw) {
+            Some(state) if state.is_terminal() => TerminalReadback::Terminal,
+            Some(_) => TerminalReadback::PresentNonTerminal,
+            None => TerminalReadback::Unreadable,
+        },
+        Ok(None) => TerminalReadback::Absent,
+        Err(_) => TerminalReadback::Unreadable,
+    }
 }
 
 /// Turns a failed `INSERT INTO task_proposals` into the right refusal.
@@ -1075,7 +1411,7 @@ impl From<rusqlite::Error> for TaskRepoError {
 type Taken = (String, String, i64, i64, i64);
 
 /// The durable row behind a claim-authority decision.
-type ClaimAuthorityRow = (String, Option<String>, Option<i64>, i64, u32);
+type ClaimAuthorityRow = (String, Option<String>, Option<i64>, i64, u32, Option<i64>);
 
 /// Takes the lease, for either entry point.
 ///
@@ -1140,6 +1476,7 @@ fn take_lease(
                           WHERE state = 'pending'
                             AND run_after_ms <= ?3
                             AND attempts < max_attempts
+                            AND cancel_requested_at_ms IS NULL
                           ORDER BY priority DESC, created_at_ms ASC, id ASC
                           LIMIT 1";
     let sql = match target {
@@ -1168,6 +1505,7 @@ fn take_lease(
                 AND state = 'pending'
                 AND run_after_ms <= ?3
                 AND attempts < max_attempts
+                AND cancel_requested_at_ms IS NULL
              RETURNING id, kind, lease_expires_at_ms, attempts, claim_generation;"
             .to_owned(),
     };
@@ -1530,6 +1868,11 @@ impl<'a> TaskRepository<'a> {
     /// * `NotFound` if the task or the named proposal does not exist.
     /// * `Corrupt` if the task is not `running` -- this is not an operation on a task that
     ///   is already finished, waiting, or cancelled.
+    /// * `TaskCancelled` if a durable cancellation request is committed
+    ///   (Phase C.1 F-02): the verified outcome cannot advance a fenced task.
+    ///   Effect settlement itself already happened in `resolve_effect` and is
+    ///   unaffected; recovery then applies its uncertainty-before-cancel
+    ///   precedence to the unadvanced task.
     /// * `InvalidComposition` if `step_no` is not the current logical step, if the
     ///   verifier's conclusion was not `verified`, or if the resulting counter would exceed
     ///   `max_steps`.
@@ -1560,7 +1903,7 @@ impl<'a> TaskRepository<'a> {
         let current: Option<FenceRow> = tx
             .query_row(
                 "SELECT state, lease_holder, lease_expires_at_ms, claim_generation,
-                        max_steps, steps_completed
+                        max_steps, steps_completed, cancel_requested_at_ms
                    FROM tasks WHERE id = ?1;",
                 rusqlite::params![done.task_id.as_str()],
                 |r| {
@@ -1571,6 +1914,7 @@ impl<'a> TaskRepository<'a> {
                         claim_generation: r.get(3)?,
                         max_steps: r.get(4)?,
                         steps_completed: r.get(5)?,
+                        cancel_requested_at_ms: r.get(6)?,
                     })
                 },
             )
@@ -1582,6 +1926,7 @@ impl<'a> TaskRepository<'a> {
             claim_generation,
             max_steps,
             steps_completed,
+            cancel_requested_at_ms,
         }) = current
         else {
             return Err(TaskRepoError::NotFound(done.task_id.to_string()));
@@ -1602,6 +1947,17 @@ impl<'a> TaskRepository<'a> {
                     from_state.as_wire_str()
                 ),
             })));
+        }
+        // Phase C.1 F-02: the durable cancellation fence, evaluated inside
+        // this IMMEDIATE transaction like every sibling fence. Refusing here
+        // (before the result INSERT) loses the step advance, not the effect
+        // settlement: `resolve_effect` already recorded the outcome truthfully
+        // before this call, and recovery's uncertainty-before-cancel
+        // precedence governs what happens next. The lease is left untouched.
+        if cancel_requested_at_ms.is_some() {
+            return Err(TaskRepoError::TaskCancelled {
+                id: done.task_id.to_string(),
+            });
         }
         // This is a three-part fence: holder and expiry prevent the two ADR-0032 lease
         // failures; the database-minted claim generation prevents a recovered invocation
@@ -1769,6 +2125,7 @@ impl<'a> TaskRepository<'a> {
                 AND lease_holder = ?2
                 AND lease_expires_at_ms IS NOT NULL
                 AND lease_expires_at_ms > ?3
+                AND cancel_requested_at_ms IS NULL
                 AND claim_generation = ?6;",
             rusqlite::params![
                 done.task_id.as_str(),
@@ -1862,15 +2219,16 @@ impl<'a> TaskRepository<'a> {
         // A boundary with no steps left is not a boundary this operation may act on. The
         // guard is here rather than only in the `WHERE` so the refusal can say why: a task
         // whose counters are finished must not be re-entered by asking for its next step.
-        let bounds: Option<(String, i64, i64)> = tx
+        let bounds: Option<(String, i64, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT state, max_steps, steps_completed FROM tasks WHERE id = ?1;",
+                "SELECT state, max_steps, steps_completed, cancel_requested_at_ms
+                   FROM tasks WHERE id = ?1;",
                 rusqlite::params![id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
 
-        let Some((state_raw, max_steps, steps_completed)) = bounds else {
+        let Some((state_raw, max_steps, steps_completed, cancel_requested_at_ms)) = bounds else {
             tx.commit()?;
             return Ok(TargetedClaimOutcome::Refused(ClaimRefusal::NotFound));
         };
@@ -1879,10 +2237,9 @@ impl<'a> TaskRepository<'a> {
             .ok_or_else(|| unknown_state(id.to_string(), state_raw.clone()))?;
         let (max_steps, steps_completed) = (max_steps as u32, steps_completed as u32);
 
-        let refusal = if state != TaskState::AwaitingNextStep {
-            // Not at a boundary. `NotPending` is reported rather than a new variant: it
-            // already means "this task is not in a claimable state", and adding a variant to
-            // distinguish a boundary from a fresh task would be surface area for its own sake.
+        let refusal = if state != TaskState::AwaitingNextStep || cancel_requested_at_ms.is_some() {
+            // Not at a claimable boundary (or cancelled). `NotPending` already means
+            // "this task is not in a claimable state".
             Some(ClaimRefusal::NotPending)
         } else {
             validate_steps_completed(max_steps, steps_completed)
@@ -1901,10 +2258,7 @@ impl<'a> TaskRepository<'a> {
         }
 
         // INVARIANT (TP-5): ONE conditional UPDATE whose WHERE names the boundary state,
-        // the absence of any lease, and the counter guard. All four clauses are needed:
-        // the state alone would let a second worker in after the first has claimed, the
-        // lease clauses refuse a boundary row that somehow still carries one, and the
-        // counter clause is what stops a finished task being re-entered.
+        // the absence of any lease, the absence of cancellation, and the counter guard.
         let bound = now_ms.saturating_add(lease_ms);
         let taken: Option<Taken> = tx
             .query_row(
@@ -1915,11 +2269,12 @@ impl<'a> TaskRepository<'a> {
                         attempts            = attempts + 1,
                         claim_generation    = claim_generation + 1,
                         updated_at_ms       = ?4
-                  WHERE id                   = ?1
-                    AND state                = 'awaiting-next-step'
-                    AND lease_holder         IS NULL
-                    AND lease_expires_at_ms IS NULL
-                    AND steps_completed      < max_steps
+                  WHERE id                      = ?1
+                    AND state                   = 'awaiting-next-step'
+                    AND lease_holder            IS NULL
+                    AND lease_expires_at_ms     IS NULL
+                    AND cancel_requested_at_ms  IS NULL
+                    AND steps_completed         < max_steps
                  RETURNING id, kind, lease_expires_at_ms, attempts, claim_generation;",
                 rusqlite::params![id.as_str(), worker, bound, now_ms],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -2242,7 +2597,9 @@ impl<'a> TaskRepository<'a> {
             let stranded: Option<String> = tx
                 .query_row(
                     "SELECT id FROM tasks
-                      WHERE state = 'pending' AND attempts >= max_attempts
+                      WHERE state = 'pending'
+                        AND attempts >= max_attempts
+                        AND cancel_requested_at_ms IS NULL
                       ORDER BY created_at_ms ASC, id ASC LIMIT 1;",
                     [],
                     |r| r.get(0),
@@ -2354,15 +2711,27 @@ impl<'a> TaskRepository<'a> {
 
         let taken = take_lease(&tx, worker, now_ms, lease_ms, Some(id))?;
         let Some((taken_id, kind, lease_expires_at_ms, attempts, claim_generation)) = taken else {
-            let refusal: Option<(String, String, i64, i64, i64)> = tx
+            let refusal: Option<(String, String, i64, i64, i64, Option<i64>)> = tx
                 .query_row(
-                    "SELECT id, state, run_after_ms, attempts, max_attempts
+                    "SELECT id, state, run_after_ms, attempts, max_attempts,
+                            cancel_requested_at_ms
                        FROM tasks WHERE id = ?1;",
                     [id.as_str()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some((_, state_raw, run_after_ms, attempts, max_attempts)) = refusal else {
+            let Some((_, state_raw, run_after_ms, attempts, max_attempts, cancel_requested_at_ms)) =
+                refusal
+            else {
                 tx.commit()?;
                 return Ok(TargetedClaimOutcome::Refused(ClaimRefusal::NotFound));
             };
@@ -2370,7 +2739,7 @@ impl<'a> TaskRepository<'a> {
             // claimable": it is unreadable, so say so instead of guessing.
             let state = TaskState::from_wire_str(&state_raw)
                 .ok_or_else(|| unknown_state(id.to_string(), state_raw.clone()))?;
-            let refusal = if state != TaskState::Pending {
+            let refusal = if state != TaskState::Pending || cancel_requested_at_ms.is_some() {
                 ClaimRefusal::NotPending
             } else if run_after_ms > now_ms {
                 ClaimRefusal::NotYetRunnable
@@ -2560,26 +2929,52 @@ impl<'a> TaskRepository<'a> {
         // The ordering is load-bearing. A worker whose task was cancelled, or whose
         // lease expired, must be told "you do not hold this" -- not "illegal
         // transition", which would blame the worker for something the engine did.
-        let current: Option<(String, Option<String>, Option<i64>, i64)> = tx
+        struct CompleteFenceRow {
+            from_raw: String,
+            holder: Option<String>,
+            expiry: Option<i64>,
+            current_generation: i64,
+            cancel_requested_at_ms: Option<i64>,
+        }
+        let current: Option<CompleteFenceRow> = tx
             .query_row(
-                "SELECT state, lease_holder, lease_expires_at_ms, claim_generation
+                "SELECT state, lease_holder, lease_expires_at_ms, claim_generation,
+                        cancel_requested_at_ms
                    FROM tasks WHERE id = ?1;",
                 [id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok(CompleteFenceRow {
+                        from_raw: r.get(0)?,
+                        holder: r.get(1)?,
+                        expiry: r.get(2)?,
+                        current_generation: r.get(3)?,
+                        cancel_requested_at_ms: r.get(4)?,
+                    })
+                },
             )
             .optional()?;
 
-        let Some((from_raw, holder, expiry, current_generation)) = current else {
+        let Some(CompleteFenceRow {
+            from_raw,
+            holder,
+            expiry,
+            current_generation,
+            cancel_requested_at_ms,
+        }) = current
+        else {
             tx.commit()?;
             return Ok(false);
         };
         let from_state = TaskState::from_wire_str(&from_raw)
             .ok_or_else(|| unknown_state(id.to_string(), from_raw.clone()))?;
 
-        // Both halves of the fence, checked together (ADR-0032's finding).
-        if holder.as_deref() != Some(worker)
+        // All halves of the fence checked together: active running state, holder, live
+        // lease, matching claim generation, and no cancellation request.
+        if from_state != TaskState::Running
+            || holder.as_deref() != Some(worker)
             || expiry.is_none_or(|e| now_ms >= e)
             || current_generation != claim_generation
+            || cancel_requested_at_ms.is_some()
         {
             tx.commit()?;
             return Ok(false);
@@ -2652,10 +3047,12 @@ impl<'a> TaskRepository<'a> {
                     dead_lettered_at_ms = CASE WHEN ?4 = 'dead-lettered' THEN ?3
                                               ELSE NULL END
               WHERE id          = ?1
+                AND state       = 'running'
                 AND lease_holder = ?2
                 AND lease_expires_at_ms IS NOT NULL
                 AND lease_expires_at_ms > ?3
-                AND claim_generation = ?8;",
+                AND claim_generation = ?8
+                AND cancel_requested_at_ms IS NULL;",
             rusqlite::params![
                 id.as_str(),
                 worker,
@@ -2789,6 +3186,7 @@ impl<'a> TaskRepository<'a> {
                 SET lease_expires_at_ms = ?6, updated_at_ms = ?5
               WHERE id = ?1
                 AND state = 'running'
+                AND cancel_requested_at_ms IS NULL
                 AND lease_holder = ?2
                 AND attempts = ?3
                 AND claim_generation = ?4
@@ -2834,13 +3232,24 @@ impl<'a> TaskRepository<'a> {
         let row: Option<ClaimAuthorityRow> = self
             .conn
             .query_row(
-                "SELECT state, lease_holder, lease_expires_at_ms, claim_generation, attempts
+                "SELECT state, lease_holder, lease_expires_at_ms, claim_generation, attempts,
+                        cancel_requested_at_ms
                    FROM tasks WHERE id = ?1;",
                 rusqlite::params![task_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((state, holder, expires, generation, attempts)) = row else {
+        let Some((state, holder, expires, generation, attempts, cancel_requested_at_ms)) = row
+        else {
             return Ok(ClaimAuthority::Missing);
         };
         if holder.as_deref() != Some(worker)
@@ -2849,7 +3258,7 @@ impl<'a> TaskRepository<'a> {
         {
             return Ok(ClaimAuthority::Replaced);
         }
-        if state != TaskState::Running.as_wire_str() {
+        if state != TaskState::Running.as_wire_str() || cancel_requested_at_ms.is_some() {
             return Ok(ClaimAuthority::Revoked);
         }
         if expires.is_none_or(|e| e <= now_ms) {
@@ -2874,8 +3283,12 @@ impl<'a> TaskRepository<'a> {
         let changed = write(tx.execute(
             "UPDATE tasks
                 SET lease_expires_at_ms = ?4, updated_at_ms = ?3
-              WHERE id = ?1 AND lease_holder = ?2
-                AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms > ?3
+              WHERE id = ?1
+                AND state = 'running'
+                AND cancel_requested_at_ms IS NULL
+                AND lease_holder = ?2
+                AND lease_expires_at_ms IS NOT NULL
+                AND lease_expires_at_ms > ?3
                 AND claim_generation = ?5;",
             rusqlite::params![
                 id.as_str(),
@@ -2918,25 +3331,91 @@ impl<'a> TaskRepository<'a> {
     /// [`TaskRepoError::EffectOutcomeUnresolved`] if any effect for it is still
     /// `pending`, or any SQLite error.
     pub fn request_cancel(&mut self, id: &TaskId, now_ms: i64) -> Result<(), TaskRepoError> {
+        // The legacy signature stays for every caller that only needs "did it work".
+        // It deliberately discards *which* boundary failed; callers that must tell a
+        // committed request from a refusal use `request_cancel_detailed`.
+        match self.request_cancel_detailed(id, now_ms) {
+            Ok(_) => Ok(()),
+            Err(CancellationFailure::Refused(e))
+            | Err(CancellationFailure::FinalizationFailed(e))
+            | Err(CancellationFailure::CommitUncertain(e)) => Err(e),
+        }
+    }
+
+    /// Records a cancellation request, then acts on it, reporting which boundary
+    /// was reached.
+    ///
+    /// This is the same two transactions as [`Self::request_cancel`], with the
+    /// result typed so a caller cannot mistake a committed request for a refusal.
+    /// A failure from transaction 2 is *not* a failed cancellation: transaction 1
+    /// already committed `cancel_requested_at_ms`, and the durable fence is
+    /// authoritative. A failure from transaction 1 means nothing was recorded by
+    /// this call (the task may still carry an earlier request).
+    pub fn request_cancel_detailed(
+        &mut self,
+        id: &TaskId,
+        now_ms: i64,
+    ) -> Result<CancellationDisposition, CancellationFailure> {
         // Step 1: durably record the request.
         {
-            let tx = self.tx()?;
-            let state: Option<String> = tx
+            let tx = self.tx().map_err(CancellationFailure::Refused)?;
+            let row: Option<(String, Option<i64>)> = tx
                 .query_row(
-                    "SELECT state FROM tasks WHERE id = ?1;",
+                    "SELECT state, cancel_requested_at_ms FROM tasks WHERE id = ?1;",
                     [id.as_str()],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?;
-            let Some(raw) = state else {
-                tx.commit()?;
-                return Err(TaskRepoError::NotFound(id.to_string()));
+                .optional()
+                .map_err(|e| CancellationFailure::Refused(e.into()))?;
+            let Some((raw, prior_cancel_requested_at_ms)) = row else {
+                // Phase C.2 AUD-04: a commit error on this no-write path must
+                // not manufacture a refusal. Re-read: absent keeps the
+                // not-found classification; terminal is its own outcome;
+                // anything else is honestly uncertain.
+                if let Err(commit_err) = tx.commit() {
+                    let fresh = self
+                        .conn
+                        .query_row(
+                            "SELECT state FROM tasks WHERE id = ?1;",
+                            [id.as_str()],
+                            |r| r.get(0),
+                        )
+                        .optional();
+                    return match classify_terminal_readback(&fresh) {
+                        TerminalReadback::Absent => Err(CancellationFailure::Refused(
+                            TaskRepoError::NotFound(id.to_string()),
+                        )),
+                        TerminalReadback::Terminal => Ok(CancellationDisposition::AlreadyTerminal),
+                        _ => Err(CancellationFailure::CommitUncertain(commit_err.into())),
+                    };
+                }
+                return Err(CancellationFailure::Refused(TaskRepoError::NotFound(
+                    id.to_string(),
+                )));
             };
-            let from_state = TaskState::from_wire_str(&raw)
-                .ok_or_else(|| unknown_state(id.to_string(), raw.clone()))?;
+            let from_state = TaskState::from_wire_str(&raw).ok_or_else(|| {
+                CancellationFailure::Refused(unknown_state(id.to_string(), raw.clone()))
+            })?;
             if from_state.is_terminal() {
-                tx.commit()?;
-                return Ok(());
+                // Phase C.2 AUD-04: no writes were made on this path, so a
+                // commit error cannot change the already-observed terminal
+                // classification. Re-read to confirm; only then fall back to
+                // uncertainty rather than a fabricated refusal.
+                if let Err(commit_err) = tx.commit() {
+                    let fresh = self
+                        .conn
+                        .query_row(
+                            "SELECT state FROM tasks WHERE id = ?1;",
+                            [id.as_str()],
+                            |r| r.get(0),
+                        )
+                        .optional();
+                    return match classify_terminal_readback(&fresh) {
+                        TerminalReadback::Terminal => Ok(CancellationDisposition::AlreadyTerminal),
+                        _ => Err(CancellationFailure::CommitUncertain(commit_err.into())),
+                    };
+                }
+                return Ok(CancellationDisposition::AlreadyTerminal);
             }
             // Cancellation is terminal. If any effect for this task is still
             // `pending`, its outcome may already exist, and the task would stop
@@ -2954,60 +3433,151 @@ impl<'a> TaskRepository<'a> {
                     [id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?;
+                .optional()
+                .map_err(|e| CancellationFailure::Refused(e.into()))?;
             if let Some((step_no, attempt_no)) = unresolved {
-                return Err(TaskRepoError::EffectOutcomeUnresolved {
-                    id: id.to_string(),
-                    step_no: u32::try_from(step_no).unwrap_or(u32::MAX),
-                    attempt_no: u32::try_from(attempt_no).unwrap_or(u32::MAX),
-                });
+                return Err(CancellationFailure::Refused(
+                    TaskRepoError::EffectOutcomeUnresolved {
+                        id: id.to_string(),
+                        step_no: u32::try_from(step_no).unwrap_or(u32::MAX),
+                        attempt_no: u32::try_from(attempt_no).unwrap_or(u32::MAX),
+                    },
+                ));
             }
             tx.execute(
-                "UPDATE tasks SET cancel_requested_at_ms = ?2, updated_at_ms = ?2
+                "UPDATE tasks
+                    SET cancel_requested_at_ms = COALESCE(cancel_requested_at_ms, ?2),
+                        updated_at_ms = ?2
                   WHERE id = ?1;",
                 rusqlite::params![id.as_str(), now_ms],
-            )?;
-            log(
-                &tx,
-                Some(id),
-                now_ms,
-                "cancel-requested",
-                Some(from_state),
-                Some(from_state),
-                None,
-                None,
-                None,
-            )?;
-            tx.commit()?;
+            )
+            .map_err(|e| CancellationFailure::Refused(e.into()))?;
+            // Phase C.1 F-12A: the request event is emitted only when this
+            // call establishes the fence. On a retry against an already-fenced
+            // task the original timestamp is preserved by COALESCE and no
+            // duplicate `cancel-requested` event is appended.
+            if prior_cancel_requested_at_ms.is_none() {
+                log(
+                    &tx,
+                    Some(id),
+                    now_ms,
+                    "cancel-requested",
+                    Some(from_state),
+                    Some(from_state),
+                    None,
+                    None,
+                    None,
+                )
+                .map_err(CancellationFailure::Refused)?;
+            }
+            // Phase C.1 F-08: a `commit()` error is not, by itself, proof that
+            // nothing was recorded. rusqlite 0.41's `Transaction::commit` is a
+            // COMMIT batch whose drop rolls a still-active transaction back,
+            // so in-process this normally means rolled back — but the caller
+            // must not assert that from the error alone. Re-read the fence
+            // authoritatively: present means Tx1 committed (fall through to
+            // Tx2), absent means rolled back (a true pre-commit refusal), and
+            // an unreadable fence is `CommitUncertain`, never a refusal.
+            if let Err(commit_err) = tx.commit() {
+                let fence: Result<Option<Option<i64>>, rusqlite::Error> = self
+                    .conn
+                    .query_row(
+                        "SELECT cancel_requested_at_ms FROM tasks WHERE id = ?1;",
+                        [id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional();
+                // Phase C.2 AUD-04: a row gone at read-back is `NotFound`,
+                // never a cancellation refusal; an unreadable read-back is
+                // uncertainty, never a refusal either.
+                match classify_tx1_commit_readback(&fence) {
+                    Tx1CommitReadback::FenceCommitted => {}
+                    Tx1CommitReadback::RolledBack => {
+                        return Err(CancellationFailure::Refused(commit_err.into()));
+                    }
+                    Tx1CommitReadback::TaskGone => {
+                        return Err(CancellationFailure::Refused(TaskRepoError::NotFound(
+                            id.to_string(),
+                        )));
+                    }
+                    Tx1CommitReadback::Uncertain => {
+                        return Err(CancellationFailure::CommitUncertain(commit_err.into()));
+                    }
+                }
+            }
         }
 
         // Step 2: act on it. A separate transaction so the request is durable
         // before the transition that depends on it.
-        let tx = self.tx()?;
-        let changed = tx.execute(
-            "UPDATE tasks
-                SET state               = 'cancelled',
-                    lease_holder        = NULL,
-                    lease_expires_at_ms = NULL,
-                    updated_at_ms       = ?2,
-                    completed_at_ms     = ?2
-              WHERE id = ?1
-                AND state NOT IN ('completed','failed','cancelled','dead-lettered',
-                                  'needs-verification','paused')
-                AND lease_holder IS NOT NULL;",
-            rusqlite::params![id.as_str(), now_ms],
-        )?;
+        let tx = self.tx().map_err(CancellationFailure::FinalizationFailed)?;
+        let changed = tx
+            .execute(
+                "UPDATE tasks
+                    SET state               = 'cancelled',
+                        lease_holder        = NULL,
+                        lease_expires_at_ms = NULL,
+                        updated_at_ms       = ?2,
+                        completed_at_ms     = ?2
+                  WHERE id = ?1
+                    AND state NOT IN ('completed','failed','cancelled','dead-lettered',
+                                      'needs-verification','paused')
+                    AND lease_holder IS NOT NULL;",
+                rusqlite::params![id.as_str(), now_ms],
+            )
+            .map_err(|e| CancellationFailure::FinalizationFailed(e.into()))?;
         // A task that was not leased is cancelled by the same statement without
-        // the lease condition.
-        if changed == 0 {
+        // the lease condition. Phase C.1 F-12B: clear both lease columns here
+        // too. (The schema CHECK `(lease_holder IS NULL) = (lease_expires_at_ms
+        // IS NULL)` already forbids a stale expiry beside a NULL holder; this
+        // keeps the transition self-contained rather than relying on it.)
+        let changed = if changed == 0 {
             tx.execute(
                 "UPDATE tasks
-                    SET state = 'cancelled', updated_at_ms = ?2, completed_at_ms = ?2
+                    SET state               = 'cancelled',
+                        lease_holder        = NULL,
+                        lease_expires_at_ms = NULL,
+                        updated_at_ms       = ?2,
+                        completed_at_ms     = ?2
                   WHERE id = ?1
                     AND state NOT IN ('completed','failed','cancelled','dead-lettered',
                                       'needs-verification','paused');",
                 rusqlite::params![id.as_str(), now_ms],
-            )?;
+            )
+            .map_err(|e| CancellationFailure::FinalizationFailed(e.into()))?
+        } else {
+            changed
+        };
+        // Phase C.1 F-01: zero transitioned rows is never completion. Another
+        // writer may have made the task terminal (or removed the row) between
+        // Tx1's commit and this transaction. Re-read the authoritative state
+        // inside this transaction and classify by it — and insert no
+        // `cancelled` event, because this transaction transitioned nothing.
+        if changed == 0 {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM tasks WHERE id = ?1;",
+                    [id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| CancellationFailure::FinalizationFailed(e.into()))?;
+            // No writes were made by this transaction (both UPDATEs matched
+            // zero rows), so commit-vs-rollback here cannot change durable
+            // state; the classification below rests only on the re-read.
+            let _ = tx.commit();
+            return match current {
+                Some(raw) => match TaskState::from_wire_str(&raw) {
+                    Some(state) if state.is_terminal() => {
+                        Ok(CancellationDisposition::AlreadyTerminal)
+                    }
+                    Some(_) => Ok(CancellationDisposition::RequestRecorded),
+                    None => Err(CancellationFailure::FinalizationFailed(unknown_state(
+                        id.to_string(),
+                        raw,
+                    ))),
+                },
+                None => Ok(CancellationDisposition::RequestRecorded),
+            };
         }
         // Test-only: die with the state already flipped to `cancelled` but with no
         // `cancelled` event row. TP-3 requires cancellation to be *observable*, so
@@ -3025,9 +3595,11 @@ impl<'a> TaskRepository<'a> {
             None,
             None,
             None,
-        )?;
-        tx.commit()?;
-        Ok(())
+        )
+        .map_err(CancellationFailure::FinalizationFailed)?;
+        tx.commit()
+            .map_err(|e| CancellationFailure::FinalizationFailed(e.into()))?;
+        Ok(CancellationDisposition::Completed)
     }
 
     // ------------------------------------------------------- action proposals
@@ -3048,7 +3620,7 @@ impl<'a> TaskRepository<'a> {
     /// Carrying it would leave the task `running` with a dead lease: `complete_with`
     /// requires a live one, and `take_lease` only accepts `pending`, so the task could
     /// never complete. Execution takes a fresh lease in
-    /// [`Self::begin_approved_execution`].
+    /// [`Self::begin_execution_spending_approval`].
     ///
     /// **…unless the current execution still has an unresolved effect.** Releasing the
     /// lease is what makes an unresolved `pending` row invisible to [`Self::recover`],
@@ -3183,9 +3755,17 @@ impl<'a> TaskRepository<'a> {
         // guard was written to produce — which is how `propose_action` reported
         // `INTERNAL_ERROR` for a plain wrong-state request. Every existing test passed
         // because they all propose while holding a lease, where the column is non-null.
-        let row: (String, Option<String>, Option<i64>, i64, u32, i64) = tx.query_row(
+        let row: (
+            String,
+            Option<String>,
+            Option<i64>,
+            i64,
+            u32,
+            i64,
+            Option<i64>,
+        ) = tx.query_row(
             "SELECT state, lease_holder, lease_expires_at_ms, claim_generation, attempts,
-                    max_steps
+                    max_steps, cancel_requested_at_ms
                FROM tasks WHERE id = ?1;",
             rusqlite::params![task_id.as_str()],
             |r| {
@@ -3196,6 +3776,7 @@ impl<'a> TaskRepository<'a> {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )?;
@@ -3205,6 +3786,11 @@ impl<'a> TaskRepository<'a> {
                 raw: row.0,
             }))
         })?;
+        if row.6.is_some() {
+            return Err(TaskRepoError::TaskCancelled {
+                id: task_id.to_string(),
+            });
+        }
         if state != TaskState::Running {
             return Err(TaskRepoError::ProposalNotInState {
                 id: proposal_id.to_owned(),
@@ -3323,7 +3909,8 @@ impl<'a> TaskRepository<'a> {
                 AND lease_holder = ?3
                 AND lease_expires_at_ms IS NOT NULL
                 AND lease_expires_at_ms > ?2
-                AND claim_generation = ?4;",
+                AND claim_generation = ?4
+                AND cancel_requested_at_ms IS NULL;",
             rusqlite::params![task_id.as_str(), now_ms, worker, claim_generation],
         )?;
         if changed == 0 {
@@ -3361,29 +3948,829 @@ impl<'a> TaskRepository<'a> {
     ///
     /// Any SQLite error.
     pub fn proposal_by_id(&self, id: &str) -> Result<Option<ProposalRow>, TaskRepoError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
-                    proposer, authority_root, created_at_ms, status, decided_at_ms
-               FROM task_proposals WHERE proposal_id = ?1;",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![id])?;
-        let Some(r) = rows.next()? else {
-            return Ok(None);
+        self.conn
+            .query_row(
+                "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
+                        proposer, authority_root, created_at_ms, status, decided_at_ms
+                   FROM task_proposals WHERE proposal_id = ?1;",
+                rusqlite::params![id],
+                decode_proposal_row,
+            )
+            .optional()
+            .map_err(TaskRepoError::from)
+    }
+}
+
+fn finish_approval_replacement(
+    tx: &Transaction<'_>,
+    expected_proposal: &ExpectedProposalBinding<'_>,
+    now_ms: i64,
+) -> Result<(), TaskRepoError> {
+    #[cfg(test)]
+    maybe_fail_atomic_approval(AtomicApprovalFault::ReplacementEvent)?;
+
+    log(
+        tx,
+        Some(expected_proposal.task_id),
+        now_ms,
+        "approval-replaced",
+        Some(TaskState::WaitingForUser),
+        Some(TaskState::WaitingForUser),
+        None,
+        Some(expected_proposal.attempt_no),
+        Some(expected_proposal.proposal_id),
+    )
+}
+
+fn load_updated_proposal(
+    tx: &Transaction<'_>,
+    proposal_id: &str,
+) -> Result<ProposalRow, TaskRepoError> {
+    tx.query_row(
+        "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
+                proposer, authority_root, created_at_ms, status, decided_at_ms
+           FROM task_proposals WHERE proposal_id = ?1;",
+        rusqlite::params![proposal_id],
+        decode_proposal_row,
+    )
+    .optional()?
+    .ok_or_else(|| TaskRepoError::NoSuchProposal(proposal_id.to_owned()))
+}
+
+impl<'c> TaskRepository<'c> {
+    /// Atomically persists an approval row and transitions a pending proposal to `approved`,
+    /// or atomically replaces an expired, unconsumed approval row for an already-approved
+    /// proposal.
+    ///
+    /// Executes in a single `BEGIN IMMEDIATE` transaction so the proposal status, approval
+    /// record, cancellation fence, and audit event commit or roll back together.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskRepoError::NoSuchProposal`], [`TaskRepoError::NotFound`],
+    /// [`TaskRepoError::TaskCancelled`], [`TaskRepoError::ProposalNotInState`],
+    /// [`TaskRepoError::ApprovalBindingMismatch`], [`TaskRepoError::InvalidComposition`],
+    /// [`TaskRepoError::InvalidDigest`], or any SQLite error.
+    pub fn approve_proposal(
+        &mut self,
+        expected_proposal: &ExpectedProposalBinding<'_>,
+        approval: &ApprovalRow,
+        now_ms: i64,
+    ) -> Result<ProposalApprovalOutcome, TaskRepoError> {
+        let mismatch =
+            |reason: &'static str, detail: String| TaskRepoError::ApprovalBindingMismatch {
+                id: expected_proposal.task_id.to_string(),
+                proposal_id: expected_proposal.proposal_id.to_owned(),
+                reason,
+                detail,
+            };
+
+        if approval.proposal_id.as_deref() != Some(expected_proposal.proposal_id) {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                format!(
+                    "approval must bind exact proposal_id {:?}",
+                    expected_proposal.proposal_id
+                ),
+            ));
+        }
+        if approval.task_id != *expected_proposal.task_id {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                format!(
+                    "approval task {} does not match expected task {}",
+                    approval.task_id, expected_proposal.task_id
+                ),
+            ));
+        }
+        if approval.step_no != expected_proposal.step_no
+            || approval.attempt_no != expected_proposal.attempt_no
+        {
+            return Err(mismatch(
+                "approval-step-mismatch",
+                format!(
+                    "approval step/attempt ({}, {}) does not match proposal ({}, {})",
+                    approval.step_no,
+                    approval.attempt_no,
+                    expected_proposal.step_no,
+                    expected_proposal.attempt_no
+                ),
+            ));
+        }
+        if approval.capability != expected_proposal.capability
+            || approval.target.as_deref() != expected_proposal.target
+            || approval.params != expected_proposal.params
+        {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                "approval action tuple does not match expected proposal binding".to_owned(),
+            ));
+        }
+
+        let digest = parse_approval_digest(&approval.digest_hex)?;
+        let tx = self.tx()?;
+
+        let proposal: Option<ProposalRow> = tx
+            .query_row(
+                "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
+                        proposer, authority_root, created_at_ms, status, decided_at_ms
+                   FROM task_proposals WHERE proposal_id = ?1;",
+                rusqlite::params![expected_proposal.proposal_id],
+                decode_proposal_row,
+            )
+            .optional()?;
+        let Some(proposal) = proposal else {
+            return Err(TaskRepoError::NoSuchProposal(
+                expected_proposal.proposal_id.to_owned(),
+            ));
         };
-        Ok(Some(ProposalRow {
-            proposal_id: r.get(0)?,
-            task_id: TaskId::new(r.get::<_, String>(1)?.as_str()),
-            attempt_no: r.get::<_, i64>(2)? as u32,
-            step_no: r.get::<_, i64>(3)? as u32,
-            capability: r.get(4)?,
-            target: r.get(5)?,
-            params: r.get(6)?,
-            proposer_json: r.get(7)?,
-            authority_root: r.get(8)?,
-            created_at_ms: r.get(9)?,
-            status: r.get(10)?,
-            decided_at_ms: r.get(11)?,
-        }))
+
+        if proposal.task_id != *expected_proposal.task_id {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                format!(
+                    "stored proposal task {} does not match expected task {}",
+                    proposal.task_id, expected_proposal.task_id
+                ),
+            ));
+        }
+        if proposal.step_no != expected_proposal.step_no
+            || proposal.attempt_no != expected_proposal.attempt_no
+        {
+            return Err(mismatch(
+                "approval-step-mismatch",
+                format!(
+                    "stored proposal step/attempt ({}, {}) does not match expected ({}, {})",
+                    proposal.step_no,
+                    proposal.attempt_no,
+                    expected_proposal.step_no,
+                    expected_proposal.attempt_no
+                ),
+            ));
+        }
+        if proposal.proposer_json != expected_proposal.proposer_json
+            || proposal.authority_root.as_deref() != expected_proposal.authority_root
+        {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                "stored proposal origin or authority root does not match expected binding"
+                    .to_owned(),
+            ));
+        }
+        if proposal.capability != expected_proposal.capability
+            || proposal.target.as_deref() != expected_proposal.target
+            || proposal.params != expected_proposal.params
+        {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                "stored proposal action tuple does not match expected binding".to_owned(),
+            ));
+        }
+
+        let task_row: Option<(String, i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT state, max_steps, steps_completed, cancel_requested_at_ms
+                   FROM tasks WHERE id = ?1;",
+                rusqlite::params![expected_proposal.task_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((state_raw, max_steps, steps_completed, cancel_requested_at_ms)) = task_row else {
+            return Err(TaskRepoError::NotFound(
+                expected_proposal.task_id.to_string(),
+            ));
+        };
+        let state = TaskState::from_wire_str(&state_raw)
+            .ok_or_else(|| unknown_state(expected_proposal.task_id.to_string(), state_raw))?;
+        if cancel_requested_at_ms.is_some() {
+            return Err(TaskRepoError::TaskCancelled {
+                id: expected_proposal.task_id.to_string(),
+            });
+        }
+        if state != TaskState::WaitingForUser {
+            return Err(TaskRepoError::ProposalNotInState {
+                id: expected_proposal.proposal_id.to_owned(),
+                status: format!("task is {}", state.as_wire_str()),
+                expected: "waiting-for-user",
+            });
+        }
+        validate_step_no(max_steps as u32, approval.step_no)
+            .map_err(|e| TaskRepoError::InvalidComposition(Box::new(e)))?;
+        // Unconditional invariant: a concluded step (`steps_completed >= proposal.step_no`)
+        // cannot accept either an initial approval or an expired replacement. Checked inside
+        // the `BEGIN IMMEDIATE` transaction before reading or branching on `task_approvals`,
+        // returning an accurate step-concluded refusal without fabricating `consumed_at_ms`.
+        let steps_completed_u32 = u32::try_from(steps_completed).map_err(|_| {
+            TaskRepoError::Corrupt(Box::new(CorruptRowDetail {
+                id: expected_proposal.task_id.to_string(),
+                reason: format!("steps_completed value {steps_completed} is out of valid range"),
+            }))
+        })?;
+        if steps_completed_u32 >= proposal.step_no {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::StepAlreadyConcluded {
+                    step_no: proposal.step_no,
+                    steps_completed: steps_completed_u32,
+                },
+            ));
+        }
+
+        struct PriorApprovalRow {
+            capability: String,
+            target: Option<String>,
+            params: String,
+            expires_at_ms: i64,
+            consumed_at_ms: Option<i64>,
+            proposal_id: Option<String>,
+        }
+        let prior: Option<PriorApprovalRow> = tx
+            .query_row(
+                "SELECT capability, target, params, expires_at_ms, consumed_at_ms, proposal_id
+                   FROM task_approvals
+                  WHERE task_id = ?1 AND step_no = ?2 AND attempt_no = ?3;",
+                rusqlite::params![
+                    expected_proposal.task_id.as_str(),
+                    expected_proposal.step_no,
+                    expected_proposal.attempt_no
+                ],
+                |r| {
+                    Ok(PriorApprovalRow {
+                        capability: r.get(0)?,
+                        target: r.get(1)?,
+                        params: r.get(2)?,
+                        expires_at_ms: r.get(3)?,
+                        consumed_at_ms: r.get(4)?,
+                        proposal_id: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(PriorApprovalRow {
+            capability: prior_cap,
+            target: prior_target,
+            params: prior_params,
+            expires_at_ms: prior_expires_at_ms,
+            consumed_at_ms: prior_consumed_at_ms,
+            proposal_id: prior_proposal_id,
+        }) = prior
+        else {
+            if proposal.status == "approved" {
+                tx.commit()?;
+                return Ok(ProposalApprovalOutcome::Refused(
+                    ProposalApprovalRefusal::ApprovalNotFound,
+                ));
+            }
+            if proposal.status != "pending" {
+                tx.commit()?;
+                return Ok(ProposalApprovalOutcome::Refused(
+                    ProposalApprovalRefusal::ProposalAlreadyDecided {
+                        status: proposal.status,
+                    },
+                ));
+            }
+            insert_approval(&tx, approval, digest)?;
+            #[cfg(test)]
+            maybe_fail_atomic_approval(AtomicApprovalFault::ProposalUpdate)?;
+
+            let decided = tx.execute(
+                "UPDATE task_proposals
+                    SET status = 'approved', decided_at_ms = ?2
+                  WHERE proposal_id = ?1
+                    AND task_id = ?3
+                    AND step_no = ?4
+                    AND attempt_no = ?5
+                    AND proposer = ?6
+                    AND authority_root IS ?7
+                    AND status = 'pending'
+                    AND EXISTS (
+                          SELECT 1 FROM tasks t
+                           WHERE t.id = ?3
+                             AND t.state = 'waiting-for-user'
+                             AND t.cancel_requested_at_ms IS NULL
+                             AND t.steps_completed < ?4
+                        );",
+                rusqlite::params![
+                    expected_proposal.proposal_id,
+                    now_ms,
+                    expected_proposal.task_id.as_str(),
+                    expected_proposal.step_no,
+                    expected_proposal.attempt_no,
+                    expected_proposal.proposer_json,
+                    expected_proposal.authority_root,
+                ],
+            )?;
+            if decided != 1 {
+                return Err(TaskRepoError::ProposalNotInState {
+                    id: expected_proposal.proposal_id.to_owned(),
+                    status: "proposal or task preconditions stopped holding during approval"
+                        .to_owned(),
+                    expected: "pending on waiting-for-user",
+                });
+            }
+            #[cfg(test)]
+            maybe_fail_atomic_approval(AtomicApprovalFault::InitialApprovalEvent)?;
+
+            log(
+                &tx,
+                Some(expected_proposal.task_id),
+                now_ms,
+                "action-approved",
+                Some(TaskState::WaitingForUser),
+                Some(TaskState::WaitingForUser),
+                None,
+                Some(expected_proposal.attempt_no),
+                Some(expected_proposal.proposal_id),
+            )?;
+            let updated_proposal = tx
+                .query_row(
+                    "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
+                            proposer, authority_root, created_at_ms, status, decided_at_ms
+                       FROM task_proposals WHERE proposal_id = ?1;",
+                    rusqlite::params![expected_proposal.proposal_id],
+                    decode_proposal_row,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    TaskRepoError::NoSuchProposal(expected_proposal.proposal_id.to_owned())
+                })?;
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Recorded {
+                proposal: updated_proposal,
+            });
+        };
+
+        if !matches!(proposal.status.as_str(), "pending" | "approved") {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::ProposalAlreadyDecided {
+                    status: proposal.status,
+                },
+            ));
+        }
+        if prior_proposal_id.as_deref() != Some(expected_proposal.proposal_id) {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::ApprovalProposalMismatch {
+                    found_proposal_id: prior_proposal_id,
+                    expected_proposal_id: expected_proposal.proposal_id.to_owned(),
+                },
+            ));
+        }
+        if let Some(consumed_at_ms) = prior_consumed_at_ms {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::AlreadyConsumed { consumed_at_ms },
+            ));
+        }
+        if proposal.status != "approved" {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::IneligibleReplacement {
+                    detail: format!(
+                        "an existing approval row cannot be replaced while proposal {} is {}",
+                        expected_proposal.proposal_id, proposal.status
+                    ),
+                },
+            ));
+        }
+        if prior_cap != expected_proposal.capability
+            || prior_target.as_deref() != expected_proposal.target
+            || prior_params != expected_proposal.params
+        {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::ApprovalActionMismatch {
+                    detail: "existing approval action tuple does not match proposal".to_owned(),
+                },
+            ));
+        }
+        if now_ms < prior_expires_at_ms {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::AlreadyValid {
+                    expires_at_ms: prior_expires_at_ms,
+                },
+            ));
+        }
+
+        let replaced = tx.execute(
+            "UPDATE task_approvals
+                SET digest         = ?4,
+                    capability     = ?5,
+                    target         = ?6,
+                    params         = ?7,
+                    issued_at_ms   = ?8,
+                    expires_at_ms  = ?9,
+                    consumed_at_ms = NULL,
+                    proposal_id    = ?11
+              WHERE task_id = ?1
+                AND step_no = ?2
+                AND attempt_no = ?3
+                AND consumed_at_ms IS NULL
+                AND expires_at_ms <= ?10
+                AND proposal_id = ?11
+                AND capability = ?5
+                AND target IS ?6
+                AND params = ?7
+                AND EXISTS (
+                      SELECT 1 FROM task_proposals p
+                       WHERE p.proposal_id = ?11
+                         AND p.task_id = ?1
+                         AND p.step_no = ?2
+                         AND p.attempt_no = ?3
+                         AND p.proposer = ?12
+                         AND p.authority_root IS ?13
+                         AND p.status = 'approved'
+                    )
+                AND EXISTS (
+                      SELECT 1 FROM tasks t
+                       WHERE t.id = ?1
+                         AND t.state = 'waiting-for-user'
+                         AND t.cancel_requested_at_ms IS NULL
+                         AND t.steps_completed < ?2
+                    );",
+            rusqlite::params![
+                approval.task_id.as_str(),
+                approval.step_no,
+                approval.attempt_no,
+                digest.as_slice(),
+                approval.capability,
+                approval.target,
+                approval.params,
+                approval.issued_at_ms,
+                approval.expires_at_ms,
+                now_ms,
+                expected_proposal.proposal_id,
+                expected_proposal.proposer_json,
+                expected_proposal.authority_root,
+            ],
+        )?;
+        if replaced == 0 {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::IneligibleReplacement {
+                    detail: "existing approval could not be replaced atomically".to_owned(),
+                },
+            ));
+        }
+
+        finish_approval_replacement(&tx, expected_proposal, now_ms)?;
+        let updated_proposal = load_updated_proposal(&tx, expected_proposal.proposal_id)?;
+        tx.commit()?;
+        Ok(ProposalApprovalOutcome::ReplacedExpired {
+            proposal: updated_proposal,
+        })
+    }
+
+    /// Atomically replaces an unconsumed `filesystem/read-text` approval row for
+    /// daemon restart recovery when the in-memory read authorization was lost.
+    ///
+    /// Unlike [`Self::approve_proposal`], this narrow recovery path permits replacing an
+    /// unexpired unconsumed prior approval, but **only** when every safety invariant holds
+    /// atomically inside one `BEGIN IMMEDIATE` transaction:
+    /// - Capability is strictly `filesystem/read-text`.
+    /// - Proposal exists, matches `expected_proposal` (`task_id`, `step_no`, `attempt_no`,
+    ///   `capability`, `target`, `params`, `proposer_json`, `authority_root`), and is `approved`.
+    /// - Owning task is `waiting-for-user`, `cancel_requested_at_ms IS NULL`, and
+    ///   `steps_completed < proposal.step_no`.
+    /// - Prior approval exists, is unconsumed (`consumed_at_ms IS NULL`), matches the
+    ///   proposal action tuple, and matches `expected_prior` (`digest`, `issued_at_ms`,
+    ///   `expires_at_ms`).
+    /// - Replacement approval matches `expected_proposal`, is fresh and valid at `now_ms`,
+    ///   and carries a distinct digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TaskRepoError`] for invalid digests/bindings, cancellation, state
+    /// conflicts, missing proposal/task, or SQLite errors.
+    pub fn replace_unconsumed_read_approval_for_recovery(
+        &mut self,
+        expected_proposal: &ExpectedProposalBinding<'_>,
+        expected_prior: &ExpectedPriorApproval<'_>,
+        replacement: &ApprovalRow,
+        now_ms: i64,
+    ) -> Result<ProposalApprovalOutcome, TaskRepoError> {
+        const READ_TEXT: &str = "filesystem/read-text";
+        let mismatch =
+            |reason: &'static str, detail: String| TaskRepoError::ApprovalBindingMismatch {
+                id: expected_proposal.task_id.to_string(),
+                proposal_id: expected_proposal.proposal_id.to_owned(),
+                reason,
+                detail,
+            };
+
+        if expected_proposal.capability != READ_TEXT || replacement.capability != READ_TEXT {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                "read-recovery replacement is restricted strictly to filesystem/read-text proposals"
+                    .to_owned(),
+            ));
+        }
+        let new_digest = parse_approval_digest(&replacement.digest_hex)?;
+        let prior_digest = parse_approval_digest(expected_prior.digest_hex)?;
+        if new_digest == prior_digest {
+            return Err(mismatch(
+                "approval-digest-mismatch",
+                "recovery replacement approval digest must differ from the prior digest".to_owned(),
+            ));
+        }
+        if replacement.task_id != *expected_proposal.task_id
+            || replacement.proposal_id.as_deref() != Some(expected_proposal.proposal_id)
+        {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                "replacement approval does not match expected task or proposal".to_owned(),
+            ));
+        }
+        if replacement.step_no != expected_proposal.step_no
+            || replacement.attempt_no != expected_proposal.attempt_no
+        {
+            return Err(mismatch(
+                "approval-step-mismatch",
+                "replacement approval step or attempt does not match proposal".to_owned(),
+            ));
+        }
+        if replacement.target.as_deref() != expected_proposal.target
+            || replacement.params != expected_proposal.params
+        {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                "replacement approval action tuple does not match proposal".to_owned(),
+            ));
+        }
+        if replacement.consumed_at_ms.is_some() {
+            return Err(mismatch(
+                "approval-digest-mismatch",
+                "replacement approval cannot already be marked consumed".to_owned(),
+            ));
+        }
+        if replacement.expires_at_ms <= now_ms
+            || replacement.expires_at_ms <= replacement.issued_at_ms
+        {
+            return Err(mismatch(
+                "approval-expired",
+                "replacement approval must have a positive remaining validity window".to_owned(),
+            ));
+        }
+
+        let tx = self.tx()?;
+
+        let proposal: ProposalRow = tx
+            .query_row(
+                "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
+                        proposer, authority_root, created_at_ms, status, decided_at_ms
+                   FROM task_proposals WHERE proposal_id = ?1;",
+                rusqlite::params![expected_proposal.proposal_id],
+                decode_proposal_row,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                TaskRepoError::NoSuchProposal(expected_proposal.proposal_id.to_owned())
+            })?;
+
+        if proposal.task_id != *expected_proposal.task_id
+            || proposal.proposer_json != expected_proposal.proposer_json
+            || proposal.authority_root.as_deref() != expected_proposal.authority_root
+        {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                "proposal identity or provenance does not match expected binding".to_owned(),
+            ));
+        }
+        if proposal.step_no != expected_proposal.step_no
+            || proposal.attempt_no != expected_proposal.attempt_no
+        {
+            return Err(mismatch(
+                "approval-step-mismatch",
+                "proposal step or attempt does not match expected binding".to_owned(),
+            ));
+        }
+        if proposal.capability != READ_TEXT
+            || proposal.target.as_deref() != expected_proposal.target
+            || proposal.params != expected_proposal.params
+        {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                "proposal action tuple does not match read-recovery binding".to_owned(),
+            ));
+        }
+
+        let task_row: Option<(String, i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT state, max_steps, steps_completed, cancel_requested_at_ms
+                   FROM tasks WHERE id = ?1;",
+                rusqlite::params![expected_proposal.task_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((state_raw, max_steps, steps_completed, cancel_requested_at_ms)) = task_row else {
+            return Err(TaskRepoError::NotFound(
+                expected_proposal.task_id.to_string(),
+            ));
+        };
+        let state = TaskState::from_wire_str(&state_raw).ok_or_else(|| {
+            unknown_state(expected_proposal.task_id.to_string(), state_raw.clone())
+        })?;
+        if state == TaskState::Cancelled || cancel_requested_at_ms.is_some() {
+            return Err(TaskRepoError::TaskCancelled {
+                id: expected_proposal.task_id.to_string(),
+            });
+        }
+        if state != TaskState::WaitingForUser {
+            return Err(TaskRepoError::ProposalNotInState {
+                id: expected_proposal.proposal_id.to_owned(),
+                status: format!("task is {}", state.as_wire_str()),
+                expected: "waiting-for-user",
+            });
+        }
+        validate_step_no(max_steps as u32, replacement.step_no)
+            .map_err(|e| TaskRepoError::InvalidComposition(Box::new(e)))?;
+        let steps_completed_u32 = u32::try_from(steps_completed).map_err(|_| {
+            TaskRepoError::Corrupt(Box::new(CorruptRowDetail {
+                id: expected_proposal.task_id.to_string(),
+                reason: format!("steps_completed value {steps_completed} is out of valid range"),
+            }))
+        })?;
+        if steps_completed_u32 >= proposal.step_no {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::StepAlreadyConcluded {
+                    step_no: proposal.step_no,
+                    steps_completed: steps_completed_u32,
+                },
+            ));
+        }
+        if proposal.status != "approved" {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                if proposal.status == "pending" {
+                    ProposalApprovalRefusal::IneligibleReplacement {
+                        detail:
+                            "cannot use read-recovery replacement on an unapproved pending proposal"
+                                .to_owned(),
+                    }
+                } else {
+                    ProposalApprovalRefusal::ProposalAlreadyDecided {
+                        status: proposal.status,
+                    }
+                },
+            ));
+        }
+
+        struct PriorRow {
+            digest: Vec<u8>,
+            capability: String,
+            target: Option<String>,
+            params: String,
+            issued_at_ms: i64,
+            expires_at_ms: i64,
+            consumed_at_ms: Option<i64>,
+            proposal_id: Option<String>,
+        }
+        let prior: Option<PriorRow> = tx
+            .query_row(
+                "SELECT digest, capability, target, params, issued_at_ms, expires_at_ms,
+                        consumed_at_ms, proposal_id
+                   FROM task_approvals
+                  WHERE task_id = ?1 AND step_no = ?2 AND attempt_no = ?3;",
+                rusqlite::params![
+                    expected_proposal.task_id.as_str(),
+                    expected_proposal.step_no,
+                    expected_proposal.attempt_no
+                ],
+                |r| {
+                    Ok(PriorRow {
+                        digest: r.get(0)?,
+                        capability: r.get(1)?,
+                        target: r.get(2)?,
+                        params: r.get(3)?,
+                        issued_at_ms: r.get(4)?,
+                        expires_at_ms: r.get(5)?,
+                        consumed_at_ms: r.get(6)?,
+                        proposal_id: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(prior) = prior else {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::ApprovalNotFound,
+            ));
+        };
+        if let Some(consumed_at_ms) = prior.consumed_at_ms {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::AlreadyConsumed { consumed_at_ms },
+            ));
+        }
+        if prior.proposal_id.as_deref() != Some(expected_proposal.proposal_id) {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::ApprovalProposalMismatch {
+                    found_proposal_id: prior.proposal_id,
+                    expected_proposal_id: expected_proposal.proposal_id.to_owned(),
+                },
+            ));
+        }
+        if prior.capability != expected_proposal.capability
+            || prior.target.as_deref() != expected_proposal.target
+            || prior.params != expected_proposal.params
+        {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::ApprovalActionMismatch {
+                    detail: "existing approval action tuple does not match proposal".to_owned(),
+                },
+            ));
+        }
+        if prior.digest.as_slice() != prior_digest.as_slice()
+            || prior.issued_at_ms != expected_prior.issued_at_ms
+            || prior.expires_at_ms != expected_prior.expires_at_ms
+        {
+            return Err(mismatch(
+                "approval-digest-mismatch",
+                "stored approval does not match expected prior approval for read recovery"
+                    .to_owned(),
+            ));
+        }
+
+        let replaced = tx.execute(
+            "UPDATE task_approvals
+                SET digest         = ?4,
+                    capability     = ?5,
+                    target         = ?6,
+                    params         = ?7,
+                    issued_at_ms   = ?8,
+                    expires_at_ms  = ?9,
+                    consumed_at_ms = NULL,
+                    proposal_id    = ?10
+              WHERE task_id = ?1
+                AND step_no = ?2
+                AND attempt_no = ?3
+                AND consumed_at_ms IS NULL
+                AND digest = ?13
+                AND issued_at_ms = ?14
+                AND expires_at_ms = ?15
+                AND proposal_id = ?10
+                AND capability = 'filesystem/read-text'
+                AND target IS ?6
+                AND params = ?7
+                AND EXISTS (
+                      SELECT 1 FROM task_proposals p
+                       WHERE p.proposal_id = ?10
+                         AND p.task_id = ?1
+                         AND p.step_no = ?2
+                         AND p.attempt_no = ?3
+                         AND p.capability = 'filesystem/read-text'
+                         AND p.target IS ?6
+                         AND p.params = ?7
+                         AND p.proposer = ?11
+                         AND p.authority_root IS ?12
+                         AND p.status = 'approved'
+                    )
+                AND EXISTS (
+                      SELECT 1 FROM tasks t
+                       WHERE t.id = ?1
+                         AND t.state = 'waiting-for-user'
+                         AND t.cancel_requested_at_ms IS NULL
+                         AND t.steps_completed < ?2
+                    );",
+            rusqlite::params![
+                replacement.task_id.as_str(),
+                replacement.step_no,
+                replacement.attempt_no,
+                new_digest.as_slice(),
+                replacement.capability,
+                replacement.target,
+                replacement.params,
+                replacement.issued_at_ms,
+                replacement.expires_at_ms,
+                expected_proposal.proposal_id,
+                expected_proposal.proposer_json,
+                expected_proposal.authority_root,
+                prior_digest.as_slice(),
+                expected_prior.issued_at_ms,
+                expected_prior.expires_at_ms,
+            ],
+        )?;
+        if replaced == 0 {
+            tx.commit()?;
+            return Ok(ProposalApprovalOutcome::Refused(
+                ProposalApprovalRefusal::IneligibleReplacement {
+                    detail: "existing read approval could not be replaced for recovery".to_owned(),
+                },
+            ));
+        }
+
+        finish_approval_replacement(&tx, expected_proposal, now_ms)?;
+        let updated_proposal = load_updated_proposal(&tx, expected_proposal.proposal_id)?;
+        tx.commit()?;
+        Ok(ProposalApprovalOutcome::ReplacedForReadRecovery {
+            proposal: updated_proposal,
+        })
     }
 
     /// Records a human decision on a proposal.
@@ -3397,6 +4784,7 @@ impl<'a> TaskRepository<'a> {
     ///
     /// [`TaskRepoError::NoSuchProposal`], [`TaskRepoError::ProposalNotInState`] if it
     /// was already decided, or any SQLite error.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn decide_proposal(
         &mut self,
         id: &str,
@@ -3518,93 +4906,254 @@ impl<'a> TaskRepository<'a> {
     /// proposal or the task is not where it must be, or [`TaskRepoError::NotFound`]
     /// when the attempt has no unconsumed approval. All three are refusals, and all
     /// three roll the transaction back, so no lease is granted.
+    /// Takes the execution lease **and** spends the approval in one transaction,
+    /// enforcing exact binding across task, proposal, approval, digest, expiry, and
+    /// cancellation state.
+    ///
+    /// # Errors
+    ///
+    /// [`TaskRepoError::NoSuchProposal`], [`TaskRepoError::TaskCancelled`],
+    /// [`TaskRepoError::ProposalNotInState`], [`TaskRepoError::ApprovalBindingMismatch`],
+    /// [`TaskRepoError::InvalidDigest`], [`TaskRepoError::NotFound`], or any SQLite error.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_execution_spending_approval(
         &mut self,
-        proposal_id: &str,
+        expected: &ExpectedExecutionApproval<'_>,
         worker: &str,
         now_ms: i64,
         lease_ms: i64,
     ) -> Result<ExecutionClaim, TaskRepoError> {
+        let ep = &expected.proposal;
+        let ea = &expected.approval;
+        let mismatch =
+            |reason: &'static str, detail: String| TaskRepoError::ApprovalBindingMismatch {
+                id: ep.task_id.to_string(),
+                proposal_id: ep.proposal_id.to_owned(),
+                reason,
+                detail,
+            };
+
+        if ea.task_id != ep.task_id || ea.proposal_id != ep.proposal_id {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                "expected approval does not name expected proposal/task".to_owned(),
+            ));
+        }
+        if ea.step_no != ep.step_no || ea.attempt_no != ep.attempt_no {
+            return Err(mismatch(
+                "approval-step-mismatch",
+                "expected approval step/attempt disagrees with expected proposal".to_owned(),
+            ));
+        }
+        if ea.capability != ep.capability || ea.target != ep.target || ea.params != ep.params {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                "expected approval action tuple disagrees with expected proposal".to_owned(),
+            ));
+        }
+        let expected_digest = parse_approval_digest(ea.digest_hex)?;
+
         let tx = self.tx()?;
 
-        // Read the whole proposal inside the transaction. The old code read four fields
-        // here and re-read the row after commit to build `ExecutionClaim`; that second read
-        // could fail after the authorization was already spent, leaving the caller unable
-        // to tell whether execution had begun. Constructing the value from this read makes
-        // the commit the only point of no return.
+        // Read the whole proposal inside the IMMEDIATE transaction so the commit is the
+        // only point of no return and every column is checked atomically.
         let proposal: Option<ProposalRow> = tx
             .query_row(
                 "SELECT proposal_id, task_id, attempt_no, step_no, capability, target, params,
                         proposer, authority_root, created_at_ms, status, decided_at_ms
                    FROM task_proposals WHERE proposal_id = ?1;",
-                rusqlite::params![proposal_id],
-                |r| {
-                    Ok(ProposalRow {
-                        proposal_id: r.get(0)?,
-                        task_id: TaskId::new(r.get::<_, String>(1)?.as_str()),
-                        attempt_no: r.get::<_, i64>(2)? as u32,
-                        step_no: r.get::<_, i64>(3)? as u32,
-                        capability: r.get(4)?,
-                        target: r.get(5)?,
-                        params: r.get(6)?,
-                        proposer_json: r.get(7)?,
-                        authority_root: r.get(8)?,
-                        created_at_ms: r.get(9)?,
-                        status: r.get(10)?,
-                        decided_at_ms: r.get(11)?,
-                    })
-                },
+                rusqlite::params![ep.proposal_id],
+                decode_proposal_row,
             )
             .optional()?;
         let Some(proposal) = proposal else {
-            return Err(TaskRepoError::NoSuchProposal(proposal_id.to_owned()));
+            return Err(TaskRepoError::NoSuchProposal(ep.proposal_id.to_owned()));
         };
+        if proposal.task_id != *ep.task_id {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                format!(
+                    "proposal {} belongs to task {}, expected {}",
+                    ep.proposal_id, proposal.task_id, ep.task_id
+                ),
+            ));
+        }
+        if proposal.step_no != ep.step_no || proposal.attempt_no != ep.attempt_no {
+            return Err(mismatch(
+                "approval-step-mismatch",
+                format!(
+                    "proposal {} step/attempt ({}, {}) does not match expected ({}, {})",
+                    ep.proposal_id,
+                    proposal.step_no,
+                    proposal.attempt_no,
+                    ep.step_no,
+                    ep.attempt_no
+                ),
+            ));
+        }
+        if proposal.proposer_json != ep.proposer_json
+            || proposal.authority_root.as_deref() != ep.authority_root
+        {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                format!(
+                    "proposal {} origin or authority root does not match expected execution binding",
+                    ep.proposal_id
+                ),
+            ));
+        }
+        if proposal.capability != ep.capability
+            || proposal.target.as_deref() != ep.target
+            || proposal.params != ep.params
+        {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                format!(
+                    "proposal {} action tuple does not match expected execution binding",
+                    ep.proposal_id
+                ),
+            ));
+        }
         if proposal.status != "approved" {
             return Err(TaskRepoError::ProposalNotInState {
-                id: proposal_id.to_owned(),
+                id: ep.proposal_id.to_owned(),
                 status: proposal.status.clone(),
                 expected: "approved",
             });
         }
 
-        let task = proposal.task_id.clone();
-        let task_id = task.clone();
-        let attempt = proposal.attempt_no;
-        let step_no = proposal.step_no;
-        let from: String = tx.query_row(
-            "SELECT state FROM tasks WHERE id = ?1;",
-            rusqlite::params![task_id.as_str()],
-            |r| r.get(0),
-        )?;
+        let task_row: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT state, cancel_requested_at_ms FROM tasks WHERE id = ?1;",
+                rusqlite::params![ep.task_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((from, cancel_requested_at_ms)) = task_row else {
+            return Err(TaskRepoError::NotFound(ep.task_id.to_string()));
+        };
         let state = TaskState::from_wire_str(&from)
-            .ok_or_else(|| unknown_state(task_id.to_string(), from.clone()))?;
+            .ok_or_else(|| unknown_state(ep.task_id.to_string(), from))?;
+        if cancel_requested_at_ms.is_some() {
+            return Err(TaskRepoError::TaskCancelled {
+                id: ep.task_id.to_string(),
+            });
+        }
         if state != TaskState::WaitingForUser {
             return Err(TaskRepoError::ProposalNotInState {
-                id: proposal_id.to_owned(),
+                id: ep.proposal_id.to_owned(),
                 status: format!("task is {}", state.as_wire_str()),
                 expected: "waiting-for-user",
             });
         }
 
-        // The approval must exist, and must be unconsumed. Its row count is checked like
-        // every other conditional mutation in this file, so "no row" cannot read as
-        // "spent successfully" -- which is the failure this whole operation exists to
-        // prevent.
-        // A proposal-bound (v4) approval can only spend itself on that exact proposal.
-        // A legacy row has no proposal id and keeps its content-bound semantics; it is
-        // never promoted to an exact binding by this fence.
+        // Read the stored approval row inside the same IMMEDIATE transaction before the
+        // conditional UPDATE so every failure mode reports a typed, non-generic refusal.
+        let stored_approval: Option<ApprovalRow> = tx
+            .query_row(
+                "SELECT task_id, attempt_no, hex(digest), step_no, capability, target, params,
+                        issued_at_ms, expires_at_ms, consumed_at_ms, proposal_id
+                   FROM task_approvals
+                  WHERE task_id = ?1 AND step_no = ?2 AND attempt_no = ?3;",
+                rusqlite::params![ep.task_id.as_str(), ep.step_no, ep.attempt_no],
+                decode_approval,
+            )
+            .optional()?;
+        let Some(stored_approval) = stored_approval else {
+            return Err(TaskRepoError::NotFound(format!(
+                "{} step {} attempt {} has no unconsumed approval",
+                ep.task_id, ep.step_no, ep.attempt_no
+            )));
+        };
+        if stored_approval.consumed_at_ms.is_some() {
+            return Err(mismatch(
+                "approval-already-used",
+                "the approval for this attempt has already been consumed".to_owned(),
+            ));
+        }
+        if stored_approval.proposal_id.as_deref() != Some(ea.proposal_id) {
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                format!(
+                    "stored approval proposal_id {:?} does not match expected {:?}",
+                    stored_approval.proposal_id, ea.proposal_id
+                ),
+            ));
+        }
+        if stored_approval.task_id != *ea.task_id
+            || stored_approval.step_no != ea.step_no
+            || stored_approval.attempt_no != ea.attempt_no
+        {
+            return Err(mismatch(
+                "approval-step-mismatch",
+                "stored approval step/attempt does not match expected execution".to_owned(),
+            ));
+        }
+        if stored_approval.capability != ea.capability
+            || stored_approval.target.as_deref() != ea.target
+            || stored_approval.params != ea.params
+        {
+            return Err(mismatch(
+                "approval-action-mismatch",
+                "stored approval action tuple does not match expected execution".to_owned(),
+            ));
+        }
+        let stored_digest = parse_approval_digest(&stored_approval.digest_hex)?;
+        if stored_digest != expected_digest
+            || stored_approval.issued_at_ms != ea.issued_at_ms
+            || stored_approval.expires_at_ms != ea.expires_at_ms
+        {
+            return Err(mismatch(
+                "approval-digest-mismatch",
+                "stored approval digest or validity window does not match expected binding"
+                    .to_owned(),
+            ));
+        }
+        if now_ms >= stored_approval.expires_at_ms {
+            return Err(mismatch(
+                "approval-expired",
+                format!(
+                    "the approval for this attempt expired at {}",
+                    stored_approval.expires_at_ms
+                ),
+            ));
+        }
+
+        // Strict single-use conditional UPDATE repeating every approval predicate in SQL
+        // (including nullable `target IS ?7` and non-null exact `proposal_id = ?5`).
         let consumed = tx.execute(
             "UPDATE task_approvals SET consumed_at_ms = ?4
-              WHERE task_id = ?1 AND step_no = ?2 AND attempt_no = ?3
+              WHERE task_id = ?1
+                AND step_no = ?2
+                AND attempt_no = ?3
                 AND consumed_at_ms IS NULL
-                AND (proposal_id IS NULL OR proposal_id = ?5);",
-            rusqlite::params![task_id.as_str(), step_no, attempt, now_ms, proposal_id,],
+                AND proposal_id = ?5
+                AND capability = ?6
+                AND target IS ?7
+                AND params = ?8
+                AND digest = ?9
+                AND issued_at_ms = ?10
+                AND expires_at_ms = ?11
+                AND expires_at_ms > ?4;",
+            rusqlite::params![
+                ea.task_id.as_str(),
+                ea.step_no,
+                ea.attempt_no,
+                now_ms,
+                ea.proposal_id,
+                ea.capability,
+                ea.target,
+                ea.params,
+                expected_digest.as_slice(),
+                ea.issued_at_ms,
+                ea.expires_at_ms,
+            ],
         )?;
         if consumed == 0 {
-            return Err(TaskRepoError::NotFound(format!(
-                "{task_id} step {step_no} attempt {attempt} has no unconsumed approval"
-            )));
+            return Err(mismatch(
+                "approval-proposal-mismatch",
+                "approval failed conditional consumption check".to_owned(),
+            ));
         }
 
         let claim_generation: Option<i64> = tx
@@ -3615,61 +5164,81 @@ impl<'a> TaskRepository<'a> {
                     lease_expires_at_ms = ?3,
                     claim_generation = claim_generation + 1,
                     updated_at_ms = ?4
-              WHERE id = ?1 AND state = 'waiting-for-user'
+              WHERE id = ?1
+                AND state = 'waiting-for-user'
+                AND cancel_requested_at_ms IS NULL
+                AND EXISTS (
+                      SELECT 1 FROM task_proposals p
+                       WHERE p.proposal_id = ?5
+                         AND p.task_id = ?1
+                         AND p.step_no = ?6
+                         AND p.attempt_no = ?7
+                         AND p.status = 'approved'
+                         AND p.capability = ?8
+                         AND p.target IS ?9
+                         AND p.params = ?10
+                         AND p.proposer = ?11
+                         AND p.authority_root IS ?12
+                    )
              RETURNING claim_generation;",
                 rusqlite::params![
-                    task_id.as_str(),
+                    ep.task_id.as_str(),
                     worker,
                     now_ms.saturating_add(lease_ms),
-                    now_ms
+                    now_ms,
+                    ep.proposal_id,
+                    ep.step_no,
+                    ep.attempt_no,
+                    ep.capability,
+                    ep.target,
+                    ep.params,
+                    ep.proposer_json,
+                    ep.authority_root,
                 ],
                 |r| r.get(0),
             )
             .optional()?;
         let Some(claim_generation) = claim_generation else {
             return Err(TaskRepoError::ProposalNotInState {
-                id: proposal_id.to_owned(),
-                status: "the task stopped matching before the execution lease was taken".to_owned(),
+                id: ep.proposal_id.to_owned(),
+                status:
+                    "the task or proposal stopped matching before the execution lease was taken"
+                        .to_owned(),
                 expected: "waiting-for-user",
             });
         };
 
-        // Bind the attempt that the earlier claim created to the exact proposal and the
-        // generation that authorizes *this* dispatch. Both the claim and the approval
-        // were taken under an earlier generation, so leaving the attempt unbound would
-        // make the dispatch unattributable. The row-count fence means an attempt that is
-        // missing or claimed by a different worker refuses the whole transaction: approval
-        // consumption and the generation change roll back with it.
         let bound = tx.execute(
             "UPDATE task_attempts
                 SET claim_generation = ?1, proposal_id = ?2, authorization_source = ?3
               WHERE task_id = ?4 AND step_no = ?5 AND attempt_no = ?6 AND worker = ?7;",
             rusqlite::params![
                 claim_generation,
-                proposal_id,
+                ep.proposal_id,
                 AuthorizationSource::ApprovedProposal.as_str(),
-                task_id.as_str(),
-                step_no,
-                attempt,
+                ep.task_id.as_str(),
+                ep.step_no,
+                ep.attempt_no,
                 worker,
             ],
         )?;
         if bound == 0 {
             return Err(TaskRepoError::NotFound(format!(
-                "{task_id} step {step_no} attempt {attempt} has no attempt record to bind to proposal {proposal_id}"
+                "{} step {} attempt {} has no attempt record to bind to proposal {}",
+                ep.task_id, ep.step_no, ep.attempt_no, ep.proposal_id
             )));
         }
 
         log(
             &tx,
-            Some(&task),
+            Some(&proposal.task_id),
             now_ms,
             "approved-execution-begun",
             Some(state),
             Some(TaskState::Running),
             Some(worker),
-            Some(attempt),
-            Some(proposal_id),
+            Some(ep.attempt_no),
+            Some(ep.proposal_id),
         )?;
         tx.commit()?;
         Ok(ExecutionClaim {
@@ -3695,6 +5264,7 @@ impl<'a> TaskRepository<'a> {
     /// # Errors
     ///
     /// As [`Self::begin_execution_spending_approval`], minus the approval precondition.
+    #[cfg(any(test, feature = "test-support"))]
     #[deprecated(
         since = "0.1.0",
         note = "use `begin_execution_spending_approval`: taking a lease without spending the                 approval leaves the two able to disagree"
@@ -3764,7 +5334,7 @@ impl<'a> TaskRepository<'a> {
                     lease_expires_at_ms = ?3,
                     claim_generation = claim_generation + 1,
                     updated_at_ms = ?4
-              WHERE id = ?1 AND state = 'waiting-for-user'
+              WHERE id = ?1 AND state = 'waiting-for-user' AND cancel_requested_at_ms IS NULL
              RETURNING claim_generation;",
                 rusqlite::params![
                     task_id.as_str(),
@@ -4036,6 +5606,9 @@ impl<'a> TaskRepository<'a> {
     pub fn recover(&mut self, now_ms: i64) -> Result<u64, TaskRepoError> {
         let tx = self.tx()?;
 
+        // Pass 1: orphaned `running` tasks that still held a lease.
+        // Precedence: effect uncertainty -> pending cancellation request -> exhausted
+        // retries -> requeue to `pending`.
         let orphaned: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM tasks
@@ -4043,30 +5616,9 @@ impl<'a> TaskRepository<'a> {
                   ORDER BY id;",
             )?;
             stmt.query_map([], |r| r.get::<_, String>(0))?
-                .filter_map(Result::ok)
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?
         };
         for id in &orphaned {
-            // The `EXISTS` sub-select is what makes this TP-2 rather than a
-            // blanket "any effect means stuck". See the table above for why
-            // `not-performed` is excluded and every other status is not.
-            //
-            // `e.idempotent` is the *effect's* repeat-safety, not `tasks.idempotent`.
-            // That is deliberate and load-bearing: the task's own flag answers "may this
-            // task be re-run as a unit", which is not the question. A task is created
-            // before the capability that will run on it is chosen -- and the daemon's
-            // `task/create` defaults to a `query` kind -- so most tasks are flagged
-            // idempotent at the task level no matter what they are about to do. Reading
-            // it here would leave this hole wide open. V-92 already reached the same
-            // conclusion for the same reason, reading the capability's declaration
-            // rather than the task row; the dispatcher is the only place that knows it,
-            // so it is written into the ledger at reservation time.
-            //
-            // It is evaluated once, in the `uncertainty` CTE, and referenced
-            // afterwards. Writing the sub-select out per column would be three
-            // copies of the load-bearing predicate, and two of them have to agree
-            // with the first or the row ends up internally contradictory -- a task
-            // settled into `needs-verification` with a `dead_lettered_at_ms`, say.
             tx.execute(
                 "WITH uncertainty AS (
                      SELECT t.id AS id,
@@ -4085,14 +5637,24 @@ impl<'a> TaskRepository<'a> {
                     SET state = CASE
                                   WHEN (SELECT uncertain FROM uncertainty) = 1
                                     THEN 'needs-verification'
+                                  WHEN cancel_requested_at_ms IS NOT NULL
+                                    THEN 'cancelled'
                                   WHEN attempts >= max_attempts THEN 'dead-lettered'
                                   ELSE 'pending'
                                 END,
                         lease_holder = NULL,
                         lease_expires_at_ms = NULL,
                         updated_at_ms = ?2,
+                        completed_at_ms = CASE
+                                  WHEN (SELECT uncertain FROM uncertainty) = 1
+                                    THEN completed_at_ms
+                                  WHEN cancel_requested_at_ms IS NOT NULL
+                                    THEN ?2
+                                  ELSE completed_at_ms END,
                         dead_lettered_at_ms = CASE
                                   WHEN (SELECT uncertain FROM uncertainty) = 1
+                                    THEN dead_lettered_at_ms
+                                  WHEN cancel_requested_at_ms IS NOT NULL
                                     THEN dead_lettered_at_ms
                                   WHEN attempts >= max_attempts THEN ?2
                                   ELSE dead_lettered_at_ms END,
@@ -4104,9 +5666,6 @@ impl<'a> TaskRepository<'a> {
                 rusqlite::params![id, now_ms, Self::UNCERTAIN_RECOVERY_REASON],
             )?;
 
-            // Read back to name the event. The state was already decided by the
-            // statement above; this is bookkeeping, and it happens inside the same
-            // transaction so the two cannot disagree.
             let settled: String = tx.query_row(
                 "SELECT state FROM tasks WHERE id = ?1;",
                 rusqlite::params![id],
@@ -4115,21 +5674,99 @@ impl<'a> TaskRepository<'a> {
             let to = TaskState::from_wire_str(&settled)
                 .ok_or_else(|| unknown_state(id.to_owned(), settled.clone()))?;
 
-            // The attempt never finished; record that, so "we do not know whether
-            // the work happened" is visible rather than assumed to have succeeded.
-            //
-            // Scoped to the same `(step_no, attempt_no)` the state decision above used,
-            // rather than to `task_id` alone. A task holds one lease, so today only one
-            // attempt can be unfinished -- but "today only one" is a property of the
-            // lease, not of the table, and this statement was relying on it to close
-            // rows it never named. Naming the identity removes the reliance.
-            //
-            // `steps_completed + 1` and `attempts` are read from the task row rather
-            // than passed in, so the scope cannot drift from the scope the decision used:
-            // both come out of the same `tasks` row inside this statement.
             tx.execute(
                 "UPDATE task_attempts
                     SET finished_at_ms = ?2, outcome = 'recovered', error = 'owner lost'
+                  WHERE task_id = ?1
+                    AND step_no = (SELECT steps_completed + 1 FROM tasks WHERE id = ?1)
+                    AND attempt_no = (SELECT attempts FROM tasks WHERE id = ?1)
+                    AND finished_at_ms IS NULL;",
+                rusqlite::params![id, now_ms],
+            )?;
+            let (kind, detail) = match to {
+                TaskState::NeedsVerification => (
+                    "needs-verification-recovered",
+                    Some(Self::UNCERTAIN_RECOVERY_REASON),
+                ),
+                TaskState::Cancelled => ("cancelled", Some("cancellation recovered")),
+                _ => ("recovered", Some("lease orphaned by restart")),
+            };
+            log(
+                &tx,
+                Some(&TaskId::new(id)),
+                now_ms,
+                kind,
+                Some(TaskState::Running),
+                Some(to),
+                None,
+                None,
+                detail,
+            )?;
+        }
+
+        // Pass 2: converge any remaining non-terminal task carrying a durable
+        // cancellation request (`Tx1` committed without `Tx2`). Still obeys effect-uncertainty
+        // precedence so uncertain non-idempotent effects enter `needs-verification`.
+        let cancelled_pending: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, state FROM tasks
+                  WHERE cancel_requested_at_ms IS NOT NULL
+                    AND state IN ('pending', 'running', 'waiting-for-user',
+                                  'waiting-for-external', 'awaiting-next-step')
+                  ORDER BY id;",
+            )?;
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for (id, from_raw) in &cancelled_pending {
+            let from_state = TaskState::from_wire_str(from_raw)
+                .ok_or_else(|| unknown_state(id.to_owned(), from_raw.clone()))?;
+            let uncertain: i64 = tx.query_row(
+                "SELECT EXISTS (
+                     SELECT 1
+                       FROM tasks t
+                       JOIN task_effects e ON e.task_id = t.id
+                      WHERE t.id = ?1
+                        AND (e.step_no IS NULL OR e.step_no = t.steps_completed + 1)
+                        AND e.attempt_no = t.attempts
+                        AND e.status <> 'not-performed'
+                        AND e.idempotent = 0
+                 );",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )?;
+            let (to, kind, detail) = if uncertain != 0 {
+                tx.execute(
+                    "UPDATE tasks
+                        SET state = 'needs-verification',
+                            lease_holder = NULL,
+                            lease_expires_at_ms = NULL,
+                            updated_at_ms = ?2,
+                            last_error = COALESCE(last_error, ?3)
+                      WHERE id = ?1;",
+                    rusqlite::params![id, now_ms, Self::UNCERTAIN_RECOVERY_REASON],
+                )?;
+                (
+                    TaskState::NeedsVerification,
+                    "needs-verification-recovered",
+                    Self::UNCERTAIN_RECOVERY_REASON,
+                )
+            } else {
+                tx.execute(
+                    "UPDATE tasks
+                        SET state = 'cancelled',
+                            lease_holder = NULL,
+                            lease_expires_at_ms = NULL,
+                            updated_at_ms = ?2,
+                            completed_at_ms = ?2
+                      WHERE id = ?1;",
+                    rusqlite::params![id, now_ms],
+                )?;
+                (TaskState::Cancelled, "cancelled", "cancellation recovered")
+            };
+            tx.execute(
+                "UPDATE task_attempts
+                    SET finished_at_ms = ?2, outcome = 'recovered', error = 'cancelled'
                   WHERE task_id = ?1
                     AND step_no = (SELECT steps_completed + 1 FROM tasks WHERE id = ?1)
                     AND attempt_no = (SELECT attempts FROM tasks WHERE id = ?1)
@@ -4140,39 +5777,26 @@ impl<'a> TaskRepository<'a> {
                 &tx,
                 Some(&TaskId::new(id)),
                 now_ms,
-                // Three distinct events rather than one, because `recovered` alone
-                // cannot answer the question that matters afterwards: may this be
-                // run again? `needs-verification-recovered` is the one that says a
-                // person has to decide, and it is the only one that may ever name
-                // `needs-verification`.
-                if to == TaskState::NeedsVerification {
-                    "needs-verification-recovered"
-                } else {
-                    "recovered"
-                },
-                Some(TaskState::Running),
+                kind,
+                Some(from_state),
                 Some(to),
                 None,
                 None,
-                Some(if to == TaskState::NeedsVerification {
-                    Self::UNCERTAIN_RECOVERY_REASON
-                } else {
-                    "lease orphaned by restart"
-                }),
+                Some(detail),
             )?;
         }
 
-        // Anything pending that is past its budget is dead-lettered, for the same
-        // reason: leaving it claimable would make `claim` refuse it forever while
-        // it sits in the table looking like work.
+        // Pass 3: non-cancelled `pending` tasks past their budget are dead-lettered.
         let stranded: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT id FROM tasks
-                  WHERE state = 'pending' AND attempts >= max_attempts ORDER BY id;",
+                  WHERE state = 'pending'
+                    AND attempts >= max_attempts
+                    AND cancel_requested_at_ms IS NULL
+                  ORDER BY id;",
             )?;
             stmt.query_map([], |r| r.get::<_, String>(0))?
-                .filter_map(Result::ok)
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?
         };
         for id in &stranded {
             dead_letter(&tx, id, now_ms, "retry budget exhausted")?;
@@ -4190,7 +5814,10 @@ impl<'a> TaskRepository<'a> {
         }
 
         tx.commit()?;
-        Ok(u64::try_from(orphaned.len() + stranded.len()).unwrap_or(u64::MAX))
+        Ok(
+            u64::try_from(orphaned.len() + cancelled_pending.len() + stranded.len())
+                .unwrap_or(u64::MAX),
+        )
     }
 
     // ---------------------------------------------------------------- effects
@@ -4247,6 +5874,7 @@ impl<'a> TaskRepository<'a> {
                 SELECT 1 FROM tasks
                  WHERE id = ?1
                    AND state = 'running'
+                   AND cancel_requested_at_ms IS NULL
                    AND lease_holder = ?2
                    AND lease_expires_at_ms IS NOT NULL
                    AND lease_expires_at_ms > ?3
@@ -4279,6 +5907,7 @@ impl<'a> TaskRepository<'a> {
                     SELECT 1 FROM tasks
                      WHERE id = ?2
                        AND state = 'running'
+                       AND cancel_requested_at_ms IS NULL
                        AND lease_holder = ?3
                        AND lease_expires_at_ms IS NOT NULL
                        AND lease_expires_at_ms > ?4
@@ -4449,6 +6078,7 @@ impl<'a> TaskRepository<'a> {
     ///
     /// [`TaskRepoError::AlreadyExists`] if this attempt already has an approval, or
     /// any SQLite error.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_approval(&mut self, approval: &ApprovalRow) -> Result<(), TaskRepoError> {
         let tx = self.tx()?;
         // An approval must speak for a step its task actually has. Checked before the
@@ -4520,6 +6150,7 @@ impl<'a> TaskRepository<'a> {
     /// `::InvalidComposition` if the step is not one the task has, or any SQLite error. A
     /// refusal is **not** an error — it is [`ApprovalOutcome::Refused`], so the caller can
     /// report which of the two reasons applies instead of parsing a message.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_approval_replacing_expired(
         &mut self,
         approval: &ApprovalRow,
@@ -4702,6 +6333,7 @@ impl<'a> TaskRepository<'a> {
     /// Takes the step for the same reason [`Self::approval_for_attempt`] does: consuming
     /// an approval is claiming *that* approval, and an attempt number on its own names
     /// one attempt per step rather than one attempt overall.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn consume_approval(
         &mut self,
         task_id: &TaskId,
@@ -4747,6 +6379,7 @@ impl<'a> TaskRepository<'a> {
     /// # Errors
     ///
     /// Any SQLite error.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn delete_approval(
         &mut self,
         task_id: &TaskId,
@@ -5515,6 +7148,23 @@ fn is_unique_violation(n: &usize) -> bool {
     *n == 0
 }
 
+fn decode_proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRow> {
+    Ok(ProposalRow {
+        proposal_id: r.get(0)?,
+        task_id: TaskId::new(r.get::<_, String>(1)?.as_str()),
+        attempt_no: r.get::<_, i64>(2)? as u32,
+        step_no: r.get::<_, i64>(3)? as u32,
+        capability: r.get(4)?,
+        target: r.get(5)?,
+        params: r.get(6)?,
+        proposer_json: r.get(7)?,
+        authority_root: r.get(8)?,
+        created_at_ms: r.get(9)?,
+        status: r.get(10)?,
+        decided_at_ms: r.get(11)?,
+    })
+}
+
 /// Inserts an approval row, distinguishing a duplicate from every other failure.
 ///
 /// V-94. `record_approval` used `INSERT OR IGNORE`, and `OR IGNORE` resolves NOT NULL,
@@ -5641,7 +7291,7 @@ pub const APPROVAL_DIGEST_BYTES: usize = 32;
 /// more ASCII character is exactly 64 bytes, passes both gates, and puts byte 62 inside
 /// the multi-byte character. It was not reachable from the daemon, whose only production
 /// digest is hex it encoded itself from trusted bytes, but
-/// [`TaskRepository::record_approval`] and [`crate::DurableEngine`] are public, and a
+/// [`TaskRepository::approve_proposal`] and [`crate::DurableEngine`] are public, and a
 /// `Result`-returning parser that panics on malformed input is a contract violation
 /// whatever its callers happen to do.
 ///
@@ -6581,6 +8231,311 @@ mod tests {
         assert!(
             req.expect("req") < act.expect("act"),
             "the request must come first: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn detailed_cancellation_distinguishes_completed_from_already_terminal() {
+        let mut c = mem();
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        assert_eq!(
+            repo.request_cancel_detailed(&tid("t"), NOW)
+                .expect("first cancel"),
+            CancellationDisposition::Completed
+        );
+        assert_eq!(
+            repo.request_cancel_detailed(&tid("t"), NOW + 1)
+                .expect("repeat cancel"),
+            CancellationDisposition::AlreadyTerminal
+        );
+        let kinds: Vec<String> = repo
+            .events_for(&tid("t"))
+            .expect("events")
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds.iter().filter(|k| *k == "cancelled").count(),
+            1,
+            "the terminal transition is recorded once"
+        );
+    }
+
+    #[test]
+    fn detailed_cancellation_reports_a_refusal_before_the_durable_request() {
+        let mut c = mem();
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let ClaimOutcome::Claimed(_) = repo.claim("w", NOW, LEASE).expect("claim") else {
+            panic!("expected a claim");
+        };
+        assert!(
+            repo.reserve_effect("key", &tid("t"), "w", 1, 1, 1, "step", false, NOW)
+                .expect("reserve")
+                .is_some()
+        );
+        let err = repo
+            .request_cancel_detailed(&tid("t"), NOW + 1)
+            .expect_err("an unresolved effect blocks tx1");
+        assert!(
+            matches!(
+                err,
+                CancellationFailure::Refused(TaskRepoError::EffectOutcomeUnresolved { .. })
+            ),
+            "{err:?}"
+        );
+        let row = repo.get(&tid("t")).expect("get").expect("present");
+        assert_eq!(row.cancel_requested_at_ms, None);
+        assert_eq!(row.state, TaskState::Running);
+    }
+
+    #[test]
+    fn detailed_cancellation_reports_a_committed_request_when_finalization_fails() {
+        let mut c = mem();
+        c.execute_batch(
+            "CREATE TRIGGER test_fail_cancel_tx2
+             BEFORE UPDATE ON tasks
+             WHEN NEW.state = 'cancelled'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated tx2 failure');
+             END;",
+        )
+        .expect("install trigger");
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let err = repo
+            .request_cancel_detailed(&tid("t"), NOW + 1)
+            .expect_err("tx2 fails after tx1 commits");
+        assert!(
+            matches!(err, CancellationFailure::FinalizationFailed(_)),
+            "{err:?}"
+        );
+        let row = repo.get(&tid("t")).expect("get").expect("present");
+        assert!(
+            row.cancel_requested_at_ms.is_some(),
+            "tx1 must have committed the durable request"
+        );
+        assert_ne!(
+            row.state,
+            TaskState::Cancelled,
+            "tx2 must not have committed"
+        );
+    }
+
+    /// Phase C.1 F-01: Tx2 must not report `Completed` (or log a `cancelled`
+    /// event) when its UPDATEs transitioned zero rows. The trigger plays the
+    /// concurrent writer that completes the task after Tx1 commits but before
+    /// Tx2 runs: Tx2's state predicate then matches nothing.
+    #[test]
+    fn detailed_cancellation_zero_row_tx2_is_not_completed_and_logs_no_cancelled_event() {
+        let mut c = mem();
+        c.execute_batch(
+            "CREATE TRIGGER test_complete_between_cancel_txs
+             AFTER UPDATE OF cancel_requested_at_ms ON tasks
+             WHEN NEW.cancel_requested_at_ms IS NOT NULL
+              AND OLD.cancel_requested_at_ms IS NULL
+             BEGIN
+                 UPDATE tasks SET state = 'completed' WHERE id = NEW.id;
+             END;",
+        )
+        .expect("install trigger");
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let disposition = repo
+            .request_cancel_detailed(&tid("t"), NOW + 1)
+            .expect("zero-row tx2 is classified, not an error");
+        assert_eq!(
+            disposition,
+            CancellationDisposition::AlreadyTerminal,
+            "the task reached a terminal state before tx2; the snapshot decides"
+        );
+        let row = repo.get(&tid("t")).expect("get").expect("present");
+        assert_eq!(row.state, TaskState::Completed);
+        assert_eq!(row.cancel_requested_at_ms, Some(NOW + 1));
+        let kinds: Vec<String> = repo
+            .events_for(&tid("t"))
+            .expect("events")
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds.iter().filter(|k| *k == "cancelled").count(),
+            0,
+            "no cancelled event without a transition to cancelled: {kinds:?}"
+        );
+        assert_eq!(
+            kinds.iter().filter(|k| *k == "cancel-requested").count(),
+            1,
+            "{kinds:?}"
+        );
+    }
+
+    /// Phase C.1 F-07/F-12A: a row removed between Tx1 and Tx2 leaves Tx1's
+    /// request committed with nothing to transition — `RequestRecorded`, the
+    /// reachable partial disposition — and a repeated Tx1-only request must
+    /// not append a second `cancel-requested` event.
+    #[test]
+    fn detailed_cancellation_deleted_row_is_request_recorded_without_duplicate_events() {
+        let mut c = mem();
+        c.execute_batch(
+            "CREATE TRIGGER test_delete_between_cancel_txs
+             AFTER UPDATE OF cancel_requested_at_ms ON tasks
+             WHEN NEW.cancel_requested_at_ms IS NOT NULL
+              AND OLD.cancel_requested_at_ms IS NULL
+             BEGIN
+                 DELETE FROM tasks WHERE id = NEW.id;
+             END;",
+        )
+        .expect("install trigger");
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let disposition = repo
+            .request_cancel_detailed(&tid("t"), NOW + 1)
+            .expect("deleted row classifies as request recorded");
+        assert_eq!(disposition, CancellationDisposition::RequestRecorded);
+    }
+
+    /// Phase C.1 F-12A: retrying a Tx1-only cancellation preserves the
+    /// original timestamp and appends no second `cancel-requested` event.
+    #[test]
+    fn repeated_tx1_only_request_dedupes_cancel_requested_event() {
+        let mut c = mem();
+        c.execute_batch(
+            "CREATE TRIGGER test_fail_cancel_tx2_again
+             BEFORE UPDATE ON tasks
+             WHEN NEW.state = 'cancelled'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated tx2 failure');
+             END;",
+        )
+        .expect("install trigger");
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        for now in [NOW + 1, NOW + 2] {
+            let err = repo
+                .request_cancel_detailed(&tid("t"), now)
+                .expect_err("tx2 keeps failing");
+            assert!(
+                matches!(err, CancellationFailure::FinalizationFailed(_)),
+                "{err:?}"
+            );
+        }
+        let row = repo.get(&tid("t")).expect("get").expect("present");
+        assert_eq!(
+            row.cancel_requested_at_ms,
+            Some(NOW + 1),
+            "the original request timestamp is preserved"
+        );
+        let kinds: Vec<String> = repo
+            .events_for(&tid("t"))
+            .expect("events")
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(
+            kinds.iter().filter(|k| *k == "cancel-requested").count(),
+            1,
+            "one request event, however many retries: {kinds:?}"
+        );
+        assert_eq!(kinds.iter().filter(|k| *k == "cancelled").count(), 0);
+    }
+
+    /// Phase C.1 F-08: a failure inside Tx1 before commit (here: the
+    /// `cancel-requested` event insert) rolls the whole transaction back —
+    /// no fence, no event — and classifies as a pre-commit refusal. (A true
+    /// `commit()`-call error cannot be injected with the existing trigger
+    /// facilities; rusqlite 0.41's drop-rolls-back semantics plus the
+    /// read-back in `request_cancel_detailed` cover that boundary, and no
+    /// path asserts "not recorded" from the error alone.)
+    #[test]
+    fn tx1_failure_before_commit_records_no_fence() {
+        let mut c = mem();
+        c.execute_batch(
+            "CREATE TRIGGER test_fail_cancel_tx1_event
+             BEFORE INSERT ON task_events
+             WHEN NEW.kind = 'cancel-requested'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated tx1 failure');
+             END;",
+        )
+        .expect("install trigger");
+        let mut repo = TaskRepository::new(&mut c);
+        insert(&mut repo, "t", TaskKind::Workflow);
+        let err = repo
+            .request_cancel_detailed(&tid("t"), NOW + 1)
+            .expect_err("tx1 event failure refuses before commit");
+        assert!(matches!(err, CancellationFailure::Refused(_)), "{err:?}");
+        let row = repo.get(&tid("t")).expect("get").expect("present");
+        assert_eq!(row.cancel_requested_at_ms, None);
+        assert_ne!(row.state, TaskState::Cancelled);
+        let kinds: Vec<String> = repo
+            .events_for(&tid("t"))
+            .expect("events")
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert!(
+            !kinds.iter().any(|k| k == "cancel-requested"),
+            "rolled back: {kinds:?}"
+        );
+    }
+
+    /// Phase C.2 AUD-04: every read-back classification arm. A genuine
+    /// COMMIT-call error cannot be injected with existing facilities (the
+    /// trigger/fault seams cannot fail the COMMIT statement itself), so the
+    /// classification logic is pinned here and the commit path itself relies
+    /// on the verified rusqlite 0.41 drop-rollback semantics plus read-back.
+    #[test]
+    fn commit_error_readback_classifications_are_exact() {
+        let c = mem();
+        let read_err = c
+            .prepare("SELECT * FROM no_such_table_for_commit_test")
+            .expect_err("prepare error");
+        assert_eq!(
+            classify_tx1_commit_readback(&Ok(Some(Some(7)))),
+            Tx1CommitReadback::FenceCommitted
+        );
+        assert_eq!(
+            classify_tx1_commit_readback(&Ok(Some(None))),
+            Tx1CommitReadback::RolledBack
+        );
+        assert_eq!(
+            classify_tx1_commit_readback(&Ok(None)),
+            Tx1CommitReadback::TaskGone,
+            "a missing row is not a refusal"
+        );
+        assert_eq!(
+            classify_tx1_commit_readback(&Err(read_err)),
+            Tx1CommitReadback::Uncertain
+        );
+
+        let c = mem();
+        let read_err = c
+            .prepare("SELECT * FROM no_such_table_for_terminal_test")
+            .expect_err("prepare error");
+        for terminal in ["cancelled", "completed", "paused", "needs-verification"] {
+            assert_eq!(
+                classify_terminal_readback(&Ok(Some(terminal.to_owned()))),
+                TerminalReadback::Terminal,
+                "{terminal}"
+            );
+        }
+        assert_eq!(
+            classify_terminal_readback(&Ok(Some("pending".to_owned()))),
+            TerminalReadback::PresentNonTerminal
+        );
+        assert_eq!(
+            classify_terminal_readback(&Ok(None)),
+            TerminalReadback::Absent
+        );
+        assert_eq!(
+            classify_terminal_readback(&Ok(Some("bogus-state".to_owned()))),
+            TerminalReadback::Unreadable
+        );
+        assert_eq!(
+            classify_terminal_readback(&Err(read_err)),
+            TerminalReadback::Unreadable
         );
     }
 
@@ -8029,6 +9984,9 @@ mod tests {
         };
         let ap = ApprovalRow {
             attempt_no: cl.attempt_no,
+            target: Some("a.txt".into()),
+            params: "{}".into(),
+            proposal_id: Some("p1".to_owned()),
             ..approval("t", cl.attempt_no, NOW + LEASE)
         };
         repo.record_approval(&ap).expect("record approval");
@@ -8049,8 +10007,34 @@ mod tests {
         repo.decide_proposal("p1", "approved", NOW)
             .expect("approve");
 
+        let task_t = tid("t");
+        let expected = ExpectedExecutionApproval {
+            proposal: ExpectedExecutionProposal {
+                proposal_id: "p1",
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: cl.attempt_no,
+                capability: "cap",
+                target: Some("a.txt"),
+                params: "{}",
+                proposer_json: "{}",
+                authority_root: None,
+            },
+            approval: ExpectedApprovalBinding {
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: cl.attempt_no,
+                proposal_id: "p1",
+                capability: "cap",
+                target: Some("a.txt"),
+                params: "{}",
+                digest_hex: &ap.digest_hex,
+                issued_at_ms: ap.issued_at_ms,
+                expires_at_ms: ap.expires_at_ms,
+            },
+        };
         let began = repo
-            .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+            .begin_execution_spending_approval(&expected, "w", NOW, LEASE)
             .expect("begin execution");
         let attempts = repo.attempts_for(&tid("t")).expect("attempts");
         assert_eq!(
@@ -8100,6 +10084,9 @@ mod tests {
             let mut repo = TaskRepository::new(&mut c);
             let ap = ApprovalRow {
                 attempt_no,
+                target: Some("a.txt".into()),
+                params: "{}".into(),
+                proposal_id: Some("p1".to_owned()),
                 ..approval("t", attempt_no, NOW + LEASE)
             };
             repo.record_approval(&ap).expect("record approval");
@@ -8119,8 +10106,34 @@ mod tests {
             .expect("propose");
             repo.decide_proposal("p1", "approved", NOW)
                 .expect("approve");
+            let task_t = tid("t");
+            let expected = ExpectedExecutionApproval {
+                proposal: ExpectedExecutionProposal {
+                    proposal_id: "p1",
+                    task_id: &task_t,
+                    step_no: 1,
+                    attempt_no,
+                    capability: "cap",
+                    target: Some("a.txt"),
+                    params: "{}",
+                    proposer_json: "{}",
+                    authority_root: None,
+                },
+                approval: ExpectedApprovalBinding {
+                    task_id: &task_t,
+                    step_no: 1,
+                    attempt_no,
+                    proposal_id: "p1",
+                    capability: "cap",
+                    target: Some("a.txt"),
+                    params: "{}",
+                    digest_hex: &ap.digest_hex,
+                    issued_at_ms: ap.issued_at_ms,
+                    expires_at_ms: ap.expires_at_ms,
+                },
+            };
             let err = repo
-                .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+                .begin_execution_spending_approval(&expected, "w", NOW, LEASE)
                 .expect_err("an unbindable attempt must refuse");
             assert!(
                 matches!(err, TaskRepoError::NotFound(_)),
@@ -8162,6 +10175,9 @@ mod tests {
         };
         let ap = ApprovalRow {
             attempt_no: cl.attempt_no,
+            target: None,
+            params: "{}".into(),
+            proposal_id: Some("p1".to_owned()),
             ..approval("t", cl.attempt_no, NOW + LEASE)
         };
         repo.record_approval(&ap).expect("record approval");
@@ -8181,11 +10197,37 @@ mod tests {
         .expect("propose");
         repo.decide_proposal("p1", "approved", NOW)
             .expect("approve");
+        let task_t = tid("t");
+        let expected = ExpectedExecutionApproval {
+            proposal: ExpectedExecutionProposal {
+                proposal_id: "p1",
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: cl.attempt_no,
+                capability: "cap",
+                target: None,
+                params: "{}",
+                proposer_json: "{}",
+                authority_root: None,
+            },
+            approval: ExpectedApprovalBinding {
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: cl.attempt_no,
+                proposal_id: "p1",
+                capability: "cap",
+                target: None,
+                params: "{}",
+                digest_hex: &ap.digest_hex,
+                issued_at_ms: ap.issued_at_ms,
+                expires_at_ms: ap.expires_at_ms,
+            },
+        };
         let _ = repo
-            .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+            .begin_execution_spending_approval(&expected, "w", NOW, LEASE)
             .expect("first begin");
         assert!(
-            repo.begin_execution_spending_approval("p1", "w", NOW, LEASE)
+            repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE)
                 .is_err(),
             "the task is no longer waiting, so a repeat must refuse"
         );
@@ -8202,6 +10244,7 @@ mod tests {
     fn an_approval_is_bound_to_its_stored_proposal_at_consumption() {
         let mut c = mem();
         let claim_generation;
+        let ap_ref: ApprovalRow;
         {
             let mut repo = TaskRepository::new(&mut c);
             insert(&mut repo, "t", TaskKind::Workflow);
@@ -8211,9 +10254,12 @@ mod tests {
             claim_generation = cl.claim_generation;
             let ap = ApprovalRow {
                 attempt_no: cl.attempt_no,
+                target: None,
+                params: "{}".into(),
                 proposal_id: Some("p1".to_owned()),
                 ..approval("t", cl.attempt_no, NOW + LEASE)
             };
+            ap_ref = ap.clone();
             repo.record_approval(&ap).expect("record approval");
             repo.propose_action(
                 "p1",
@@ -8248,12 +10294,44 @@ mod tests {
         .expect("tamper stored binding");
         {
             let mut repo = TaskRepository::new(&mut c);
+            let task_t = tid("t");
+            let expected = ExpectedExecutionApproval {
+                proposal: ExpectedExecutionProposal {
+                    proposal_id: "p1",
+                    task_id: &task_t,
+                    step_no: 1,
+                    attempt_no: 1,
+                    capability: "cap",
+                    target: None,
+                    params: "{}",
+                    proposer_json: "{}",
+                    authority_root: None,
+                },
+                approval: ExpectedApprovalBinding {
+                    task_id: &task_t,
+                    step_no: 1,
+                    attempt_no: 1,
+                    proposal_id: "p1",
+                    capability: "cap",
+                    target: None,
+                    params: "{}",
+                    digest_hex: &ap_ref.digest_hex,
+                    issued_at_ms: ap_ref.issued_at_ms,
+                    expires_at_ms: ap_ref.expires_at_ms,
+                },
+            };
             let err = repo
-                .begin_execution_spending_approval("p1", "w", NOW, LEASE)
+                .begin_execution_spending_approval(&expected, "w", NOW, LEASE)
                 .expect_err("a proposal mismatch must refuse");
             assert!(
-                matches!(err, TaskRepoError::NotFound(_)),
-                "expected a typed refusal, got {err:?}"
+                matches!(
+                    err,
+                    TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    }
+                ),
+                "expected a typed proposal-mismatch refusal, got {err:?}"
             );
         }
         let generation: i64 = c
@@ -9639,6 +11717,54 @@ mod advancement_tests {
         );
     }
 
+    /// Phase C.1 F-02: a durably cancel-requested running task must not be
+    /// advanced by `complete_verified_step` (the one settlement mutator that
+    /// never read the fence). The refusal is transactional (same IMMEDIATE
+    /// tx), loses no state, and clearing the fence restores normal completion.
+    /// Effect settlement itself lives in `resolve_effect`, which stays
+    /// callable after a cancel request (pinned at
+    /// `resolve_and_adjudicate_effect_remain_callable_after_cancel_request`).
+    #[test]
+    fn a_cancel_requested_task_cannot_advance_a_verified_step() {
+        let mut c = mem_task(3);
+        running_on(&mut c, 1, "p1");
+        c.execute(
+            "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't';",
+            [NOW + 1],
+        )
+        .expect("seed durable cancel fence");
+        let out = TaskRepository::new(&mut c).complete_verified_step(&verified(1, "p1"));
+        assert!(
+            matches!(out, Err(TaskRepoError::TaskCancelled { .. })),
+            "fenced task must not advance: {out:?}"
+        );
+        let row = TaskRepository::new(&mut c)
+            .get(&tid("t"))
+            .expect("get")
+            .expect("present");
+        assert_eq!(row.state, TaskState::Running);
+        assert_eq!(row.steps_completed, 0);
+        assert_eq!(row.cancel_requested_at_ms, Some(NOW + 1));
+        assert_eq!(row.lease_holder.as_deref(), Some("w"));
+        assert!(
+            TaskRepository::new(&mut c)
+                .step_results_for(&tid("t"))
+                .expect("r")
+                .is_empty(),
+            "no step result may be recorded for a fenced task"
+        );
+        // Clearing the fence restores the normal verified completion.
+        c.execute(
+            "UPDATE tasks SET cancel_requested_at_ms = NULL WHERE id = 't';",
+            [],
+        )
+        .expect("clear fence");
+        let out = TaskRepository::new(&mut c)
+            .complete_verified_step(&verified(1, "p1"))
+            .expect("unfenced completion still succeeds");
+        assert_eq!(out.state, TaskState::AwaitingNextStep);
+    }
+
     /// Isolates the step-identity guard from the other two.
     ///
     /// The obvious test for "only the current step may advance" also trips the proposal
@@ -10356,9 +12482,45 @@ mod next_step_claim_tests {
     /// reconstructed and is still claimable afterwards.
     #[test]
     fn the_boundary_survives_a_reopen_and_is_still_claimable() {
-        let dir = std::env::temp_dir().join(format!("orxnud-3d-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        let dir = {
+            let base = std::env::temp_dir().join(format!("orxnud-3d-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let path = dir.join("tasks.db");
         {
             let mut c = Connection::open(&path).expect("open");
@@ -11195,5 +13357,2642 @@ mod next_step_claim_tests {
             },
         )
         .expect("row")
+    }
+
+    mod phase_a_regression_fences {
+        use super::*;
+
+        fn insert_workflow(repo: &mut TaskRepository<'_>, id: &str) {
+            repo.insert(&NewTask::new(tid(id), TaskKind::Workflow, NOW), NOW)
+                .expect("insert");
+        }
+
+        #[test]
+        fn cancel_tx1_recovery_converges_for_all_non_terminal_states() {
+            let mut c = mem();
+            let mut repo = TaskRepository::new(&mut c);
+
+            // 1. Pending
+            insert_workflow(&mut repo, "t-pending");
+            // 2. Pending with exhausted attempts (must cancel, not dead-letter!)
+            insert_workflow(&mut repo, "t-pending-max");
+            // 3. Running (leased)
+            insert_workflow(&mut repo, "t-run-leased");
+            let _ = repo
+                .claim_specific(&tid("t-run-leased"), "w1", NOW, LEASE)
+                .expect("claim");
+            // 4. Running (lease-less)
+            insert_workflow(&mut repo, "t-run-unleased");
+            // 5. WaitingForUser
+            insert_workflow(&mut repo, "t-wait-user");
+            // 6. WaitingForExternal
+            insert_workflow(&mut repo, "t-wait-ext");
+            // 7. AwaitingNextStep
+            insert_workflow(&mut repo, "t-next-step");
+            // 8. Paused (terminal, must stay paused without cancel_requested_at_ms)
+            insert_workflow(&mut repo, "t-paused");
+
+            for (sql, params) in [
+                (
+                    "UPDATE tasks SET attempts = max_attempts WHERE id = 't-pending-max';",
+                    [],
+                ),
+                (
+                    "UPDATE tasks SET state = 'running', lease_holder = NULL, lease_expires_at_ms = NULL WHERE id = 't-run-unleased';",
+                    [],
+                ),
+                (
+                    "UPDATE tasks SET state = 'waiting-for-user' WHERE id = 't-wait-user';",
+                    [],
+                ),
+                (
+                    "UPDATE tasks SET state = 'waiting-for-external' WHERE id = 't-wait-ext';",
+                    [],
+                ),
+                (
+                    "UPDATE tasks SET state = 'awaiting-next-step', max_steps = 2, steps_completed = 1 WHERE id = 't-next-step';",
+                    [],
+                ),
+                (
+                    "UPDATE tasks SET state = 'paused' WHERE id = 't-paused';",
+                    [],
+                ),
+            ] {
+                c.execute(sql, params).expect("seed state");
+            }
+            // Simulate Tx 1 commit without Tx 2 across every non-terminal task.
+            for id in [
+                "t-pending",
+                "t-pending-max",
+                "t-run-leased",
+                "t-run-unleased",
+                "t-wait-user",
+                "t-wait-ext",
+                "t-next-step",
+            ] {
+                c.execute(
+                    "UPDATE tasks SET cancel_requested_at_ms = ?2 WHERE id = ?1;",
+                    rusqlite::params![id, NOW + 5],
+                )
+                .expect("set tx1 cancel request");
+            }
+            // Also call request_cancel on paused (must remain terminal no-op).
+            let mut repo = TaskRepository::new(&mut c);
+            repo.request_cancel(&tid("t-paused"), NOW + 5)
+                .expect("paused cancel no-op");
+
+            let _ = repo.recover(NOW + 10).expect("recover");
+
+            for id in [
+                "t-pending",
+                "t-pending-max",
+                "t-run-leased",
+                "t-run-unleased",
+                "t-wait-user",
+                "t-wait-ext",
+                "t-next-step",
+            ] {
+                let row = repo.get(&tid(id)).expect("read").expect("present");
+                assert_eq!(
+                    row.state,
+                    TaskState::Cancelled,
+                    "{id} with cancel_requested_at_ms must converge to Cancelled after recover()"
+                );
+                assert!(row.lease_holder.is_none(), "{id} lease must be cleared");
+                assert_eq!(row.cancel_requested_at_ms, Some(NOW + 5));
+            }
+            let paused = repo.get(&tid("t-paused")).expect("read").expect("present");
+            assert_eq!(paused.state, TaskState::Paused);
+            assert_eq!(paused.cancel_requested_at_ms, None);
+        }
+
+        #[test]
+        fn uncertain_non_idempotent_effect_stays_needs_verification_when_cancel_requested() {
+            let mut c = mem();
+            let mut repo = TaskRepository::new(&mut c);
+            insert_workflow(&mut repo, "t-unc-run");
+            let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                panic!("claim");
+            };
+            repo.reserve_effect(
+                "eff-run",
+                &tid("t-unc-run"),
+                "w",
+                cl.claim_generation,
+                1,
+                cl.attempt_no,
+                "filesystem/write-text",
+                false,
+                NOW,
+            )
+            .expect("reserve");
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't-unc-run';",
+                [NOW + 1],
+            )
+            .expect("tx1 cancel");
+
+            let mut repo = TaskRepository::new(&mut c);
+            repo.recover(NOW + 2).expect("recover");
+            let row = repo.get(&tid("t-unc-run")).expect("read").expect("present");
+            assert_eq!(
+                row.state,
+                TaskState::NeedsVerification,
+                "uncertain non-idempotent effect must take precedence over cancellation"
+            );
+            assert_eq!(row.cancel_requested_at_ms, Some(NOW + 1));
+        }
+
+        #[test]
+        fn late_external_completion_and_cancel_requested_completions_are_fenced() {
+            let mut c = mem();
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-running-cancel");
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&tid("t-running-cancel"), "w1", NOW, LEASE)
+                    .expect("claim")
+                else {
+                    panic!("claim");
+                };
+                c.execute(
+                    "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't-running-cancel';",
+                    [NOW + 1],
+                )
+                .expect("tx1 cancel");
+                let mut repo = TaskRepository::new(&mut c);
+                let parked = repo
+                    .complete_with(
+                        &tid("t-running-cancel"),
+                        "w1",
+                        cl.claim_generation,
+                        NOW + 2,
+                        TaskState::WaitingForExternal,
+                        false,
+                        None,
+                        0,
+                    )
+                    .expect("complete_with");
+                assert!(
+                    !parked,
+                    "cancel-requested task must not transition into WaitingForExternal"
+                );
+                let row = repo
+                    .get(&tid("t-running-cancel"))
+                    .expect("get")
+                    .expect("present");
+                assert_eq!(row.state, TaskState::Running);
+            }
+
+            // A task parked in WaitingForExternal cannot be revived via complete_with -> Running.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-ext");
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&tid("t-ext"), "w1", NOW, LEASE)
+                    .expect("claim")
+                else {
+                    panic!("claim");
+                };
+                assert!(
+                    repo.complete_with(
+                        &tid("t-ext"),
+                        "w1",
+                        cl.claim_generation,
+                        NOW + 1,
+                        TaskState::WaitingForExternal,
+                        false,
+                        None,
+                        0,
+                    )
+                    .expect("park")
+                );
+                // Even if an external row artificially left lease columns + cancel_requested_at_ms,
+                // complete_with must refuse WaitingForExternal -> Running.
+                c.execute(
+                    "UPDATE tasks SET lease_holder = 'w1', lease_expires_at_ms = ?1, cancel_requested_at_ms = ?2 WHERE id = 't-ext';",
+                    rusqlite::params![NOW + LEASE, NOW + 2],
+                )
+                .expect("simulate stale lease + cancel");
+                let mut repo = TaskRepository::new(&mut c);
+                let revived = repo
+                    .complete_with(
+                        &tid("t-ext"),
+                        "w1",
+                        cl.claim_generation,
+                        NOW + 3,
+                        TaskState::Running,
+                        false,
+                        None,
+                        0,
+                    )
+                    .expect("complete_with");
+                assert!(
+                    !revived,
+                    "WaitingForExternal must not revive via complete_with"
+                );
+            }
+        }
+
+        #[test]
+        fn repeated_cancel_preserves_original_cancel_requested_at_ms() {
+            let mut c = mem();
+            let mut repo = TaskRepository::new(&mut c);
+            insert_workflow(&mut repo, "t-rep");
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't-rep';",
+                [NOW + 10],
+            )
+            .expect("earlier tx1");
+            let mut repo = TaskRepository::new(&mut c);
+            repo.request_cancel(&tid("t-rep"), NOW + 500)
+                .expect("retry cancel");
+            let row = repo.get(&tid("t-rep")).expect("read").expect("present");
+            assert_eq!(row.state, TaskState::Cancelled);
+            assert_eq!(
+                row.cancel_requested_at_ms,
+                Some(NOW + 10),
+                "retry must preserve original cancel_requested_at_ms"
+            );
+        }
+
+        #[test]
+        fn unbound_legacy_null_proposal_id_cannot_begin_execution() {
+            let mut c = mem();
+            let mut repo = TaskRepository::new(&mut c);
+            insert_workflow(&mut repo, "t-null");
+            let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                panic!("claim");
+            };
+            repo.propose_action(
+                "p-null",
+                &tid("t-null"),
+                "w",
+                cl.claim_generation,
+                "cap",
+                Some("a.txt"),
+                "{}",
+                r#"{"kind":"human"}"#,
+                None,
+                1,
+                NOW,
+            )
+            .expect("propose");
+            repo.record_approval(&ApprovalRow {
+                task_id: tid("t-null"),
+                attempt_no: cl.attempt_no,
+                step_no: 1,
+                digest_hex: "aa".repeat(32),
+                capability: "cap".to_owned(),
+                target: Some("a.txt".to_owned()),
+                params: "{}".to_owned(),
+                issued_at_ms: NOW,
+                expires_at_ms: NOW + LEASE,
+                consumed_at_ms: None,
+                proposal_id: None,
+            })
+            .expect("record unbound legacy row");
+            repo.decide_proposal("p-null", "approved", NOW)
+                .expect("decide");
+            let task_null = tid("t-null");
+            let digest_hex = "aa".repeat(32);
+            let expected = ExpectedExecutionApproval {
+                proposal: ExpectedExecutionProposal {
+                    proposal_id: "p-null",
+                    task_id: &task_null,
+                    step_no: 1,
+                    attempt_no: cl.attempt_no,
+                    capability: "cap",
+                    target: Some("a.txt"),
+                    params: "{}",
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: None,
+                },
+                approval: ExpectedApprovalBinding {
+                    task_id: &task_null,
+                    step_no: 1,
+                    attempt_no: cl.attempt_no,
+                    proposal_id: "p-null",
+                    capability: "cap",
+                    target: Some("a.txt"),
+                    params: "{}",
+                    digest_hex: &digest_hex,
+                    issued_at_ms: NOW,
+                    expires_at_ms: NOW + LEASE,
+                },
+            };
+            let err = repo
+                .begin_execution_spending_approval(&expected, "w", NOW, LEASE)
+                .expect_err("legacy NULL proposal_id must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    }
+                ),
+                "expected approval-proposal-mismatch, got {err:?}"
+            );
+            let row = repo.get(&tid("t-null")).expect("read").expect("present");
+            assert_eq!(row.state, TaskState::WaitingForUser);
+            let ap = repo
+                .approval_for_attempt(&tid("t-null"), 1, cl.attempt_no)
+                .expect("read")
+                .expect("present");
+            assert!(ap.consumed_at_ms.is_none(), "approval must remain unspent");
+        }
+
+        #[test]
+        fn worker_operations_fence_cancel_requested_tasks() {
+            let mut c = mem();
+            let mut repo = TaskRepository::new(&mut c);
+            insert_workflow(&mut repo, "t-p");
+            insert_workflow(&mut repo, "t-r");
+            let TargetedClaimOutcome::Claimed(cl) = repo
+                .claim_specific(&tid("t-r"), "w", NOW, LEASE)
+                .expect("claim")
+            else {
+                panic!("claim");
+            };
+            insert_workflow(&mut repo, "t-n");
+            c.execute("UPDATE tasks SET state = 'awaiting-next-step', max_steps = 2, steps_completed = 1, cancel_requested_at_ms = ?1 WHERE id = 't-n';", [NOW + 1]).expect("seed next step");
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id IN ('t-p', 't-r');",
+                [NOW + 1],
+            )
+            .expect("seed cancel req");
+
+            let mut repo = TaskRepository::new(&mut c);
+            assert!(
+                matches!(
+                    repo.claim_specific(&tid("t-p"), "w", NOW + 2, LEASE)
+                        .expect("claim_specific"),
+                    TargetedClaimOutcome::Refused(_)
+                ),
+                "pending cancel-requested task must not be claimable"
+            );
+            assert!(
+                matches!(
+                    repo.claim_next_step(&tid("t-n"), "w", NOW + 2, LEASE)
+                        .expect("claim_next_step"),
+                    TargetedClaimOutcome::Refused(_)
+                ),
+                "awaiting-next-step cancel-requested task must not be claimable"
+            );
+            assert!(
+                !repo
+                    .heartbeat(&tid("t-r"), "w", cl.claim_generation, NOW + 2, LEASE)
+                    .expect("hb"),
+                "heartbeat must refuse cancel-requested task"
+            );
+            assert_eq!(
+                repo.renew_claim_exact(
+                    &tid("t-r"),
+                    "w",
+                    cl.claim_generation,
+                    cl.attempt_no,
+                    NOW + 2,
+                    LEASE
+                ),
+                ClaimRenewal::Lost,
+                "renew_claim_exact must treat cancel_requested as Lost"
+            );
+            assert!(
+                matches!(
+                    repo.propose_action(
+                        "p-c",
+                        &tid("t-r"),
+                        "w",
+                        cl.claim_generation,
+                        "cap",
+                        None,
+                        "{}",
+                        "{}",
+                        None,
+                        1,
+                        NOW + 2
+                    ),
+                    Err(TaskRepoError::TaskCancelled { .. })
+                ),
+                "propose_action must refuse cancel-requested task with TaskCancelled"
+            );
+            assert!(
+                matches!(
+                    repo.reserve_effect(
+                        "eff-c",
+                        &tid("t-r"),
+                        "w",
+                        cl.claim_generation,
+                        1,
+                        cl.attempt_no,
+                        "cap",
+                        false,
+                        NOW + 2
+                    ),
+                    Err(TaskRepoError::ClaimFenced { .. })
+                ),
+                "reserve_effect must refuse cancel-requested task with ClaimFenced"
+            );
+        }
+
+        #[test]
+        fn approve_proposal_atomically_records_replaces_and_rolls_back_on_faults() {
+            struct Disarm;
+            impl Drop for Disarm {
+                fn drop(&mut self) {
+                    disarm_atomic_approval_fault();
+                }
+            }
+            let _disarm = Disarm;
+
+            let mut c = mem();
+            let claim_gen;
+            let attempt_no;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-ap");
+                let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                    panic!("claim");
+                };
+                claim_gen = cl.claim_generation;
+                attempt_no = cl.attempt_no;
+                repo.propose_action(
+                    "p-ap",
+                    &tid("t-ap"),
+                    "w",
+                    claim_gen,
+                    "fs.read",
+                    Some("a.txt"),
+                    "{\"path\":\"a.txt\"}",
+                    "{\"kind\":\"human\"}",
+                    Some("root-1"),
+                    1,
+                    NOW,
+                )
+                .expect("propose");
+            }
+
+            let task_id = tid("t-ap");
+            let expected = ExpectedProposalBinding {
+                proposal_id: "p-ap",
+                task_id: &task_id,
+                step_no: 1,
+                attempt_no,
+                capability: "fs.read",
+                target: Some("a.txt"),
+                params: "{\"path\":\"a.txt\"}",
+                proposer_json: "{\"kind\":\"human\"}",
+                authority_root: Some("root-1"),
+            };
+            let ap1 = ApprovalRow {
+                task_id: task_id.clone(),
+                attempt_no,
+                step_no: 1,
+                digest_hex: "11".repeat(32),
+                capability: "fs.read".to_owned(),
+                target: Some("a.txt".to_owned()),
+                params: "{\"path\":\"a.txt\"}".to_owned(),
+                issued_at_ms: NOW + 1,
+                expires_at_ms: NOW + 100,
+                consumed_at_ms: None,
+                proposal_id: Some("p-ap".to_owned()),
+            };
+
+            // 1. Mid-transaction fault before proposal UPDATE rolls back INSERT INTO task_approvals.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                arm_atomic_approval_fault(AtomicApprovalFault::ProposalUpdate);
+                let err = repo
+                    .approve_proposal(&expected, &ap1, NOW + 2)
+                    .expect_err("injected fault must roll back");
+                assert!(matches!(err, TaskRepoError::Corrupt(_)));
+                assert!(
+                    repo.approval_for_attempt(&task_id, 1, attempt_no)
+                        .expect("read")
+                        .is_none(),
+                    "approval row must have rolled back"
+                );
+                let prop = repo.proposal_by_id("p-ap").expect("prop").expect("exists");
+                assert_eq!(prop.status, "pending");
+                assert!(prop.decided_at_ms.is_none());
+                assert!(
+                    !repo
+                        .events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "action-approved")
+                );
+            }
+
+            // 1b. Mid-transaction fault AFTER proposal UPDATE and BEFORE `action-approved` event
+            //     rolls back BOTH the approval insert AND the proposal status/decided_at_ms.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                arm_atomic_approval_fault(AtomicApprovalFault::InitialApprovalEvent);
+                let err = repo
+                    .approve_proposal(&expected, &ap1, NOW + 3)
+                    .expect_err("injected event fault must roll back");
+                assert!(matches!(err, TaskRepoError::Corrupt(_)));
+                assert!(
+                    repo.approval_for_attempt(&task_id, 1, attempt_no)
+                        .expect("read")
+                        .is_none(),
+                    "approval row must have rolled back after proposal update"
+                );
+                let prop = repo.proposal_by_id("p-ap").expect("prop").expect("exists");
+                assert_eq!(prop.status, "pending");
+                assert!(
+                    prop.decided_at_ms.is_none(),
+                    "decided_at_ms must roll back to NULL: {prop:?}"
+                );
+                assert!(
+                    !repo
+                        .events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "action-approved")
+                );
+            }
+
+            // 2. Clean initial atomic approval succeeds and returns updated ProposalRow.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let out = repo
+                    .approve_proposal(&expected, &ap1, NOW + 5)
+                    .expect("approve");
+                let ProposalApprovalOutcome::Recorded { proposal } = out else {
+                    panic!("expected Recorded, got {out:?}");
+                };
+                assert_eq!(proposal.status, "approved");
+                assert_eq!(proposal.decided_at_ms, Some(NOW + 5));
+                assert!(
+                    repo.events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "action-approved"
+                            && e.detail.as_deref() == Some("p-ap"))
+                );
+            }
+
+            // 3. Re-approving while still live refuses with AlreadyValid and leaves ap1 untouched.
+            let ap2 = ApprovalRow {
+                digest_hex: "22".repeat(32),
+                issued_at_ms: NOW + 50,
+                expires_at_ms: NOW + 500,
+                ..ap1.clone()
+            };
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let out = repo
+                    .approve_proposal(&expected, &ap2, NOW + 50)
+                    .expect("live refuse");
+                assert_eq!(
+                    out,
+                    ProposalApprovalOutcome::Refused(ProposalApprovalRefusal::AlreadyValid {
+                        expires_at_ms: NOW + 100
+                    })
+                );
+            }
+
+            // 4. Mid-transaction fault during expired replacement rolls back replacement & preserves ap1.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                arm_atomic_approval_fault(AtomicApprovalFault::ReplacementEvent);
+                let err = repo
+                    .approve_proposal(&expected, &ap2, NOW + 100)
+                    .expect_err("replacement fault must roll back");
+                assert!(matches!(err, TaskRepoError::Corrupt(_)));
+                let ap = repo
+                    .approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read")
+                    .expect("exists");
+                assert_eq!(ap.digest_hex.to_ascii_lowercase(), "11".repeat(32));
+                assert_eq!(ap.expires_at_ms, NOW + 100);
+                assert!(
+                    !repo
+                        .events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+            }
+
+            // 5. Expired replacement succeeds cleanly at expiry boundary now == expires_at_ms.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let out = repo
+                    .approve_proposal(&expected, &ap2, NOW + 100)
+                    .expect("replace expired");
+                let ProposalApprovalOutcome::ReplacedExpired { proposal } = out else {
+                    panic!("expected ReplacedExpired, got {out:?}");
+                };
+                assert_eq!(proposal.status, "approved");
+                assert!(
+                    repo.events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+            }
+        }
+
+        #[test]
+        fn approve_and_execution_enforce_binding_cancel_fence_and_nullables() {
+            let mut c = mem();
+            let attempt_no;
+            let task_id = tid("t-bind");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-bind");
+                let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                    panic!("claim");
+                };
+                attempt_no = cl.attempt_no;
+                repo.propose_action(
+                    "p-bind",
+                    &task_id,
+                    "w",
+                    cl.claim_generation,
+                    "cap.run",
+                    None, // nullable target IS NULL
+                    "{\"k\":1}",
+                    "{\"kind\":\"human\"}",
+                    None, // nullable authority_root IS NULL
+                    1,
+                    NOW,
+                )
+                .expect("propose");
+            }
+            let ap = ApprovalRow {
+                task_id: task_id.clone(),
+                attempt_no,
+                step_no: 1,
+                digest_hex: "33".repeat(32),
+                capability: "cap.run".to_owned(),
+                target: None,
+                params: "{\"k\":1}".to_owned(),
+                issued_at_ms: NOW + 1,
+                expires_at_ms: NOW + 1000,
+                consumed_at_ms: None,
+                proposal_id: Some("p-bind".to_owned()),
+            };
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                // Wrong target vs NULL fails closed before approval.
+                let bad_expected = ExpectedProposalBinding {
+                    proposal_id: "p-bind",
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    capability: "cap.run",
+                    target: Some("evil"),
+                    params: "{\"k\":1}",
+                    proposer_json: "{\"kind\":\"human\"}",
+                    authority_root: None,
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&bad_expected, &ap, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-action-mismatch",
+                        ..
+                    })
+                ));
+                let ok_expected = ExpectedProposalBinding {
+                    proposal_id: "p-bind",
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    capability: "cap.run",
+                    target: None,
+                    params: "{\"k\":1}",
+                    proposer_json: "{\"kind\":\"human\"}",
+                    authority_root: None,
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&ok_expected, &ap, NOW + 2),
+                    Ok(ProposalApprovalOutcome::Recorded { .. })
+                ));
+            }
+
+            // Tampering target/authority_root from NULL -> 'x' fails exact binding; restoring NULL succeeds
+            // unless cancel_requested_at_ms is set.
+            let base_expected = ExpectedExecutionApproval {
+                proposal: ExpectedExecutionProposal {
+                    proposal_id: "p-bind",
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    capability: "cap.run",
+                    target: None,
+                    params: "{\"k\":1}",
+                    proposer_json: "{\"kind\":\"human\"}",
+                    authority_root: None,
+                },
+                approval: ExpectedApprovalBinding {
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    proposal_id: "p-bind",
+                    capability: "cap.run",
+                    target: None,
+                    params: "{\"k\":1}",
+                    digest_hex: &ap.digest_hex,
+                    issued_at_ms: ap.issued_at_ms,
+                    expires_at_ms: ap.expires_at_ms,
+                },
+            };
+
+            {
+                let mut wrong_auth = base_expected;
+                wrong_auth.proposal.authority_root = Some("unexpected-root");
+                let mut repo = TaskRepository::new(&mut c);
+                assert!(matches!(
+                    repo.begin_execution_spending_approval(&wrong_auth, "w", NOW + 5, LEASE),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    })
+                ));
+
+                let mut wrong_target = base_expected;
+                wrong_target.proposal.target = Some("unexpected-target");
+                wrong_target.approval.target = Some("unexpected-target");
+                assert!(matches!(
+                    repo.begin_execution_spending_approval(&wrong_target, "w", NOW + 5, LEASE),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-action-mismatch",
+                        ..
+                    })
+                ));
+
+                let mut wrong_digest = base_expected;
+                let bad_digest = "44".repeat(32);
+                wrong_digest.approval.digest_hex = &bad_digest;
+                assert!(matches!(
+                    repo.begin_execution_spending_approval(&wrong_digest, "w", NOW + 5, LEASE),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-digest-mismatch",
+                        ..
+                    })
+                ));
+
+                // Expired timestamp at execution time refuses before spending.
+                assert!(matches!(
+                    repo.begin_execution_spending_approval(&base_expected, "w", NOW + 1000, LEASE),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-expired",
+                        ..
+                    })
+                ));
+            }
+
+            // Simulate cancel Tx1 between approval and execution: must return TaskCancelled
+            // and leave the approval unspent and task still waiting-for-user.
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't-bind';",
+                [NOW + 10],
+            )
+            .expect("seed cancel tx1");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                assert!(matches!(
+                    repo.begin_execution_spending_approval(&base_expected, "w", NOW + 11, LEASE),
+                    Err(TaskRepoError::TaskCancelled { .. })
+                ));
+                let row = repo.get(&task_id).expect("read").expect("present");
+                assert_eq!(row.state, TaskState::WaitingForUser);
+                let ap_stored = repo
+                    .approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read")
+                    .expect("present");
+                assert!(ap_stored.consumed_at_ms.is_none());
+            }
+
+            // Clear cancel_requested_at_ms to verify happy-path NULLABLE execution binding succeeds.
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = NULL WHERE id = 't-bind';",
+                [],
+            )
+            .expect("clear cancel");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let began = repo
+                    .begin_execution_spending_approval(&base_expected, "w", NOW + 12, LEASE)
+                    .expect("exact nullable execution must succeed");
+                assert_eq!(began.proposal.target, None);
+                assert_eq!(began.proposal.authority_root, None);
+            }
+        }
+
+        #[test]
+        fn resolve_and_adjudicate_effect_remain_callable_after_cancel_request() {
+            let mut c = mem();
+            let mut repo = TaskRepository::new(&mut c);
+            insert_workflow(&mut repo, "t-adj");
+            let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                panic!("claim");
+            };
+            repo.reserve_effect(
+                "eff-adj",
+                &tid("t-adj"),
+                "w",
+                cl.claim_generation,
+                1,
+                cl.attempt_no,
+                "cap.write",
+                false,
+                NOW + 1,
+            )
+            .expect("reserve");
+            // Set cancel_requested_at_ms AFTER dispatch reservation.
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't-adj';",
+                [NOW + 2],
+            )
+            .expect("set cancel");
+            let mut repo = TaskRepository::new(&mut c);
+            assert!(
+                repo.resolve_effect("eff-adj", EffectStatus::Observed, Some("done"), NOW + 3)
+                    .expect("resolve after cancel must remain unfenced")
+            );
+            let adj = repo
+                .adjudicate_effect(
+                    "eff-adj",
+                    AdjudicationOutcome::Observed,
+                    "operator verified external receipt",
+                    "op-1",
+                    &["receipt://1".to_owned()],
+                    NOW + 4,
+                )
+                .expect("adjudicate after cancel must remain unfenced");
+            repo.attach_adjudication_audit(adj.seq, 77)
+                .expect("attach audit after cancel must remain unfenced");
+            // recover() converges uncertain task to NeedsVerification despite cancel_requested_at_ms.
+            let _ = repo.recover(NOW + 5).expect("recover");
+            assert_eq!(
+                repo.get(&tid("t-adj"))
+                    .expect("read")
+                    .expect("present")
+                    .state,
+                TaskState::NeedsVerification
+            );
+        }
+
+        #[test]
+        fn generic_claim_fences_cancel_requested_tasks_and_preserves_cancel_recovery() {
+            let mut c = mem();
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-gen-fresh");
+                insert_workflow(&mut repo, "t-gen-max");
+            }
+            c.execute_batch(
+                "UPDATE tasks SET cancel_requested_at_ms = 100 WHERE id = 't-gen-fresh';
+                 UPDATE tasks SET attempts = max_attempts, cancel_requested_at_ms = 100 WHERE id = 't-gen-max';",
+            )
+            .expect("seed cancel-requested pending tasks");
+
+            let mut repo = TaskRepository::new(&mut c);
+            // Generic `claim()` must not claim either cancelled task AND must not dead-letter
+            // the over-budget cancelled task.
+            let outcome = repo.claim("w-generic", NOW + 1, LEASE).expect("claim");
+            assert!(
+                matches!(outcome, ClaimOutcome::Empty),
+                "cancelled pending tasks must be skipped cleanly without claiming or dead-lettering: {outcome:?}"
+            );
+
+            for id in ["t-gen-fresh", "t-gen-max"] {
+                let row = repo.get(&tid(id)).expect("read").expect("present");
+                assert_eq!(row.state, TaskState::Pending);
+                assert!(row.lease_holder.is_none());
+                assert!(row.lease_expires_at_ms.is_none());
+                assert_eq!(row.claim_generation, 0);
+                assert!(row.dead_lettered_at_ms.is_none());
+            }
+
+            // Cancellation recovery converges both tasks to `Cancelled`, never `DeadLettered`.
+            let recovered = repo.recover(NOW + 2).expect("recover");
+            assert_eq!(recovered, 2);
+            for id in ["t-gen-fresh", "t-gen-max"] {
+                let row = repo.get(&tid(id)).expect("read").expect("present");
+                assert_eq!(row.state, TaskState::Cancelled);
+                assert!(row.dead_lettered_at_ms.is_none());
+            }
+        }
+
+        #[test]
+        fn legacy_unbound_and_wrong_proposal_replacements_are_refused() {
+            let mut c = mem();
+            let task_id = tid("t-rep-refuse");
+            let attempt_no;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-rep-refuse");
+                let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                    panic!("claim");
+                };
+                attempt_no = cl.attempt_no;
+                repo.propose_action(
+                    "p-rep",
+                    &task_id,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("a.txt"),
+                    r#"{"path":"a.txt","contents":"v1"}"#,
+                    r#"{"kind":"human"}"#,
+                    Some("root-1"),
+                    1,
+                    NOW,
+                )
+                .expect("propose");
+                let expected_first = ExpectedProposalBinding {
+                    proposal_id: "p-rep",
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    capability: "filesystem/write-text",
+                    target: Some("a.txt"),
+                    params: r#"{"path":"a.txt","contents":"v1"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: Some("root-1"),
+                };
+                let first_ap = ApprovalRow {
+                    task_id: task_id.clone(),
+                    attempt_no,
+                    step_no: 1,
+                    digest_hex: "11".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("a.txt".to_owned()),
+                    params: r#"{"path":"a.txt","contents":"v1"}"#.to_owned(),
+                    issued_at_ms: NOW + 1,
+                    expires_at_ms: NOW + 100,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-rep".to_owned()),
+                };
+                repo.approve_proposal(&expected_first, &first_ap, NOW + 2)
+                    .expect("initial approval");
+            }
+
+            let expected = ExpectedProposalBinding {
+                proposal_id: "p-rep",
+                task_id: &task_id,
+                step_no: 1,
+                attempt_no,
+                capability: "filesystem/write-text",
+                target: Some("a.txt"),
+                params: r#"{"path":"a.txt","contents":"v1"}"#,
+                proposer_json: r#"{"kind":"human"}"#,
+                authority_root: Some("root-1"),
+            };
+            let fresh_ap = ApprovalRow {
+                task_id: task_id.clone(),
+                attempt_no,
+                step_no: 1,
+                digest_hex: "22".repeat(32),
+                capability: "filesystem/write-text".to_owned(),
+                target: Some("a.txt".to_owned()),
+                params: r#"{"path":"a.txt","contents":"v1"}"#.to_owned(),
+                issued_at_ms: NOW + 200,
+                expires_at_ms: NOW + 900,
+                consumed_at_ms: None,
+                proposal_id: Some("p-rep".to_owned()),
+            };
+
+            // A. Legacy unbound `proposal_id = NULL` row on an expired approval must be refused.
+            c.execute(
+                "UPDATE task_approvals SET proposal_id = NULL WHERE task_id = 't-rep-refuse';",
+                [],
+            )
+            .expect("seed NULL proposal_id");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let out = repo
+                    .approve_proposal(&expected, &fresh_ap, NOW + 200)
+                    .expect("refusal outcome");
+                assert_eq!(
+                    out,
+                    ProposalApprovalOutcome::Refused(
+                        ProposalApprovalRefusal::ApprovalProposalMismatch {
+                            found_proposal_id: None,
+                            expected_proposal_id: "p-rep".to_owned(),
+                        }
+                    )
+                );
+                let stored = repo
+                    .approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read")
+                    .expect("present");
+                assert_eq!(stored.proposal_id, None);
+                assert_eq!(stored.digest_hex.to_ascii_lowercase(), "11".repeat(32));
+                assert_eq!(stored.expires_at_ms, NOW + 100);
+                assert!(stored.consumed_at_ms.is_none());
+                assert!(
+                    !repo
+                        .events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+                assert_eq!(
+                    repo.proposal_by_id("p-rep").expect("p").expect("p").status,
+                    "approved"
+                );
+                assert_eq!(
+                    repo.get(&task_id).expect("t").expect("t").state,
+                    TaskState::WaitingForUser
+                );
+            }
+
+            // B. Existing approval bound to a different non-NULL proposal_id must be refused.
+            c.execute(
+                "UPDATE task_approvals SET proposal_id = 'p-other' WHERE task_id = 't-rep-refuse';",
+                [],
+            )
+            .expect("seed wrong non-NULL proposal_id");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let out = repo
+                    .approve_proposal(&expected, &fresh_ap, NOW + 200)
+                    .expect("refusal outcome");
+                assert_eq!(
+                    out,
+                    ProposalApprovalOutcome::Refused(
+                        ProposalApprovalRefusal::ApprovalProposalMismatch {
+                            found_proposal_id: Some("p-other".to_owned()),
+                            expected_proposal_id: "p-rep".to_owned(),
+                        }
+                    )
+                );
+                let stored = repo
+                    .approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read")
+                    .expect("present");
+                assert_eq!(stored.proposal_id.as_deref(), Some("p-other"));
+                assert_eq!(stored.digest_hex.to_ascii_lowercase(), "11".repeat(32));
+                assert_eq!(stored.expires_at_ms, NOW + 100);
+                assert!(
+                    !repo
+                        .events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+                assert_eq!(
+                    repo.proposal_by_id("p-rep").expect("p").expect("p").status,
+                    "approved"
+                );
+                assert_eq!(
+                    repo.get(&task_id).expect("t").expect("t").state,
+                    TaskState::WaitingForUser
+                );
+            }
+        }
+
+        #[test]
+        fn execution_binding_rejects_every_single_field_substitution() {
+            // Test both non-NULL fields (a -> b and a -> NULL) and nullable NULL fields
+            // (NULL -> NULL succeeds; NULL -> non-NULL fails).
+            let mut c = mem();
+            let task_id = tid("t-matrix");
+            let other_task_id = tid("t-matrix-other");
+            let attempt_no;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-matrix");
+                insert_workflow(&mut repo, "t-matrix-other");
+                let TargetedClaimOutcome::Claimed(cl_other) = repo
+                    .claim_specific(&other_task_id, "w-other", NOW, LEASE)
+                    .expect("claim other")
+                else {
+                    panic!("claim other");
+                };
+                repo.propose_action(
+                    "p-other",
+                    &other_task_id,
+                    "w-other",
+                    cl_other.claim_generation,
+                    "filesystem/write-text",
+                    Some("other.txt"),
+                    r#"{"path":"other.txt","contents":"other"}"#,
+                    r#"{"kind":"human"}"#,
+                    None,
+                    1,
+                    NOW,
+                )
+                .expect("propose other");
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&task_id, "w", NOW, LEASE)
+                    .expect("claim")
+                else {
+                    panic!("claim");
+                };
+                attempt_no = cl.attempt_no;
+                repo.propose_action(
+                    "p-matrix",
+                    &task_id,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("a.txt"),
+                    r#"{"path":"a.txt","contents":"hello"}"#,
+                    r#"{"kind":"human"}"#,
+                    Some("root-a"),
+                    1,
+                    NOW,
+                )
+                .expect("propose");
+                let expected = ExpectedProposalBinding {
+                    proposal_id: "p-matrix",
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    capability: "filesystem/write-text",
+                    target: Some("a.txt"),
+                    params: r#"{"path":"a.txt","contents":"hello"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: Some("root-a"),
+                };
+                let ap = ApprovalRow {
+                    task_id: task_id.clone(),
+                    attempt_no,
+                    step_no: 1,
+                    digest_hex: "55".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("a.txt".to_owned()),
+                    params: r#"{"path":"a.txt","contents":"hello"}"#.to_owned(),
+                    issued_at_ms: NOW + 1,
+                    expires_at_ms: NOW + 1_000,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-matrix".to_owned()),
+                };
+                repo.approve_proposal(&expected, &ap, NOW + 2)
+                    .expect("approve");
+            }
+
+            let valid_digest = "55".repeat(32);
+            let bad_digest = "66".repeat(32);
+            let base = ExpectedExecutionApproval {
+                proposal: ExpectedExecutionProposal {
+                    proposal_id: "p-matrix",
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    capability: "filesystem/write-text",
+                    target: Some("a.txt"),
+                    params: r#"{"path":"a.txt","contents":"hello"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: Some("root-a"),
+                },
+                approval: ExpectedApprovalBinding {
+                    task_id: &task_id,
+                    step_no: 1,
+                    attempt_no,
+                    proposal_id: "p-matrix",
+                    capability: "filesystem/write-text",
+                    target: Some("a.txt"),
+                    params: r#"{"path":"a.txt","contents":"hello"}"#,
+                    digest_hex: &valid_digest,
+                    issued_at_ms: NOW + 1,
+                    expires_at_ms: NOW + 1_000,
+                },
+            };
+
+            let assert_unchanged = |repo: &TaskRepository<'_>, label: &str| {
+                let t = repo.get(&task_id).expect("read task").expect("present");
+                assert_eq!(
+                    t.state,
+                    TaskState::WaitingForUser,
+                    "{label}: task state moved"
+                );
+                assert!(t.lease_holder.is_none(), "{label}: lease acquired");
+                let ap = repo
+                    .approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read approval")
+                    .expect("present");
+                assert!(ap.consumed_at_ms.is_none(), "{label}: approval spent");
+            };
+
+            // Every single one of the 12 authorization-bearing fields mutated (keeping valid
+            // digest for fields 1..11) must be refused without spending approval or taking lease.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+
+                let cases: Vec<(&str, &str, ExpectedExecutionApproval<'_>)> = vec![
+                    (
+                        "proposal_id",
+                        "approval-proposal-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                proposal_id: "p-other",
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                proposal_id: "p-other",
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "task_id",
+                        "approval-proposal-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                task_id: &other_task_id,
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                task_id: &other_task_id,
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "step_no",
+                        "approval-step-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                step_no: 2,
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                step_no: 2,
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "attempt_no",
+                        "approval-step-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                attempt_no: attempt_no + 1,
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                attempt_no: attempt_no + 1,
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "capability",
+                        "approval-action-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                capability: "filesystem/read-text",
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                capability: "filesystem/read-text",
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "target_different_non_null",
+                        "approval-action-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                target: Some("b.txt"),
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                target: Some("b.txt"),
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "target_non_null_vs_null",
+                        "approval-action-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                target: None,
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                target: None,
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "params",
+                        "approval-action-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                params: r#"{"path":"a.txt","contents":"evil"}"#,
+                                ..base.proposal
+                            },
+                            approval: ExpectedApprovalBinding {
+                                params: r#"{"path":"a.txt","contents":"evil"}"#,
+                                ..base.approval
+                            },
+                        },
+                    ),
+                    (
+                        "proposer_json",
+                        "approval-proposal-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                proposer_json: r#"{"kind":"ai"}"#,
+                                ..base.proposal
+                            },
+                            ..base
+                        },
+                    ),
+                    (
+                        "authority_root_different_non_null",
+                        "approval-proposal-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                authority_root: Some("root-b"),
+                                ..base.proposal
+                            },
+                            ..base
+                        },
+                    ),
+                    (
+                        "authority_root_non_null_vs_null",
+                        "approval-proposal-mismatch",
+                        ExpectedExecutionApproval {
+                            proposal: ExpectedExecutionProposal {
+                                authority_root: None,
+                                ..base.proposal
+                            },
+                            ..base
+                        },
+                    ),
+                    (
+                        "issued_at_ms",
+                        "approval-digest-mismatch",
+                        ExpectedExecutionApproval {
+                            approval: ExpectedApprovalBinding {
+                                issued_at_ms: NOW + 2,
+                                ..base.approval
+                            },
+                            ..base
+                        },
+                    ),
+                    (
+                        "expires_at_ms",
+                        "approval-digest-mismatch",
+                        ExpectedExecutionApproval {
+                            approval: ExpectedApprovalBinding {
+                                expires_at_ms: NOW + 1_001,
+                                ..base.approval
+                            },
+                            ..base
+                        },
+                    ),
+                    (
+                        "digest",
+                        "approval-digest-mismatch",
+                        ExpectedExecutionApproval {
+                            approval: ExpectedApprovalBinding {
+                                digest_hex: &bad_digest,
+                                ..base.approval
+                            },
+                            ..base
+                        },
+                    ),
+                ];
+
+                for (label, expected_reason, tampered) in cases {
+                    let err = repo
+                        .begin_execution_spending_approval(&tampered, "w", NOW + 10, LEASE)
+                        .expect_err("tampered binding must refuse");
+                    assert!(
+                        matches!(
+                            err,
+                            TaskRepoError::ApprovalBindingMismatch { reason, .. }
+                                if reason == expected_reason
+                        ),
+                        "{label}: expected {expected_reason}, got {err:?}"
+                    );
+                    assert_unchanged(&repo, label);
+                }
+            }
+
+            // Stored NULL vs non-NULL expected for target & authority_root is covered in
+            // `approve_and_execution_enforce_binding_cancel_fence_and_nullables`; verify stored
+            // proposal_id or stored action field tampered in DB (even with intact digest)
+            // refuses without spending or leasing.
+            c.execute(
+                "UPDATE task_approvals SET params = '{\"path\":\"a.txt\",\"contents\":\"tampered\"}' WHERE task_id = 't-matrix';",
+                [],
+            )
+            .expect("tamper stored approval params");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let err = repo
+                    .begin_execution_spending_approval(&base, "w", NOW + 10, LEASE)
+                    .expect_err("tampered stored params with intact digest must refuse");
+                assert!(matches!(
+                    err,
+                    TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-action-mismatch",
+                        ..
+                    }
+                ));
+                assert_unchanged(&repo, "stored_params");
+            }
+            c.execute(
+                "UPDATE task_approvals SET params = '{\"path\":\"a.txt\",\"contents\":\"hello\"}' WHERE task_id = 't-matrix';",
+                [],
+            )
+            .expect("restore stored approval params");
+            c.execute(
+                "UPDATE task_approvals SET proposal_id = 'p-stolen' WHERE task_id = 't-matrix';",
+                [],
+            )
+            .expect("tamper stored approval proposal_id");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let err = repo
+                    .begin_execution_spending_approval(&base, "w", NOW + 10, LEASE)
+                    .expect_err("mismatched stored proposal_id must refuse");
+                assert!(matches!(
+                    err,
+                    TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    }
+                ));
+                assert_unchanged(&repo, "stored_proposal_id");
+            }
+
+            c.execute(
+                "UPDATE task_approvals SET proposal_id = 'p-matrix' WHERE task_id = 't-matrix';",
+                [],
+            )
+            .expect("restore stored proposal_id");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let claim = repo
+                    .begin_execution_spending_approval(&base, "w", NOW + 10, LEASE)
+                    .expect("exact non-NULL binding must succeed");
+                assert_eq!(claim.proposal.proposal_id, "p-matrix");
+            }
+        }
+
+        #[test]
+        fn initial_approval_refuses_already_concluded_step_before_any_write() {
+            let mut c = mem();
+            let task_id = tid("t-concluded-init");
+            let attempt_no;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-concluded-init");
+                let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                    panic!("claim");
+                };
+                attempt_no = cl.attempt_no;
+                repo.propose_action(
+                    "p-concluded",
+                    &task_id,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("a.txt"),
+                    r#"{"path":"a.txt","contents":"x"}"#,
+                    r#"{"kind":"human"}"#,
+                    None,
+                    1,
+                    NOW,
+                )
+                .expect("propose");
+            }
+            // Simulate a task in `waiting-for-user` with a `pending` proposal and NO approval
+            // row, where step 1 has already concluded (`steps_completed = 1 >= step_no`).
+            c.execute_batch(
+                "UPDATE tasks SET max_steps = 2, steps_completed = 1 WHERE id = 't-concluded-init';",
+            )
+            .expect("advance steps_completed");
+
+            let expected = ExpectedProposalBinding {
+                proposal_id: "p-concluded",
+                task_id: &task_id,
+                step_no: 1,
+                attempt_no,
+                capability: "filesystem/write-text",
+                target: Some("a.txt"),
+                params: r#"{"path":"a.txt","contents":"x"}"#,
+                proposer_json: r#"{"kind":"human"}"#,
+                authority_root: None,
+            };
+            let ap = ApprovalRow {
+                task_id: task_id.clone(),
+                attempt_no,
+                step_no: 1,
+                digest_hex: "12".repeat(32),
+                capability: "filesystem/write-text".to_owned(),
+                target: Some("a.txt".to_owned()),
+                params: r#"{"path":"a.txt","contents":"x"}"#.to_owned(),
+                issued_at_ms: NOW + 1,
+                expires_at_ms: NOW + 60_000,
+                consumed_at_ms: None,
+                proposal_id: Some("p-concluded".to_owned()),
+            };
+
+            let mut repo = TaskRepository::new(&mut c);
+            let out = repo
+                .approve_proposal(&expected, &ap, NOW + 2)
+                .expect("concluded step refusal");
+            assert_eq!(
+                out,
+                ProposalApprovalOutcome::Refused(ProposalApprovalRefusal::StepAlreadyConcluded {
+                    step_no: 1,
+                    steps_completed: 1,
+                }),
+                "concluded step initial approval must refuse with typed StepAlreadyConcluded: {out:?}"
+            );
+            assert!(
+                repo.approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read approval")
+                    .is_none(),
+                "no approval row may be inserted for concluded step"
+            );
+            let prop = repo
+                .proposal_by_id("p-concluded")
+                .expect("prop")
+                .expect("p");
+            assert_eq!(prop.status, "pending");
+            assert!(prop.decided_at_ms.is_none());
+            assert!(
+                !repo
+                    .events_for(&task_id)
+                    .expect("events")
+                    .iter()
+                    .any(|e| e.kind == "action-approved" || e.kind == "approval-replaced"),
+                "no approval event may be written for concluded step"
+            );
+            assert_eq!(
+                repo.get(&task_id).expect("task").expect("t").state,
+                TaskState::WaitingForUser
+            );
+        }
+
+        #[test]
+        fn approve_proposal_concluded_step_consumed_missing_and_valid_step_cases() {
+            let mut c = mem();
+
+            // 1 & 2. Concluded step (`steps_completed >= step_no`) refuses expired replacement
+            // without inventing `consumed_at_ms` and without mutating approval/proposal/events.
+            let t_exp_concluded = tid("t-conc-exp");
+            let att_exp;
+            {
+                {
+                    let mut repo = TaskRepository::new(&mut c);
+                    insert_workflow(&mut repo, "t-conc-exp");
+                }
+                c.execute(
+                    "UPDATE tasks SET max_steps = 2 WHERE id = 't-conc-exp';",
+                    [],
+                )
+                .expect("max_steps = 2");
+                let mut repo = TaskRepository::new(&mut c);
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&t_exp_concluded, "w", NOW, LEASE)
+                    .expect("claim")
+                else {
+                    panic!("claim");
+                };
+                att_exp = cl.attempt_no;
+                repo.propose_action(
+                    "p-conc-exp",
+                    &t_exp_concluded,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("a.txt"),
+                    r#"{"path":"a.txt","contents":"x"}"#,
+                    r#"{"kind":"human"}"#,
+                    None,
+                    1,
+                    NOW,
+                )
+                .expect("propose");
+                let expected = ExpectedProposalBinding {
+                    proposal_id: "p-conc-exp",
+                    task_id: &t_exp_concluded,
+                    step_no: 1,
+                    attempt_no: att_exp,
+                    capability: "filesystem/write-text",
+                    target: Some("a.txt"),
+                    params: r#"{"path":"a.txt","contents":"x"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: None,
+                };
+                let initial_ap = ApprovalRow {
+                    task_id: t_exp_concluded.clone(),
+                    attempt_no: att_exp,
+                    step_no: 1,
+                    digest_hex: "aa".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("a.txt".to_owned()),
+                    params: r#"{"path":"a.txt","contents":"x"}"#.to_owned(),
+                    issued_at_ms: NOW + 1,
+                    expires_at_ms: NOW + 10,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-conc-exp".to_owned()),
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&expected, &initial_ap, NOW + 2)
+                        .expect("initial approve"),
+                    ProposalApprovalOutcome::Recorded { .. }
+                ));
+            }
+            // Advance steps_completed = 1 while leaving the expired step-1 approval unconsumed.
+            c.execute(
+                "UPDATE tasks SET steps_completed = 1 WHERE id = 't-conc-exp';",
+                [],
+            )
+            .expect("conclude step 1");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let expected = ExpectedProposalBinding {
+                    proposal_id: "p-conc-exp",
+                    task_id: &t_exp_concluded,
+                    step_no: 1,
+                    attempt_no: att_exp,
+                    capability: "filesystem/write-text",
+                    target: Some("a.txt"),
+                    params: r#"{"path":"a.txt","contents":"x"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: None,
+                };
+                let replacement = ApprovalRow {
+                    task_id: t_exp_concluded.clone(),
+                    attempt_no: att_exp,
+                    step_no: 1,
+                    digest_hex: "bb".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("a.txt".to_owned()),
+                    params: r#"{"path":"a.txt","contents":"x"}"#.to_owned(),
+                    issued_at_ms: NOW + 20,
+                    expires_at_ms: NOW + 60_000,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-conc-exp".to_owned()),
+                };
+                let out = repo
+                    .approve_proposal(&expected, &replacement, NOW + 20)
+                    .expect("concluded replacement");
+                assert_eq!(
+                    out,
+                    ProposalApprovalOutcome::Refused(
+                        ProposalApprovalRefusal::StepAlreadyConcluded {
+                            step_no: 1,
+                            steps_completed: 1,
+                        }
+                    )
+                );
+                let stored_ap = repo
+                    .approval_for_attempt(&t_exp_concluded, 1, att_exp)
+                    .expect("read")
+                    .expect("present");
+                assert_eq!(stored_ap.digest_hex.to_ascii_lowercase(), "aa".repeat(32));
+                assert_eq!(stored_ap.expires_at_ms, NOW + 10);
+                assert!(stored_ap.consumed_at_ms.is_none());
+                assert!(
+                    !repo
+                        .events_for(&t_exp_concluded)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+            }
+
+            // 3. Genuine consumed approval returns `AlreadyConsumed { consumed_at_ms }` with the
+            // real non-zero timestamp when step is incomplete (`steps_completed = 0`).
+            let t_consumed = tid("t-genuine-consumed");
+            let att_cons;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-genuine-consumed");
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&t_consumed, "w", NOW, LEASE)
+                    .expect("claim")
+                else {
+                    panic!("claim");
+                };
+                att_cons = cl.attempt_no;
+                repo.propose_action(
+                    "p-genuine-cons",
+                    &t_consumed,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("c.txt"),
+                    r#"{"path":"c.txt","contents":"c"}"#,
+                    r#"{"kind":"human"}"#,
+                    None,
+                    1,
+                    NOW,
+                )
+                .expect("propose");
+                let expected = ExpectedProposalBinding {
+                    proposal_id: "p-genuine-cons",
+                    task_id: &t_consumed,
+                    step_no: 1,
+                    attempt_no: att_cons,
+                    capability: "filesystem/write-text",
+                    target: Some("c.txt"),
+                    params: r#"{"path":"c.txt","contents":"c"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: None,
+                };
+                let ap = ApprovalRow {
+                    task_id: t_consumed.clone(),
+                    attempt_no: att_cons,
+                    step_no: 1,
+                    digest_hex: "cc".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("c.txt".to_owned()),
+                    params: r#"{"path":"c.txt","contents":"c"}"#.to_owned(),
+                    issued_at_ms: NOW + 1,
+                    expires_at_ms: NOW + 100,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-genuine-cons".to_owned()),
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&expected, &ap, NOW + 2)
+                        .expect("approve"),
+                    ProposalApprovalOutcome::Recorded { .. }
+                ));
+                assert!(
+                    repo.consume_approval(&t_consumed, 1, att_cons, NOW + 33)
+                        .expect("consume")
+                );
+                let replacement = ApprovalRow {
+                    digest_hex: "dd".repeat(32),
+                    issued_at_ms: NOW + 200,
+                    expires_at_ms: NOW + 60_000,
+                    ..ap
+                };
+                let out = repo
+                    .approve_proposal(&expected, &replacement, NOW + 200)
+                    .expect("consumed refusal");
+                assert_eq!(
+                    out,
+                    ProposalApprovalOutcome::Refused(ProposalApprovalRefusal::AlreadyConsumed {
+                        consumed_at_ms: NOW + 33,
+                    })
+                );
+                let stored_ap = repo
+                    .approval_for_attempt(&t_consumed, 1, att_cons)
+                    .expect("read")
+                    .expect("present");
+                assert_eq!(stored_ap.digest_hex.to_ascii_lowercase(), "cc".repeat(32));
+                assert_eq!(stored_ap.consumed_at_ms, Some(NOW + 33));
+                assert!(
+                    !repo
+                        .events_for(&t_consumed)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+            }
+
+            // 4. Valid incomplete step (`steps_completed = 1 < step_no = 2`) remains approvable,
+            // AND an approved proposal with genuinely absent approval row returns `ApprovalNotFound`.
+            let t_step2 = tid("t-step2-ok");
+            let att_step2;
+            {
+                {
+                    let mut repo = TaskRepository::new(&mut c);
+                    insert_workflow(&mut repo, "t-step2-ok");
+                }
+                c.execute(
+                    "UPDATE tasks SET max_steps = 2, steps_completed = 1 WHERE id = 't-step2-ok';",
+                    [],
+                )
+                .expect("seed step 1 completed");
+                let mut repo = TaskRepository::new(&mut c);
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&t_step2, "w", NOW, LEASE)
+                    .expect("claim")
+                else {
+                    panic!("claim");
+                };
+                att_step2 = cl.attempt_no;
+                repo.propose_action(
+                    "p-step2",
+                    &t_step2,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("s2.txt"),
+                    r#"{"path":"s2.txt","contents":"s2"}"#,
+                    r#"{"kind":"human"}"#,
+                    None,
+                    2,
+                    NOW,
+                )
+                .expect("propose step 2");
+                let expected = ExpectedProposalBinding {
+                    proposal_id: "p-step2",
+                    task_id: &t_step2,
+                    step_no: 2,
+                    attempt_no: att_step2,
+                    capability: "filesystem/write-text",
+                    target: Some("s2.txt"),
+                    params: r#"{"path":"s2.txt","contents":"s2"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: None,
+                };
+                let ap2 = ApprovalRow {
+                    task_id: t_step2.clone(),
+                    attempt_no: att_step2,
+                    step_no: 2,
+                    digest_hex: "ee".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("s2.txt".to_owned()),
+                    params: r#"{"path":"s2.txt","contents":"s2"}"#.to_owned(),
+                    issued_at_ms: NOW + 5,
+                    expires_at_ms: NOW + 60_000,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-step2".to_owned()),
+                };
+                let out = repo
+                    .approve_proposal(&expected, &ap2, NOW + 6)
+                    .expect("valid step 2 approve");
+                let ProposalApprovalOutcome::Recorded { proposal } = out else {
+                    panic!("expected Recorded for incomplete step 2, got {out:?}");
+                };
+                assert_eq!(proposal.status, "approved");
+                assert_eq!(proposal.decided_at_ms, Some(NOW + 6));
+                assert!(
+                    repo.approval_for_attempt(&t_step2, 2, att_step2)
+                        .expect("read")
+                        .is_some()
+                );
+
+                // Deleting the approval row while proposal stays `approved` yields `ApprovalNotFound`.
+            }
+            c.execute(
+                "DELETE FROM task_approvals WHERE task_id = 't-step2-ok';",
+                [],
+            )
+            .expect("remove approval row");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let expected = ExpectedProposalBinding {
+                    proposal_id: "p-step2",
+                    task_id: &t_step2,
+                    step_no: 2,
+                    attempt_no: att_step2,
+                    capability: "filesystem/write-text",
+                    target: Some("s2.txt"),
+                    params: r#"{"path":"s2.txt","contents":"s2"}"#,
+                    proposer_json: r#"{"kind":"human"}"#,
+                    authority_root: None,
+                };
+                let ap2 = ApprovalRow {
+                    task_id: t_step2.clone(),
+                    attempt_no: att_step2,
+                    step_no: 2,
+                    digest_hex: "ee".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("s2.txt".to_owned()),
+                    params: r#"{"path":"s2.txt","contents":"s2"}"#.to_owned(),
+                    issued_at_ms: NOW + 5,
+                    expires_at_ms: NOW + 60_000,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-step2".to_owned()),
+                };
+                let miss_out = repo
+                    .approve_proposal(&expected, &ap2, NOW + 7)
+                    .expect("missing row refusal");
+                assert_eq!(
+                    miss_out,
+                    ProposalApprovalOutcome::Refused(ProposalApprovalRefusal::ApprovalNotFound)
+                );
+            }
+        }
+
+        #[test]
+        fn approve_proposal_enforces_proposer_json_and_authority_root_binding() {
+            let mut c = mem();
+
+            // Helper assertions for non-mutation before commit.
+            let assert_no_approval_mutation =
+                |repo: &TaskRepository<'_>,
+                 task_id: &TaskId,
+                 prop_id: &str,
+                 attempt: u32,
+                 expect_ap: bool,
+                 expect_status: &str| {
+                    let stored_ap = repo
+                        .approval_for_attempt(task_id, 1, attempt)
+                        .expect("read approval");
+                    assert_eq!(stored_ap.is_some(), expect_ap);
+                    let prop = repo
+                        .proposal_by_id(prop_id)
+                        .expect("prop")
+                        .expect("present");
+                    assert_eq!(prop.status, expect_status);
+                    let events = repo.events_for(task_id).expect("events");
+                    assert!(
+                        !events.iter().any(|e| e.kind == "approval-replaced"),
+                        "no replacement event allowed on mismatch"
+                    );
+                    if !expect_ap {
+                        assert!(
+                            !events.iter().any(|e| e.kind == "action-approved"),
+                            "no approval event allowed on mismatch"
+                        );
+                    }
+                    assert_eq!(
+                        repo.get(task_id).expect("task").expect("present").state,
+                        TaskState::WaitingForUser
+                    );
+                };
+
+            // Case A: Non-NULL authority_root on proposal (`Some("root-a")`).
+            let task_a = tid("t-bind-nonnull");
+            let attempt_a;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-bind-nonnull");
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&task_a, "w", NOW, LEASE)
+                    .expect("claim a")
+                else {
+                    panic!("claim a");
+                };
+                attempt_a = cl.attempt_no;
+                repo.propose_action(
+                    "p-bind-a",
+                    &task_a,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("a.txt"),
+                    r#"{"path":"a.txt","contents":"x"}"#,
+                    r#"{"kind":"ai","model":"m1"}"#,
+                    Some("root-a"),
+                    1,
+                    NOW,
+                )
+                .expect("propose a");
+            }
+            let ap_a = ApprovalRow {
+                task_id: task_a.clone(),
+                attempt_no: attempt_a,
+                step_no: 1,
+                digest_hex: "77".repeat(32),
+                capability: "filesystem/write-text".to_owned(),
+                target: Some("a.txt".to_owned()),
+                params: r#"{"path":"a.txt","contents":"x"}"#.to_owned(),
+                issued_at_ms: NOW + 1,
+                expires_at_ms: NOW + 100,
+                consumed_at_ms: None,
+                proposal_id: Some("p-bind-a".to_owned()),
+            };
+            let ok_a = ExpectedProposalBinding {
+                proposal_id: "p-bind-a",
+                task_id: &task_a,
+                step_no: 1,
+                attempt_no: attempt_a,
+                capability: "filesystem/write-text",
+                target: Some("a.txt"),
+                params: r#"{"path":"a.txt","contents":"x"}"#,
+                proposer_json: r#"{"kind":"ai","model":"m1"}"#,
+                authority_root: Some("root-a"),
+            };
+
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                // 1. Different proposer_json, identical other fields -> `approval-proposal-mismatch`.
+                let wrong_proposer = ExpectedProposalBinding {
+                    proposer_json: r#"{"kind":"human"}"#,
+                    ..ok_a
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&wrong_proposer, &ap_a, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    })
+                ));
+                assert_no_approval_mutation(
+                    &repo, &task_a, "p-bind-a", attempt_a, false, "pending",
+                );
+
+                // 2. Different non-NULL authority_root (`Some("root-b")` vs `Some("root-a")`) -> `approval-proposal-mismatch`.
+                let wrong_root = ExpectedProposalBinding {
+                    authority_root: Some("root-b"),
+                    ..ok_a
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&wrong_root, &ap_a, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    })
+                ));
+                assert_no_approval_mutation(
+                    &repo, &task_a, "p-bind-a", attempt_a, false, "pending",
+                );
+
+                // 3a. NULL expected vs non-NULL stored authority_root -> `approval-proposal-mismatch`.
+                let null_root = ExpectedProposalBinding {
+                    authority_root: None,
+                    ..ok_a
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&null_root, &ap_a, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    })
+                ));
+                assert_no_approval_mutation(
+                    &repo, &task_a, "p-bind-a", attempt_a, false, "pending",
+                );
+
+                // 3c. Actual action-tuple mismatches (`capability`, `target`, `params`) retain
+                // `approval-action-mismatch`, and genuine step mismatch retains `approval-step-mismatch`.
+                let wrong_cap = ExpectedProposalBinding {
+                    capability: "filesystem/read-text",
+                    ..ok_a
+                };
+                let wrong_cap_ap = ApprovalRow {
+                    capability: "filesystem/read-text".to_owned(),
+                    ..ap_a.clone()
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&wrong_cap, &wrong_cap_ap, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-action-mismatch",
+                        ..
+                    })
+                ));
+                let wrong_target = ExpectedProposalBinding {
+                    target: Some("other.txt"),
+                    ..ok_a
+                };
+                let wrong_target_ap = ApprovalRow {
+                    target: Some("other.txt".to_owned()),
+                    ..ap_a.clone()
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&wrong_target, &wrong_target_ap, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-action-mismatch",
+                        ..
+                    })
+                ));
+                let wrong_params = ExpectedProposalBinding {
+                    params: r#"{"path":"a.txt","contents":"evil"}"#,
+                    ..ok_a
+                };
+                let wrong_params_ap = ApprovalRow {
+                    params: r#"{"path":"a.txt","contents":"evil"}"#.to_owned(),
+                    ..ap_a.clone()
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&wrong_params, &wrong_params_ap, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-action-mismatch",
+                        ..
+                    })
+                ));
+                let wrong_step = ExpectedProposalBinding { step_no: 2, ..ok_a };
+                let wrong_step_ap = ApprovalRow {
+                    step_no: 2,
+                    ..ap_a.clone()
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&wrong_step, &wrong_step_ap, NOW + 2),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-step-mismatch",
+                        ..
+                    })
+                ));
+                assert_no_approval_mutation(
+                    &repo, &task_a, "p-bind-a", attempt_a, false, "pending",
+                );
+
+                // Valid exact binding commits cleanly; then verify mismatch on expired
+                // replacement leaves prior digest & approval untouched too.
+                assert!(matches!(
+                    repo.approve_proposal(&ok_a, &ap_a, NOW + 2),
+                    Ok(ProposalApprovalOutcome::Recorded { .. })
+                ));
+                let ap_a_fresh = ApprovalRow {
+                    digest_hex: "88".repeat(32),
+                    issued_at_ms: NOW + 100,
+                    expires_at_ms: NOW + 500,
+                    ..ap_a.clone()
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&wrong_proposer, &ap_a_fresh, NOW + 100),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-proposal-mismatch",
+                        ..
+                    })
+                ));
+                assert_no_approval_mutation(
+                    &repo, &task_a, "p-bind-a", attempt_a, true, "approved",
+                );
+                assert_eq!(
+                    repo.approval_for_attempt(&task_a, 1, attempt_a)
+                        .expect("read")
+                        .expect("present")
+                        .digest_hex
+                        .to_ascii_lowercase(),
+                    "77".repeat(32)
+                );
+            }
+
+            // Case B: NULL authority_root on proposal (`None`).
+            let task_b = tid("t-bind-null");
+            let attempt_b;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-bind-null");
+                let TargetedClaimOutcome::Claimed(cl) = repo
+                    .claim_specific(&task_b, "w", NOW, LEASE)
+                    .expect("claim b")
+                else {
+                    panic!("claim b");
+                };
+                attempt_b = cl.attempt_no;
+                repo.propose_action(
+                    "p-bind-b",
+                    &task_b,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("b.txt"),
+                    r#"{"path":"b.txt","contents":"y"}"#,
+                    r#"{"kind":"human"}"#,
+                    None,
+                    1,
+                    NOW,
+                )
+                .expect("propose b");
+            }
+            let ap_b = ApprovalRow {
+                task_id: task_b.clone(),
+                attempt_no: attempt_b,
+                step_no: 1,
+                digest_hex: "99".repeat(32),
+                capability: "filesystem/write-text".to_owned(),
+                target: Some("b.txt".to_owned()),
+                params: r#"{"path":"b.txt","contents":"y"}"#.to_owned(),
+                issued_at_ms: NOW + 1,
+                expires_at_ms: NOW + 100,
+                consumed_at_ms: None,
+                proposal_id: Some("p-bind-b".to_owned()),
+            };
+            let ok_b = ExpectedProposalBinding {
+                proposal_id: "p-bind-b",
+                task_id: &task_b,
+                step_no: 1,
+                attempt_no: attempt_b,
+                capability: "filesystem/write-text",
+                target: Some("b.txt"),
+                params: r#"{"path":"b.txt","contents":"y"}"#,
+                proposer_json: r#"{"kind":"human"}"#,
+                authority_root: None,
+            };
+
+            let mut repo = TaskRepository::new(&mut c);
+            // 3b. Non-NULL expected vs NULL stored authority_root refuses.
+            let nonnull_root = ExpectedProposalBinding {
+                authority_root: Some("root-x"),
+                ..ok_b
+            };
+            assert!(matches!(
+                repo.approve_proposal(&nonnull_root, &ap_b, NOW + 2),
+                Err(TaskRepoError::ApprovalBindingMismatch {
+                    reason: "approval-proposal-mismatch",
+                    ..
+                })
+            ));
+            assert_no_approval_mutation(&repo, &task_b, "p-bind-b", attempt_b, false, "pending");
+
+            // 4. Both sides NULL succeeds cleanly.
+            assert!(matches!(
+                repo.approve_proposal(&ok_b, &ap_b, NOW + 2),
+                Ok(ProposalApprovalOutcome::Recorded { .. })
+            ));
+        }
+
+        #[test]
+        fn read_recovery_replacement_is_atomic_strictly_scoped_and_preserves_normal_approve_guard()
+        {
+            struct Disarm;
+            impl Drop for Disarm {
+                fn drop(&mut self) {
+                    disarm_atomic_approval_fault();
+                }
+            }
+            let _disarm = Disarm;
+
+            let mut c = mem();
+            let task_id = tid("t-read-rec");
+            let attempt_no;
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                insert_workflow(&mut repo, "t-read-rec");
+                let ClaimOutcome::Claimed(cl) = repo.claim("w", NOW, LEASE).expect("claim") else {
+                    panic!("claim");
+                };
+                attempt_no = cl.attempt_no;
+                repo.propose_action(
+                    "p-read-rec",
+                    &task_id,
+                    "w",
+                    cl.claim_generation,
+                    "filesystem/read-text",
+                    Some("a.txt"),
+                    r#"{"path":"a.txt"}"#,
+                    r#"{"kind":"human","user":"u"}"#,
+                    None,
+                    1,
+                    NOW + 1,
+                )
+                .expect("propose read");
+            }
+
+            let expected = ExpectedProposalBinding {
+                proposal_id: "p-read-rec",
+                task_id: &task_id,
+                step_no: 1,
+                attempt_no,
+                capability: "filesystem/read-text",
+                target: Some("a.txt"),
+                params: r#"{"path":"a.txt"}"#,
+                proposer_json: r#"{"kind":"human","user":"u"}"#,
+                authority_root: None,
+            };
+            let initial = ApprovalRow {
+                task_id: task_id.clone(),
+                attempt_no,
+                step_no: 1,
+                digest_hex: "11".repeat(32),
+                capability: "filesystem/read-text".to_owned(),
+                target: Some("a.txt".to_owned()),
+                params: r#"{"path":"a.txt"}"#.to_owned(),
+                issued_at_ms: NOW + 1,
+                expires_at_ms: NOW + 60_000,
+                consumed_at_ms: None,
+                proposal_id: Some("p-read-rec".to_owned()),
+            };
+            let prior = ExpectedPriorApproval {
+                digest_hex: &initial.digest_hex,
+                issued_at_ms: initial.issued_at_ms,
+                expires_at_ms: initial.expires_at_ms,
+            };
+            let replacement = ApprovalRow {
+                task_id: task_id.clone(),
+                attempt_no,
+                step_no: 1,
+                digest_hex: "22".repeat(32),
+                capability: "filesystem/read-text".to_owned(),
+                target: Some("a.txt".to_owned()),
+                params: r#"{"path":"a.txt"}"#.to_owned(),
+                issued_at_ms: NOW + 10,
+                expires_at_ms: NOW + 120_000,
+                consumed_at_ms: None,
+                proposal_id: Some("p-read-rec".to_owned()),
+            };
+
+            // 1. Cannot recover a still-pending proposal before initial approval.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                assert!(matches!(
+                    repo.replace_unconsumed_read_approval_for_recovery(
+                        &expected,
+                        &prior,
+                        &replacement,
+                        NOW + 2
+                    ),
+                    Ok(ProposalApprovalOutcome::Refused(
+                        ProposalApprovalRefusal::IneligibleReplacement { .. }
+                    ))
+                ));
+            }
+
+            // Record initial approval (still unexpired at NOW + 10).
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                assert!(matches!(
+                    repo.approve_proposal(&expected, &initial, NOW + 2),
+                    Ok(ProposalApprovalOutcome::Recorded { .. })
+                ));
+                // Normal approve_proposal continues to refuse replacing an unexpired row!
+                assert!(matches!(
+                    repo.approve_proposal(&expected, &replacement, NOW + 10),
+                    Ok(ProposalApprovalOutcome::Refused(
+                        ProposalApprovalRefusal::AlreadyValid { .. }
+                    ))
+                ));
+            }
+
+            // 2. Mismatched prior digest refuses cleanly without mutating row.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let bad_prior = ExpectedPriorApproval {
+                    digest_hex: &"33".repeat(32),
+                    ..prior
+                };
+                assert!(matches!(
+                    repo.replace_unconsumed_read_approval_for_recovery(
+                        &expected,
+                        &bad_prior,
+                        &replacement,
+                        NOW + 10
+                    ),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-digest-mismatch",
+                        ..
+                    })
+                ));
+            }
+
+            // 3. Injected ReplacementEvent fault rolls back DB + event log atomically.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                arm_atomic_approval_fault(AtomicApprovalFault::ReplacementEvent);
+                let err = repo
+                    .replace_unconsumed_read_approval_for_recovery(
+                        &expected,
+                        &prior,
+                        &replacement,
+                        NOW + 10,
+                    )
+                    .expect_err("injected fault must roll back");
+                assert!(matches!(err, TaskRepoError::Corrupt(_)));
+                let stored = repo
+                    .approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read")
+                    .expect("present");
+                assert_eq!(stored.digest_hex.to_ascii_lowercase(), "11".repeat(32));
+                assert!(
+                    !repo
+                        .events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+            }
+
+            // 4. Cancelled task (cancel_requested_at_ms set) refuses recovery replacement.
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't-read-rec';",
+                [NOW + 5],
+            )
+            .expect("seed cancel request");
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                assert!(matches!(
+                    repo.replace_unconsumed_read_approval_for_recovery(
+                        &expected,
+                        &prior,
+                        &replacement,
+                        NOW + 10
+                    ),
+                    Err(TaskRepoError::TaskCancelled { .. })
+                ));
+            }
+            c.execute(
+                "UPDATE tasks SET cancel_requested_at_ms = NULL WHERE id = 't-read-rec';",
+                [],
+            )
+            .expect("clear cancel request");
+
+            // 5. Happy path recovery while prior is still unexpired succeeds and logs `approval-replaced`.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let out = repo
+                    .replace_unconsumed_read_approval_for_recovery(
+                        &expected,
+                        &prior,
+                        &replacement,
+                        NOW + 10,
+                    )
+                    .expect("read recovery replacement");
+                let ProposalApprovalOutcome::ReplacedForReadRecovery { proposal } = out else {
+                    panic!("expected ReplacedForReadRecovery, got {out:?}");
+                };
+                assert_eq!(proposal.status, "approved");
+                let stored = repo
+                    .approval_for_attempt(&task_id, 1, attempt_no)
+                    .expect("read")
+                    .expect("present");
+                assert_eq!(stored.digest_hex.to_ascii_lowercase(), "22".repeat(32));
+                assert_eq!(stored.expires_at_ms, NOW + 120_000);
+                assert!(stored.consumed_at_ms.is_none());
+                assert!(
+                    repo.events_for(&task_id)
+                        .expect("events")
+                        .iter()
+                        .any(|e| e.kind == "approval-replaced")
+                );
+            }
+
+            // 6. Consumed approval refuses recovery replacement cleanly.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                repo.consume_approval(&task_id, 1, attempt_no, NOW + 11)
+                    .expect("consume");
+                let prior2 = ExpectedPriorApproval {
+                    digest_hex: &replacement.digest_hex,
+                    issued_at_ms: replacement.issued_at_ms,
+                    expires_at_ms: replacement.expires_at_ms,
+                };
+                let replacement3 = ApprovalRow {
+                    digest_hex: "44".repeat(32),
+                    ..replacement
+                };
+                assert!(matches!(
+                    repo.replace_unconsumed_read_approval_for_recovery(
+                        &expected,
+                        &prior2,
+                        &replacement3,
+                        NOW + 12
+                    ),
+                    Ok(ProposalApprovalOutcome::Refused(
+                        ProposalApprovalRefusal::AlreadyConsumed { consumed_at_ms }
+                    )) if consumed_at_ms == NOW + 11
+                ));
+            }
+
+            // 7. Non-read approved proposal is unconditionally rejected by read recovery.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let write_tid = tid("t-write-rec");
+                insert_workflow(&mut repo, "t-write-rec");
+                let ClaimOutcome::Claimed(cl) = repo.claim("w2", NOW, LEASE).expect("claim") else {
+                    panic!("claim");
+                };
+                repo.propose_action(
+                    "p-write-rec",
+                    &write_tid,
+                    "w2",
+                    cl.claim_generation,
+                    "filesystem/write-text",
+                    Some("b.txt"),
+                    r#"{"path":"b.txt","contents":"hi"}"#,
+                    r#"{"kind":"human","user":"u"}"#,
+                    None,
+                    1,
+                    NOW + 1,
+                )
+                .expect("propose write");
+                let write_exp = ExpectedProposalBinding {
+                    proposal_id: "p-write-rec",
+                    task_id: &write_tid,
+                    step_no: 1,
+                    attempt_no: cl.attempt_no,
+                    capability: "filesystem/write-text",
+                    target: Some("b.txt"),
+                    params: r#"{"path":"b.txt","contents":"hi"}"#,
+                    proposer_json: r#"{"kind":"human","user":"u"}"#,
+                    authority_root: None,
+                };
+                let write_ap = ApprovalRow {
+                    task_id: write_tid.clone(),
+                    attempt_no: cl.attempt_no,
+                    step_no: 1,
+                    digest_hex: "55".repeat(32),
+                    capability: "filesystem/write-text".to_owned(),
+                    target: Some("b.txt".to_owned()),
+                    params: r#"{"path":"b.txt","contents":"hi"}"#.to_owned(),
+                    issued_at_ms: NOW + 1,
+                    expires_at_ms: NOW + 60_000,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-write-rec".to_owned()),
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&write_exp, &write_ap, NOW + 2),
+                    Ok(ProposalApprovalOutcome::Recorded { .. })
+                ));
+                let write_prior = ExpectedPriorApproval {
+                    digest_hex: &write_ap.digest_hex,
+                    issued_at_ms: write_ap.issued_at_ms,
+                    expires_at_ms: write_ap.expires_at_ms,
+                };
+                let write_repl = ApprovalRow {
+                    digest_hex: "66".repeat(32),
+                    ..write_ap
+                };
+                assert!(matches!(
+                    repo.replace_unconsumed_read_approval_for_recovery(
+                        &write_exp,
+                        &write_prior,
+                        &write_repl,
+                        NOW + 3
+                    ),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-action-mismatch",
+                        ..
+                    })
+                ));
+            }
+
+            // 8. Wrong step/attempt/proposer and concluded-step / wrong-task-state refusals on recovery.
+            {
+                let mut repo = TaskRepository::new(&mut c);
+                let rec2 = tid("t-read-rec-conc");
+                insert_workflow(&mut repo, "t-read-rec-conc");
+                let ClaimOutcome::Claimed(cl) = repo.claim("w3", NOW, LEASE).expect("claim") else {
+                    panic!("claim");
+                };
+                repo.propose_action(
+                    "p-read-conc",
+                    &rec2,
+                    "w3",
+                    cl.claim_generation,
+                    "filesystem/read-text",
+                    Some("a.txt"),
+                    r#"{"path":"a.txt"}"#,
+                    r#"{"kind":"human","user":"u"}"#,
+                    None,
+                    1,
+                    NOW + 1,
+                )
+                .expect("propose");
+                let exp2 = ExpectedProposalBinding {
+                    proposal_id: "p-read-conc",
+                    task_id: &rec2,
+                    step_no: 1,
+                    attempt_no: cl.attempt_no,
+                    capability: "filesystem/read-text",
+                    target: Some("a.txt"),
+                    params: r#"{"path":"a.txt"}"#,
+                    proposer_json: r#"{"kind":"human","user":"u"}"#,
+                    authority_root: None,
+                };
+                let ap_init = ApprovalRow {
+                    task_id: rec2.clone(),
+                    attempt_no: cl.attempt_no,
+                    step_no: 1,
+                    digest_hex: "77".repeat(32),
+                    capability: "filesystem/read-text".to_owned(),
+                    target: Some("a.txt".to_owned()),
+                    params: r#"{"path":"a.txt"}"#.to_owned(),
+                    issued_at_ms: NOW + 1,
+                    expires_at_ms: NOW + 60_000,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-read-conc".to_owned()),
+                };
+                assert!(matches!(
+                    repo.approve_proposal(&exp2, &ap_init, NOW + 2),
+                    Ok(ProposalApprovalOutcome::Recorded { .. })
+                ));
+                let prior_c = ExpectedPriorApproval {
+                    digest_hex: &ap_init.digest_hex,
+                    issued_at_ms: ap_init.issued_at_ms,
+                    expires_at_ms: ap_init.expires_at_ms,
+                };
+                let repl_c = ApprovalRow {
+                    digest_hex: "88".repeat(32),
+                    ..ap_init
+                };
+                let wrong_step = ExpectedProposalBinding { step_no: 2, ..exp2 };
+                let mut repl_wrong_step = repl_c.clone();
+                repl_wrong_step.step_no = 2;
+                assert!(matches!(
+                    repo.replace_unconsumed_read_approval_for_recovery(
+                        &wrong_step,
+                        &prior_c,
+                        &repl_wrong_step,
+                        NOW + 3
+                    ),
+                    Err(TaskRepoError::ApprovalBindingMismatch {
+                        reason: "approval-step-mismatch",
+                        ..
+                    })
+                ));
+                c.execute(
+                    "UPDATE tasks SET steps_completed = 1 WHERE id = 't-read-rec-conc';",
+                    [],
+                )
+                .expect("conclude step");
+                let mut repo = TaskRepository::new(&mut c);
+                assert!(matches!(
+                    repo.replace_unconsumed_read_approval_for_recovery(
+                        &exp2,
+                        &prior_c,
+                        &repl_c,
+                        NOW + 3
+                    ),
+                    Ok(ProposalApprovalOutcome::Refused(
+                        ProposalApprovalRefusal::StepAlreadyConcluded {
+                            step_no: 1,
+                            steps_completed: 1,
+                        }
+                    ))
+                ));
+            }
+        }
     }
 }

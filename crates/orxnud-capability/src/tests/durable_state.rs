@@ -31,7 +31,7 @@ use crate::dispatch::{AdapterBundle, CapabilityAdapter, DispatchError, Dispatche
 use crate::verification::{ExecutionOutcome, VerificationOutcome, Verifier, VerifyError};
 use orxnud_domain::ids::{CapabilityId, GrantId, RunId, TaskId, UserId};
 use orxnud_domain::invocation::{ActionRequest, InvocationContext};
-use orxnud_domain::platform::{SecretLookup, SecretRef, SecretsContract};
+use orxnud_domain::platform::{PrivacyOutcome, SecretLookup, SecretRef, SecretsContract};
 use orxnud_domain::security_state::{ApprovalLedger, AuditJournal};
 use orxnud_domain::{Actor, AuthChannel, DataClass, NormalizedParams, RiskClass};
 use orxnud_policy::authority::DispatchView;
@@ -253,9 +253,47 @@ impl SecretsContract for NoSecrets {
 
 /// A per-test directory, unique by construction.
 fn state_dir(tag: &str) -> PathBuf {
+    // Phase D.16: exclusive private creation; callers that `create_dir_all`
+    // the returned path again are unaffected (already exists).
     static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("orxnud-durable-{}-{tag}-{n}", std::process::id()))
+    state_dir_from_candidates((0..64u32).map(|attempt| {
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("orxnud-durable-{}-{tag}-{n}", std::process::id()));
+        if attempt == 0 {
+            base
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        }
+    }))
+    .0
+}
+
+/// Private creation over a candidate sequence (Phase D.18 seam).
+///
+/// The normal `state_dir` helper supplies counter-unique candidates; the
+/// collision test supplies a deterministic sequence whose first entry it
+/// pre-creates, so the skip-and-retry branch is genuinely exercised. The
+/// platform outcome is returned so the test can assert — through the
+/// platform abstraction, without naming a platform in this file — that
+/// owner-only access was actually established (`Restricted`), not merely
+/// requested. A candidate that already exists is never adopted or deleted.
+fn state_dir_from_candidates(
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> (PathBuf, PrivacyOutcome) {
+    for dir in candidates {
+        if dir.symlink_metadata().is_ok() {
+            continue;
+        }
+        match orxnud_platform_fs::create_private_dir(&dir) {
+            Ok(outcome) => {
+                return (dir, outcome);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn cleanup(dir: &Path) {
@@ -937,4 +975,59 @@ fn a_restart_continues_the_chain_rather_than_restarting_it() {
         "and the journal still starts at genesis"
     );
     cleanup(&dir);
+}
+
+#[test]
+fn state_dir_rejects_preexisting_collision_and_never_reuses_it() {
+    // Phase D.18: force a genuine collision. `state_dir`'s atomic counter
+    // makes two ordinary calls collide only if the counter wraps, so the
+    // D.16 version of this test proved distinctness without ever executing
+    // the skip-and-retry branch. Here the first candidate is pre-created
+    // (with a sentinel file) before the creator sees it; the creator must
+    // skip it untouched and create the second candidate instead.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let first = std::env::temp_dir().join(format!(
+        "orxnud-durable-collision-{}-{nonce}-first",
+        std::process::id()
+    ));
+    let second = std::env::temp_dir().join(format!(
+        "orxnud-durable-collision-{}-{nonce}-second",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&first).expect("seed the collision candidate");
+    std::fs::write(first.join("sentinel.txt"), b"keep-me").expect("seed sentinel");
+
+    let (created, outcome) = state_dir_from_candidates([first.clone(), second.clone()]);
+    assert_eq!(
+        created, second,
+        "creation must skip the pre-existing candidate and create the next one"
+    );
+    assert!(created.is_dir());
+    // Privacy evidence through the platform abstraction: `Restricted` means
+    // the platform primitive established owner-only access (0700 on Unix) via
+    // its handle-based restriction; `NotApplicable` would mean no restriction
+    // happened, which must not pass as private. This asserts the outcome the
+    // primitive actually returned — G3 forbids naming the platform here, and
+    // the primitive's own crate verifies the resulting mode bits directly.
+    assert!(
+        outcome.is_restricted(),
+        "the created workspace must have owner-only access established by the \
+         platform primitive, got {outcome:?} for {created:?}"
+    );
+
+    // Cleanup removes only the fixture-owned directory.
+    cleanup(&created);
+    assert!(
+        first.is_dir(),
+        "cleanup of the created workspace must not touch the collision: {first:?}"
+    );
+    assert_eq!(
+        std::fs::read(first.join("sentinel.txt")).expect("read sentinel"),
+        b"keep-me",
+        "the pre-existing candidate must be byte-for-byte untouched"
+    );
+    cleanup(&first);
 }

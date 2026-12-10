@@ -57,9 +57,9 @@
 //! failed before the fix, and its failure message says what it got instead.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Barrier};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -83,10 +83,38 @@ fn digest(byte_pair: &str) -> String {
 }
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnud-v95-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnud-v95-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn db_in(d: &Path) -> PathBuf {
@@ -389,7 +417,7 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str, executor: &str
         params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
         issued_at_ms: NOW,
         expires_at_ms: NOW + 60_000,
-        proposal_id: None,
+        proposal_id: Some("proposal-under-test".to_owned()),
         consumed_at_ms: None,
     })
     .expect("record approval");
@@ -419,6 +447,131 @@ fn approved_waiting_task(path: &Path, id: &str, digest_hex: &str, executor: &str
         TaskState::WaitingForUser,
         "the fixture must reach waiting-for-user through the production path"
     );
+}
+
+/// A task parked at `waiting-for-user` with a pending proposal produced through the
+/// production sequence (`enqueue_new` -> `claim_task` -> `propose_action`).
+fn proposed_waiting_task(path: &Path, id: &str, proposal_id: &str, executor: &str) {
+    let mut e = open_engine(path);
+    e.enqueue_new(&NewTask::new(tid(id), TaskKind::Workflow, NOW), NOW)
+        .expect("enqueue");
+    let claimed = e
+        .claim_task(executor, NOW)
+        .expect("claim")
+        .expect("claimed");
+    e.propose_action(
+        proposal_id,
+        &tid(id),
+        executor,
+        claimed.claim_generation,
+        &orxnud_domain::ids::CapabilityId::new("filesystem/write-text"),
+        Some("out.txt"),
+        r#"{"path":"out.txt","contents":"x"}"#,
+        &orxnud_domain::Actor::Human {
+            user: orxnud_domain::ids::UserId::new("u-1"),
+            via: orxnud_domain::AuthChannel::LocalInteractive,
+        },
+        NOW,
+    )
+    .expect("propose");
+}
+
+fn human_proposer_json() -> String {
+    serde_json::to_string(&orxnud_domain::Actor::Human {
+        user: orxnud_domain::ids::UserId::new("u-1"),
+        via: orxnud_domain::AuthChannel::LocalInteractive,
+    })
+    .expect("human proposer json")
+}
+
+/// Exact production sequence including `approve_proposal` on `waiting-for-user`.
+fn production_approved_task(
+    path: &Path,
+    id: &str,
+    proposal_id: &str,
+    digest_hex: &str,
+    executor: &str,
+    expires_at_ms: i64,
+) {
+    let mut e = open_engine(path);
+    e.enqueue_new(&NewTask::new(tid(id), TaskKind::Workflow, NOW), NOW)
+        .expect("enqueue");
+    let claimed = e
+        .claim_task(executor, NOW)
+        .expect("claim")
+        .expect("claimed");
+    let mut repo = TaskRepository::new(e.conn_mut());
+    repo.propose_action(
+        proposal_id,
+        &tid(id),
+        executor,
+        claimed.claim_generation,
+        "filesystem/write-text",
+        Some("out.txt"),
+        r#"{"path":"out.txt","contents":"x"}"#,
+        r#"{"kind":"human"}"#,
+        None,
+        1,
+        NOW,
+    )
+    .expect("propose");
+    let task_t = tid(id);
+    let expected = orxnud_store::task_repo::ExpectedProposalBinding {
+        proposal_id,
+        task_id: &task_t,
+        step_no: 1,
+        attempt_no: claimed.attempt_no,
+        capability: "filesystem/write-text",
+        target: Some("out.txt"),
+        params: r#"{"path":"out.txt","contents":"x"}"#,
+        proposer_json: r#"{"kind":"human"}"#,
+        authority_root: None,
+    };
+    let ap = ApprovalRow {
+        task_id: task_t.clone(),
+        step_no: 1,
+        attempt_no: claimed.attempt_no,
+        digest_hex: digest_hex.to_owned(),
+        capability: "filesystem/write-text".to_owned(),
+        target: Some("out.txt".to_owned()),
+        params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
+        issued_at_ms: NOW,
+        expires_at_ms,
+        proposal_id: Some(proposal_id.to_owned()),
+        consumed_at_ms: None,
+    };
+    repo.approve_proposal(&expected, &ap, NOW).expect("approve");
+}
+
+fn expected_for<'a>(
+    task_id: &'a orxnud_domain::ids::TaskId,
+    digest_hex: &'a str,
+) -> orxnud_store::task_repo::ExpectedExecutionApproval<'a> {
+    orxnud_store::task_repo::ExpectedExecutionApproval {
+        proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+            proposal_id: "proposal-under-test",
+            task_id,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: r#"{"kind":"human"}"#,
+            authority_root: None,
+        },
+        approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+            task_id,
+            step_no: 1,
+            attempt_no: 1,
+            proposal_id: "proposal-under-test",
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            digest_hex,
+            issued_at_ms: NOW,
+            expires_at_ms: NOW + 60_000,
+        },
+    }
 }
 
 /// What the rival does in the competing-writer tests: it cancels the task, so the
@@ -452,8 +605,11 @@ fn a_competing_state_change_is_a_classified_refusal_not_a_busy_error() {
     let (out, blocked) = contending(
         &db,
         |repo| {
+            let task_t = tid("t");
+            let dg = digest("ab");
+            let expected = expected_for(&task_t, &dg);
             Outcome::of(
-                repo.begin_execution_spending_approval("proposal-under-test", "w-a", NOW, LEASE_MS)
+                repo.begin_execution_spending_approval(&expected, "w-a", NOW, LEASE_MS)
                     .map(|_| ()),
             )
         },
@@ -623,9 +779,12 @@ fn two_workers_racing_one_approval_never_allow_both_to_execute() {
 
     let spawn = |name: &'static str, p: PathBuf| -> JoinHandle<Result<String, String>> {
         std::thread::spawn(move || {
+            let task_t = tid("t");
+            let dg = digest("cd");
+            let expected = expected_for(&task_t, &dg);
             let mut conn = open_peer(&p);
             let mut repo = TaskRepository::new(&mut conn);
-            repo.begin_execution_spending_approval("proposal-under-test", name, NOW, LEASE_MS)
+            repo.begin_execution_spending_approval(&expected, name, NOW, LEASE_MS)
                 .map(|r| r.task_id.to_string())
                 .map_err(|e| e.to_string())
         })
@@ -689,9 +848,12 @@ fn two_workers_racing_one_approval_never_allow_both_to_execute_over_many_runs() 
 
         let spawn = |name: &'static str, p: PathBuf| -> JoinHandle<Result<(), String>> {
             std::thread::spawn(move || {
+                let task_t = tid("t");
+                let dg = digest("ef");
+                let expected = expected_for(&task_t, &dg);
                 let mut conn = open_peer(&p);
                 let mut repo = TaskRepository::new(&mut conn);
-                repo.begin_execution_spending_approval("proposal-under-test", "w", NOW, LEASE_MS)
+                repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
                     .map(|_| ())
                     .map_err(|e| format!("{name}: {e}"))
             })
@@ -749,16 +911,14 @@ fn many_workers_racing_one_approval_never_allow_more_than_one_execution() {
                 let p = db.clone();
                 std::thread::spawn(move || {
                     let name = format!("w-{i}");
+                    let task_t = tid("t");
+                    let dg = digest("11");
+                    let expected = expected_for(&task_t, &dg);
                     let mut conn = open_peer(&p);
                     let mut repo = TaskRepository::new(&mut conn);
-                    repo.begin_execution_spending_approval(
-                        "proposal-under-test",
-                        "w",
-                        NOW,
-                        LEASE_MS,
-                    )
-                    .map(|_| ())
-                    .map_err(|e| format!("{name}: {e}"))
+                    repo.begin_execution_spending_approval(&expected, "w", NOW, LEASE_MS)
+                        .map(|_| ())
+                        .map_err(|e| format!("{name}: {e}"))
                 })
             })
             .collect();
@@ -1191,4 +1351,543 @@ fn extended_code(e: &rusqlite::Error) -> i32 {
             -1
         }
     }
+}
+
+#[test]
+fn approval_vs_cancellation_when_cancellation_commits_first() {
+    let d = dir("phase-a-cancel-before-approve");
+    let db = db_in(&d);
+    proposed_waiting_task(&db, "t1", "p1", "w1");
+    production_approved_task(&db, "t2", "p2", &digest("11"), "w2", NOW + 1);
+
+    let start_1 = Arc::new(Barrier::new(2));
+    let committed_1 = Arc::new(Barrier::new(2));
+
+    let p_c = db.clone();
+    let s_c = Arc::clone(&start_1);
+    let c_c = Arc::clone(&committed_1);
+    let canceller = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_c);
+        let mut repo = TaskRepository::new(&mut conn);
+        s_c.wait();
+        let r1 = repo.request_cancel(&tid("t1"), NOW + 10);
+        let r2 = repo.request_cancel(&tid("t2"), NOW + 10);
+        c_c.wait();
+        (r1, r2)
+    });
+
+    let p_a = db.clone();
+    let s_a = Arc::clone(&start_1);
+    let c_a = Arc::clone(&committed_1);
+    let approver = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_a);
+        let mut repo = TaskRepository::new(&mut conn);
+        let t1 = tid("t1");
+        let t2 = tid("t2");
+        let proposer_json = human_proposer_json();
+        let exp1 = orxnud_store::task_repo::ExpectedProposalBinding {
+            proposal_id: "p1",
+            task_id: &t1,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: &proposer_json,
+            authority_root: Some("u-1"),
+        };
+        let ap1 = ApprovalRow {
+            task_id: t1.clone(),
+            step_no: 1,
+            attempt_no: 1,
+            digest_hex: digest("aa"),
+            capability: "filesystem/write-text".to_owned(),
+            target: Some("out.txt".to_owned()),
+            params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
+            issued_at_ms: NOW + 20,
+            expires_at_ms: NOW + 60_000,
+            consumed_at_ms: None,
+            proposal_id: Some("p1".to_owned()),
+        };
+        let exp2 = orxnud_store::task_repo::ExpectedProposalBinding {
+            proposal_id: "p2",
+            task_id: &t2,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: r#"{"kind":"human"}"#,
+            authority_root: None,
+        };
+        let ap2 = ApprovalRow {
+            task_id: t2.clone(),
+            step_no: 1,
+            attempt_no: 1,
+            digest_hex: digest("22"),
+            capability: "filesystem/write-text".to_owned(),
+            target: Some("out.txt".to_owned()),
+            params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
+            issued_at_ms: NOW + 20,
+            expires_at_ms: NOW + 60_000,
+            consumed_at_ms: None,
+            proposal_id: Some("p2".to_owned()),
+        };
+        s_a.wait();
+        c_a.wait();
+        let res1 = repo.approve_proposal(&exp1, &ap1, NOW + 20);
+        let res2 = repo.approve_proposal(&exp2, &ap2, NOW + 20);
+        (res1, res2)
+    });
+
+    let (cr1, cr2) = canceller.join().expect("canceller");
+    cr1.expect("cancel t1");
+    cr2.expect("cancel t2");
+    let (ar1, ar2) = approver.join().expect("approver");
+    assert!(
+        matches!(ar1, Err(TaskRepoError::TaskCancelled { .. })),
+        "cancelled initial approval must refuse with TaskCancelled: {ar1:?}"
+    );
+    assert!(
+        matches!(ar2, Err(TaskRepoError::TaskCancelled { .. })),
+        "cancelled expired replacement must refuse with TaskCancelled: {ar2:?}"
+    );
+
+    let check = open_engine(&db);
+    let repo = TaskRepository::new_readonly(check.conn());
+    assert!(
+        repo.approval_for_attempt(&tid("t1"), 1, 1)
+            .expect("read")
+            .is_none(),
+        "no new approval row may exist after cancellation"
+    );
+    assert!(
+        !repo
+            .events_for(&tid("t1"))
+            .expect("events")
+            .iter()
+            .any(|e| e.kind == "action-approved"),
+        "no action-approved event may be written"
+    );
+    assert_eq!(
+        repo.get(&tid("t1")).expect("get").expect("present").state,
+        TaskState::Cancelled
+    );
+
+    let ap_t2 = repo
+        .approval_for_attempt(&tid("t2"), 1, 1)
+        .expect("read")
+        .expect("original expired approval");
+    assert_eq!(ap_t2.digest_hex.to_ascii_lowercase(), digest("11"));
+    assert!(
+        !repo
+            .events_for(&tid("t2"))
+            .expect("events")
+            .iter()
+            .any(|e| e.kind == "approval-replaced"),
+        "no replacement digest or event may commit after cancellation"
+    );
+
+    // Also prove SQLite IMMEDIATE lock contention with cancel_requested_at_ms in flight:
+    // the contender waits on SQLite's write lock and then classifies cancellation cleanly.
+    let db2_dir = dir("phase-a-approve-contend");
+    let db2 = db_in(&db2_dir);
+    proposed_waiting_task(&db2, "t-contend", "p-contend", "w1");
+    let (out, blocked) = contending(
+        &db2,
+        |repo| {
+            let t = tid("t-contend");
+            let proposer_json = human_proposer_json();
+            let exp = orxnud_store::task_repo::ExpectedProposalBinding {
+                proposal_id: "p-contend",
+                task_id: &t,
+                step_no: 1,
+                attempt_no: 1,
+                capability: "filesystem/write-text",
+                target: Some("out.txt"),
+                params: r#"{"path":"out.txt","contents":"x"}"#,
+                proposer_json: &proposer_json,
+                authority_root: Some("u-1"),
+            };
+            let ap = ApprovalRow {
+                task_id: t.clone(),
+                step_no: 1,
+                attempt_no: 1,
+                digest_hex: digest("bb"),
+                capability: "filesystem/write-text".to_owned(),
+                target: Some("out.txt".to_owned()),
+                params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
+                issued_at_ms: NOW + 1,
+                expires_at_ms: NOW + 60_000,
+                consumed_at_ms: None,
+                proposal_id: Some("p-contend".to_owned()),
+            };
+            Outcome::of(repo.approve_proposal(&exp, &ap, NOW + 2).map(|_| ()))
+        },
+        "UPDATE tasks SET cancel_requested_at_ms = 1767225600001 WHERE id = 't-contend';",
+    );
+    assert_contended(blocked, "approval vs cancel_requested_at_ms");
+    out.assert_loser_was_told_why("approval contending against cancel_requested_at_ms");
+
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&db2_dir);
+}
+
+#[test]
+fn approval_vs_cancellation_when_approval_commits_first() {
+    let d = dir("phase-a-approve-before-cancel");
+    let db = db_in(&d);
+    proposed_waiting_task(&db, "t", "p-win", "w1");
+
+    let start = Arc::new(Barrier::new(2));
+    let committed = Arc::new(Barrier::new(2));
+    let dg = digest("cc");
+
+    let p_a = db.clone();
+    let s_a = Arc::clone(&start);
+    let c_a = Arc::clone(&committed);
+    let dg_a = dg.clone();
+    let approver = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_a);
+        let mut repo = TaskRepository::new(&mut conn);
+        let t = tid("t");
+        let proposer_json = human_proposer_json();
+        let exp = orxnud_store::task_repo::ExpectedProposalBinding {
+            proposal_id: "p-win",
+            task_id: &t,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: &proposer_json,
+            authority_root: Some("u-1"),
+        };
+        let ap = ApprovalRow {
+            task_id: t.clone(),
+            step_no: 1,
+            attempt_no: 1,
+            digest_hex: dg_a,
+            capability: "filesystem/write-text".to_owned(),
+            target: Some("out.txt".to_owned()),
+            params: r#"{"path":"out.txt","contents":"x"}"#.to_owned(),
+            issued_at_ms: NOW + 10,
+            expires_at_ms: NOW + 60_000,
+            consumed_at_ms: None,
+            proposal_id: Some("p-win".to_owned()),
+        };
+        s_a.wait();
+        let out = repo.approve_proposal(&exp, &ap, NOW + 10);
+        c_a.wait();
+        out
+    });
+
+    let p_c = db.clone();
+    let s_c = Arc::clone(&start);
+    let c_c = Arc::clone(&committed);
+    let canceller = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_c);
+        let mut repo = TaskRepository::new(&mut conn);
+        s_c.wait();
+        c_c.wait();
+        repo.request_cancel(&tid("t"), NOW + 20)
+    });
+
+    let orxnud_store::task_repo::ProposalApprovalOutcome::Recorded {
+        proposal: approved_prop,
+    } = approver.join().expect("approver").expect("approve")
+    else {
+        panic!("expected Recorded approval outcome");
+    };
+    canceller.join().expect("canceller").expect("cancel");
+
+    let mut check_conn = open_peer(&db);
+    let mut repo = TaskRepository::new(&mut check_conn);
+    let task_t = tid("t");
+    let expected_exec = orxnud_store::task_repo::ExpectedExecutionApproval {
+        proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+            proposal_id: "p-win",
+            task_id: &task_t,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: &approved_prop.proposer_json,
+            authority_root: approved_prop.authority_root.as_deref(),
+        },
+        approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+            task_id: &task_t,
+            step_no: 1,
+            attempt_no: 1,
+            proposal_id: "p-win",
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            digest_hex: &dg,
+            issued_at_ms: NOW + 10,
+            expires_at_ms: NOW + 60_000,
+        },
+    };
+    let exec_err = repo
+        .begin_execution_spending_approval(&expected_exec, "w1", NOW + 30, LEASE_MS)
+        .expect_err("cancelled task must not execute after approval");
+    assert!(
+        matches!(exec_err, TaskRepoError::TaskCancelled { .. }),
+        "expected TaskCancelled after cancellation, got {exec_err:?}"
+    );
+    let ap = repo
+        .approval_for_attempt(&task_t, 1, 1)
+        .expect("read")
+        .expect("present");
+    assert!(ap.consumed_at_ms.is_none());
+    let eff_err = repo
+        .reserve_effect(
+            "eff-after-cancel",
+            &task_t,
+            "w1",
+            1,
+            1,
+            1,
+            "filesystem/write-text",
+            false,
+            NOW + 30,
+        )
+        .expect_err("no effect reservation permitted without execution lease");
+    assert!(matches!(eff_err, TaskRepoError::ClaimFenced { .. }));
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn execution_vs_cancellation_when_cancellation_commits_first() {
+    let d = dir("phase-a-cancel-before-exec");
+    let db = db_in(&d);
+    let dg = digest("dd");
+    production_approved_task(&db, "t", "proposal-under-test", &dg, "w", NOW + 60_000);
+
+    let start = Arc::new(Barrier::new(2));
+    let committed = Arc::new(Barrier::new(2));
+
+    let p_c = db.clone();
+    let s_c = Arc::clone(&start);
+    let c_c = Arc::clone(&committed);
+    let canceller = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_c);
+        let mut repo = TaskRepository::new(&mut conn);
+        s_c.wait();
+        let out = repo.request_cancel(&tid("t"), NOW + 10);
+        c_c.wait();
+        out
+    });
+
+    let p_e = db.clone();
+    let s_e = Arc::clone(&start);
+    let c_e = Arc::clone(&committed);
+    let dg_e = dg.clone();
+    let executor = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_e);
+        let mut repo = TaskRepository::new(&mut conn);
+        let t = tid("t");
+        let expected = expected_for(&t, &dg_e);
+        s_e.wait();
+        c_e.wait();
+        repo.begin_execution_spending_approval(&expected, "w", NOW + 20, LEASE_MS)
+    });
+
+    canceller.join().expect("canceller").expect("cancel");
+    let exec_err = executor
+        .join()
+        .expect("executor")
+        .expect_err("execution after cancellation must refuse");
+    assert!(matches!(
+        exec_err,
+        TaskRepoError::TaskCancelled { .. } | TaskRepoError::ProposalNotInState { .. }
+    ));
+
+    let mut check_conn = open_peer(&db);
+    let mut repo = TaskRepository::new(&mut check_conn);
+    let row = repo.get(&tid("t")).expect("get").expect("present");
+    assert_eq!(row.state, TaskState::Cancelled);
+    assert!(row.lease_holder.is_none());
+    let ap = repo
+        .approval_for_attempt(&tid("t"), 1, 1)
+        .expect("read")
+        .expect("present");
+    assert!(ap.consumed_at_ms.is_none());
+    assert!(matches!(
+        repo.reserve_effect(
+            "eff-never",
+            &tid("t"),
+            "w",
+            row.claim_generation,
+            1,
+            1,
+            "filesystem/write-text",
+            false,
+            NOW + 25,
+        ),
+        Err(TaskRepoError::ClaimFenced { .. })
+    ));
+    assert!(repo.effects_for(&tid("t")).expect("effects").is_empty());
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn execution_vs_cancellation_when_execution_commits_first() {
+    // Subcase A: Execution spends approval & acquires lease first (prior to reserving an
+    // effect), then cancellation succeeds cleanly and fences subsequent `reserve_effect`.
+    let d1 = dir("phase-a-exec-win-before-effect");
+    let db1 = db_in(&d1);
+    let dg1 = digest("ee");
+    production_approved_task(&db1, "t1", "proposal-under-test", &dg1, "w", NOW + 60_000);
+
+    let start_1 = Arc::new(Barrier::new(2));
+    let committed_1 = Arc::new(Barrier::new(2));
+    let cancel_done_1 = Arc::new(Barrier::new(2));
+
+    let p_e1 = db1.clone();
+    let s_e1 = Arc::clone(&start_1);
+    let c_e1 = Arc::clone(&committed_1);
+    let cd_e1 = Arc::clone(&cancel_done_1);
+    let dg_e1 = dg1.clone();
+    let worker_1 = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_e1);
+        let mut repo = TaskRepository::new(&mut conn);
+        let t = tid("t1");
+        let expected = expected_for(&t, &dg_e1);
+        s_e1.wait();
+        let claim = repo
+            .begin_execution_spending_approval(&expected, "w", NOW + 10, LEASE_MS)
+            .expect("execution wins");
+        c_e1.wait();
+        cd_e1.wait();
+        let fenced_reserve = repo.reserve_effect(
+            "eff-after-cancel",
+            &t,
+            "w",
+            claim.claim_generation,
+            1,
+            1,
+            "filesystem/write-text",
+            false,
+            NOW + 25,
+        );
+        (claim.claim_generation, fenced_reserve)
+    });
+
+    let p_c1 = db1.clone();
+    let s_c1 = Arc::clone(&start_1);
+    let c_c1 = Arc::clone(&committed_1);
+    let cd_c1 = Arc::clone(&cancel_done_1);
+    let canceller_1 = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_c1);
+        let mut repo = TaskRepository::new(&mut conn);
+        s_c1.wait();
+        c_c1.wait();
+        let res = repo.request_cancel(&tid("t1"), NOW + 20);
+        cd_c1.wait();
+        res
+    });
+
+    canceller_1.join().expect("canceller_1").expect("cancel");
+    let (_, fenced_reserve) = worker_1.join().expect("worker_1");
+    assert!(matches!(
+        fenced_reserve,
+        Err(TaskRepoError::ClaimFenced { .. })
+    ));
+
+    // Subcase B: Execution wins AND reserves a non-idempotent `pending` effect before
+    // cancellation arrives; cancellation refuses with `EffectOutcomeUnresolved`, and recovery
+    // converges to `NeedsVerification` retaining uncertainty evidence.
+    let d2 = dir("phase-a-exec-win-with-effect");
+    let db2 = db_in(&d2);
+    let dg2 = digest("ef");
+    production_approved_task(&db2, "t2", "proposal-under-test", &dg2, "w", NOW + 60_000);
+
+    let start_2 = Arc::new(Barrier::new(2));
+    let reserved_2 = Arc::new(Barrier::new(2));
+
+    let p_e2 = db2.clone();
+    let s_e2 = Arc::clone(&start_2);
+    let r_e2 = Arc::clone(&reserved_2);
+    let dg_e2 = dg2.clone();
+    let worker_2 = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_e2);
+        let mut repo = TaskRepository::new(&mut conn);
+        let t = tid("t2");
+        let expected = expected_for(&t, &dg_e2);
+        s_e2.wait();
+        let claim = repo
+            .begin_execution_spending_approval(&expected, "w", NOW + 10, LEASE_MS)
+            .expect("execution wins");
+        let reserved = repo
+            .reserve_effect(
+                "eff-in-flight",
+                &t,
+                "w",
+                claim.claim_generation,
+                1,
+                1,
+                "filesystem/write-text",
+                false,
+                NOW + 11,
+            )
+            .expect("reserve effect");
+        assert!(reserved.is_some());
+        r_e2.wait();
+        claim
+    });
+
+    let p_c2 = db2.clone();
+    let s_c2 = Arc::clone(&start_2);
+    let r_c2 = Arc::clone(&reserved_2);
+    let canceller_2 = std::thread::spawn(move || {
+        let mut conn = open_peer(&p_c2);
+        let mut repo = TaskRepository::new(&mut conn);
+        s_c2.wait();
+        r_c2.wait();
+        repo.request_cancel(&tid("t2"), NOW + 20)
+    });
+
+    let _ = worker_2.join().expect("worker_2");
+    let cancel_err = canceller_2
+        .join()
+        .expect("canceller_2")
+        .expect_err("pending non-idempotent effect blocks cancellation");
+    assert!(matches!(
+        cancel_err,
+        TaskRepoError::EffectOutcomeUnresolved { .. }
+    ));
+
+    let mut check_conn = open_peer(&db2);
+    let mut repo = TaskRepository::new(&mut check_conn);
+    let row = repo.get(&tid("t2")).expect("get").expect("present");
+    assert_eq!(row.state, TaskState::Running);
+    let ap = repo
+        .approval_for_attempt(&tid("t2"), 1, 1)
+        .expect("read")
+        .expect("present");
+    assert_eq!(ap.consumed_at_ms, Some(NOW + 10));
+    let eff = repo
+        .effect("eff-in-flight")
+        .expect("read effect")
+        .expect("effect present");
+    assert_eq!(eff.status, "pending");
+
+    let _ = repo.recover(NOW + 30).expect("recover");
+    let recovered = repo.get(&tid("t2")).expect("get").expect("present");
+    assert_eq!(recovered.state, TaskState::NeedsVerification);
+    assert!(recovered.last_error.is_some());
+    assert_eq!(
+        repo.effect("eff-in-flight")
+            .expect("read effect")
+            .expect("still present")
+            .status,
+        "pending"
+    );
+
+    let _ = std::fs::remove_dir_all(&d1);
+    let _ = std::fs::remove_dir_all(&d2);
 }

@@ -89,10 +89,10 @@
 ### OD-007 — Alias D6 — TUI cancellation contract
 
 - **Final owner selection.** **Two-step confirmation with truthful status reporting.**
-- **Required distinctions.** Cancellation request submitted; cancellation confirmed by the server; execution actually stopped. Never claim execution stopped without evidence.
+- **Required distinctions.** Cancellation request submitted; cancellation confirmed by the server; execution actually stopped. Never claim execution stopped without evidence. Phase C (V-119) refines the server-confirmed half into four distinguishable outcomes: cancellation completed, durable request recorded but completion pending, outcome unknown, and refused. A request is never presented as a completion.
 - **Owner rationale.** Truthful reporting of uncertain execution state.
 - **Related packages.** REM-005.
-- **Technical specification status.** SPECIFICATION PENDING historically; the exact UI flow is now implemented in P2 (V-113). The first key records a submitted request without sending an RPC; the second explicit key sends `task/cancel`; a lost response stays unknown; "execution stopped" is never claimed without process evidence, which this route does not provide.
+- **Technical specification status.** SPECIFICATION PENDING historically; the exact UI flow is now implemented in P2 (V-113), extended in Phase C (V-119) and corrected in Phase C.1 (V-119). The first key records a submitted request without sending an RPC; the second explicit key sends `task/cancel`; a lost response stays unknown; a committed request without a confirmed terminal state stays visible as "requested, not finished"; "execution stopped" is never claimed without process evidence, which this route does not provide. Phase C.1 adds a real inspection action (`Alt+i` in the shipped conversation handler, with a Ctrl+Shift fallback) that reconciles cancellation state only from a fresh `task/list` snapshot for the session's task; no displayed instruction lacks a handler, and plain letters still compose text. Pre-transaction refusals remain structured JSON-RPC errors, while `cancellation-refused` is the in-band outcome for an already-terminal non-cancelled task (see the protocol enum documentation).
 - **Evidence.** `crates/orxnu-tui/src/main.rs:106`; `crates/orxnu-tui/src/app.rs:1216-1255`.
 - **Decision date.** 2026-11-27. **Status.** SELECTED.
 
@@ -104,6 +104,7 @@
 - **Technical specification status.** SPECIFICATION PENDING (numeric values).
 - **Evidence.** `crates/orxnuctl/src/task.rs:242-256`; `crates/orxnuctl/src/main.rs:142-155`.
 - **Decision date.** 2026-11-27. **Status.** SELECTED.
+- **Disposition (2026-12-09).** **OWNER DECISION CONFIRMED — OPTION C: NUMERICAL SPECIFICATION DEFERRED BEYOND v0.5.0.** The previously selected direction (dedicated non-zero code for undetermined outcomes) remains selected and is not reversed; only its numerical specification is deferred. The currently documented CLI 0/1 contract (`crates/orxnuctl/src/main.rs`: 0 success, non-zero failure, no workflow-outcome distinctions encoded) remains in force for v0.5.0, and no CLI exit-code implementation change is authorized by this decision. A later scoped specification must assess compatibility, script behavior, and which outcomes require distinct numerical representations. This resolves the v0.5.0 scope question only; no numerical values are decided.
 
 ### OD-009 — Alias D8 — Policy budget durability
 
@@ -235,6 +236,65 @@
 - **Consequences.** Cargo package metadata declares `Apache-2.0` through workspace inheritance. Existing third-party copyright and NOTICE obligations remain applicable; no third-party notice is removed or re-licensed. No CLA, DCO or contributor agreement is created by this decision. No fabricated copyright holder or date is inserted into the canonical license text.
 - **Related records.** `LICENSE`, `THIRD-PARTY-LICENSES`, `Cargo.toml`, `scripts/build-release-archive.sh`, `scripts/generate-third-party-licenses.sh`, `docs/README.md`.
 - **Decision date.** 2026-12-02. **Status.** SELECTED; no earlier license decision in this register is rewritten.
+
+
+### OD-027 — Phase C.2 residual R-01 — explicit `no_replay` guard in `decide()`
+
+- **Question.** Must `decide()` gain an explicit `no_replay` early-return before v0.5.0, or is its current protection (phase invariant: every identical-tuple setter also sets `Phase::Failed`, and `AwaitingReview` is reachable only after a wholesale clear) accepted for the Linux MVP?
+- **Evidence.** Independent C.2 audit setter inventory (2026-12-09): `submit` gates on `no_replay` (`crates/orxnuctl/src/workflow.rs:1197`), `execute` on phase+`no_replay` (`:1581`), `decide` on phase only (`:1394`). No reachable identical-tuple foreign setter exists in the latched state today; `inspect_task`'s own setters are ownership-neutral.
+- **Security or release impact.** None reachable today. The risk is future fragility: a later phase-preserving setter could reopen AUD-01.
+- **Available options.** (A) Accept as a documented P3 limitation for v0.5.0 and add the guard post-release. (B) Add the one-line guard before v0.5.0 (runtime-adjacent workflow change, outside Phase D authority). (C) Leave undecided.
+- **Agent recommendation (not an owner decision).** Option A for v0.5.0, with the guard taken in the next workflow-touching change.
+- **Owner status.** **RESOLVED — OPTION A CONFIRMED (2026-12-09).**
+- **Disposition.** **OWNER DECISION CONFIRMED — OPTION A: P3 LIMITATION ACCEPTED FOR v0.5.0.** The current phase-invariant protection against the reported `decide()` replay bypass is accepted for v0.5.0; the explicit `no_replay` guard is deferred to a future workflow hardening change. The Phase D.5 investigation found no reachable bypass through the traced current state transitions. Future changes to recovery setters and phase transitions must preserve the invariant or introduce the explicit guard. This acceptance authorizes no runtime change and must not be read as proof that future workflow changes cannot introduce a bypass.
+
+### OD-028 — Phase C.2 residual R-02 — genuine Tx1 COMMIT-error execution evidence
+
+- **Question.** Is the current evidence (pinned rusqlite 0.41.1 source semantics, read-back defense, classifier unit tests) sufficient for v0.5.0, or is a fault-injection seam for genuine COMMIT failures required first?
+- **Evidence.** `docs/12` V-120; `crates/orxnud-store/src/task_repo.rs` classifiers `classify_tx1_commit_readback`/`classify_terminal_readback` and `commit_error_readback_classifications_are_exact`. No existing facility can fail the COMMIT statement itself; no production fault path was invented.
+- **Security or release impact.** Low: every classification arm is pinned and fail-safe (uncertainty, never false refusal/completion). Impact is evidence depth, not observed behavior.
+- **Available options.** (A) Accept as a documented verification limitation for v0.5.0. (B) Fund a fault-injection seam before release. (C) Leave undecided.
+- **Agent recommendation (not an owner decision).** Option A for v0.5.0.
+- **Owner status.** **RESOLVED — OPTION A CONFIRMED (2026-12-09).**
+- **Disposition.** **OWNER DECISION CONFIRMED — OPTION A: P3 COMMIT-INJECTION EVIDENCE LIMITATION ACCEPTED FOR v0.5.0.** Existing source-backed rusqlite transaction evidence and executed read-back classifier tests are accepted for v0.5.0; a genuine COMMIT-call failure has not been experimentally injected and the dedicated fault-injection seam is deferred. No production or persistence implementation change is authorized. The missing experiment remains an explicit verification limitation and is not equivalent to classifier-test coverage.
+
+### OD-029 — Phase C.2 residual R-03 — row-based durable cancellation proof
+
+- **Question.** Does the accepted Phase B.1 P3 limitation (crate-mintable `DurableCancelProof::verify_durable_cancellation(&TaskRow)`) remain accepted for v0.5.0 now that the new known-commit path is type-sealed?
+- **Evidence.** `crates/orxnud-daemon/src/read_dispatch_authorization.rs` (`verify_durable_cancellation` unchanged, same callers as B.1); the C.2 evidence path (`CommittedCancelRequestEvidence`) cannot be constructed outside `task_service`. Consequence of forgery on either path is wrongful revocation only, never authority grant.
+- **Security or release impact.** Low; same trust class as the accepted B.1 item.
+- **Available options.** (A) Confirm the B.1 acceptance carries to v0.5.0. (B) Require sealing the row constructor before release. (C) Leave undecided.
+- **Agent recommendation (not an owner decision).** Option A.
+- **Owner status.** **RESOLVED — OPTION A CONFIRMED (2026-12-09).**
+- **Disposition.** **OWNER DECISION CONFIRMED — OPTION A: PHASE B.1 ACCEPTANCE CARRIED FORWARD TO v0.5.0.** The previously accepted row-based durable cancellation proof constructor limitation remains accepted for v0.5.0; the constructor remains `pub(crate)`, and the evidence-sealed Phase C.2 path continues to cover the known-commit/unknown-follow-up case. Narrowing or unifying the older constructor is deferred future hardening; no visibility or behavior change is authorized. The original Phase B.1 acceptance is preserved above; this decision carries it forward explicitly.
+
+### OD-030 — Mandatory gates for the v0.5.0 Linux MVP declaration
+
+- **Question.** Which gates must be green, in an environment containing the pinned tools, before v0.5.0 may be declared release-ready: the full canonical set (G1–G11, G13–G17 with G12 at publishing), or a reduced set?
+- **Evidence.** `docs/21-release-evidence.md` §565-686 records the canonical local gate set as MVP CORE and G12 as a publishing prerequisite. Phase D.1 (2026-12-09) classified every gate from `scripts/ci-gates.sh` NAMES and the ci.yml jobs: readiness gates are G1 format, G2 dependency graph, G2d authority boundary, G3 platform boundary, G4 unsafe, G5 portable core (wasm), G6 clippy, G7 workspace members, G8 licences/supply chain, G9 tests, G10 secret hygiene, G11 vulnerabilities, G13 boundary-gate self-tests, G14 CI toolchain pinning, G15 rustdoc, G16 migration snapshot path, G17 recovery-aware opens. Publishing-only: G12 semver (meaningful only against a release tag at publishing time). Platform/hosted-specific, not local readiness gates: windows-check, windows-portability, sandbox-integration and resource-enforcement CI jobs. Current-tree evidence (Phase D run): G5/G8/G11/G12 blocked on missing tools in this environment, G9 blocked on environmental binary layout (V-121); all other readiness gates pass. Phase D run on this tree (2026-12-09, Fedora 45/host without `cargo-deny`, `cargo-audit`, `cargo-semver-checks`, a wasm32 target, or `cargo-nextest`): G1, G2, G2d, G3, G4, G6, G7, G10, G13, G14, G15, G16, G17 passed; G5, G8, G11, G12 failed on missing tools; G9 failed in its provenance pre-step on the environmental binary-layout mechanism (see V-121). No release tag exists.
+- **Security or release impact.** Direct: determines whether v0.5.0 can be declared ready at all.
+- **Available options.** (A) Require the full canonical set green in a prepared environment (tools installed) plus G12 at publishing; treat current-tree result as BLOCKED until then. (B) Declare a reduced mandatory set for v0.5.0 Early Access with the remainder as known limitations. (C) Leave undecided.
+- **Agent recommendation (not an owner decision).** Adopt the classification above formally: Linux MVP readiness requires G1–G11 and G13–G17 green in a prepared environment; G12 is required at publishing, not for the readiness declaration itself. This matches the existing docs/21 record and changes no gate behaviour.
+- **Owner status.** **RESOLVED — OPTION B CONFIRMED (2026-12-09).**
+- **Disposition.** **OWNER DECISION CONFIRMED — OPTION B: READINESS AND PUBLISHING GATES SEPARATED.** Linux MVP readiness gates are G1–G11 and G13–G17, required to pass in the prepared verification environment for a readiness declaration. G12 (semver) is a publishing prerequisite, mandatory before the publishing operation; it must not force a publishing tag merely to declare pre-publication readiness. Platform-specific checks deferred by the documented v0.5.0 scope remain deferred. This formally adopts the split already recorded in `docs/21-release-evidence.md`; separating G12 does not make any other gate pass and removes no mandatory readiness gate. Gate definitions and script behavior are unchanged.
+
+### OD-031 — Inherited CLI E2E sandbox-refusal assertion (V-122)
+
+- **Question.** Is the stale expectation (`approval-already-consumed` vs the daemon's `proposal-already-decided` after a sandbox refusal) to be corrected as a test-only change before v0.5.0, or accepted as a known-red E2E test for Early Access?
+- **Evidence.** `docs/12` V-122; reproduced identically pre- and post-C.2 (2026-12-09 copied-layout run: 44 passed, 1 failed, sole failure this test). Behavior is fail-closed under either reason word.
+- **Security or release impact.** Release hygiene: a red E2E suite in a correct layout undermines readiness claims even though no unsafe behavior was found.
+- **Available options.** (A) Correct the assertion under separate authorization (test-only). (B) Accept the known-red test for v0.5.0 with this record. (C) Revisit the Phase A reason taxonomy itself (task-state check before consumption check).
+- **Agent recommendation (not an owner decision).** Option A before any readiness declaration; the taxonomy question (C) should be answered explicitly by the owner if A is not taken.
+- **Owner status.** **OWNER DECISION CONFIRMED — OPTION A AUTHORIZED; IMPLEMENTED AND VERIFIED.** The project owner explicitly authorized the exact test-only correction specified in Phase D.2, followed by the prescribed verification (Phase D.3, 2026-12-09). Authorized scope: `crates/orxnuctl/tests/cli_e2e.rs` only — step 3 of `a_sandbox_refusal_leaves_the_task_cancellable` now asserts error code `-32041`, reason `proposal-already-decided`, and a not-waiting-for-user detail, replacing the stale `approval-already-consumed` expectation for this running-task path. Results: corrected individual test passed; complete copied-layout CLI E2E suite 45 passed, 0 failed; CLI library 147 passed; daemon taxonomy test passed; formatting and Clippy clean. Limitation: native-layout execution remains NOT VERIFIED (daemon-spawn ENOENT under cargo's build-out layout); the copied-layout workaround does not claim native execution. Runtime behaviour and refusal taxonomy were unchanged; no runtime authorization was granted or implied by this decision.
+
+### OD-032 — Deferred `orxnu` → `ornux` migration and Review Item 4
+
+- **Question.** What is the recorded scope and timing of the deferred `orxnu` → `ornux` naming migration and of Review Item 4, and do either affect v0.5.0?
+- **Evidence.** Repository search 2026-12-09: no occurrence of `ornux` and no occurrence of `Review Item` exists in `docs/` or `crates/`; no decision record for either item was found. Crate and binary names remain `orxnu-*` / `orxnu-tui` in the current tree.
+- **Security or release impact.** Naming only if purely lexical; unknown until the items are defined. Recorded here so the deferral is visible rather than implicit.
+- **Available options.** (A) Explicitly defer both past v0.5.0 and record the deferral. (B) Define and schedule them before v0.5.0. (C) Close them as not planned.
+- **Agent recommendation (not an owner decision).** Option A: record an explicit deferral; do not rename in the v0.5.0 tree.
+- **Owner status.** **OWNER DECISION CONFIRMED — DEFERRED BEYOND v0.5.0.** The deferral is the previously established project scope, confirmed for this record in Phase D.1 (2026-12-09). Repository evidence is consistent with it: no rename work has begun (crate/binary names remain `orxnu-*`/`orxnu-tui`; the only occurrences of `ornux`/`Review Item` in the tree are this entry and its Phase D predecessor), and neither item appears in the v0.5.0 MVP scope table in `docs/21-release-evidence.md`, so neither blocks the Linux MVP. Implementation follow-up when the deferral lifts: scope the rename (crates, binaries, socket paths, state roots) and define Review Item 4 before scheduling either.
 
 ## Cross-references that are not separate decisions
 

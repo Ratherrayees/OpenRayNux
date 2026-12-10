@@ -211,6 +211,8 @@ impl From<&TaskRepoError> for TaskCause {
             TaskRepoError::InvalidComposition(_) | TaskRepoError::InvalidDigest { .. } => {
                 Self::InvalidInput
             }
+            TaskRepoError::TaskCancelled { .. } => Self::Conflict,
+            TaskRepoError::ApprovalBindingMismatch { .. } => Self::Forbidden,
             TaskRepoError::UnknownState { .. } | TaskRepoError::Corrupt(_) => Self::Corrupt,
             // Busy and locked are another writer winning, which is a race outcome.
             TaskRepoError::Sqlite(inner)
@@ -247,6 +249,9 @@ pub struct EngineError {
     /// was an `InvalidInput`. `kind` still answers "how did the engine fail", which is what
     /// retry and budget logic wants; `cause` answers "what does the caller do about it".
     pub cause: TaskCause,
+    /// Stable machine-readable wire reason when supplied directly by the store's atomic
+    /// approval/execution binding checks (`ApprovalBindingMismatch`).
+    pub refusal_reason: Option<&'static str>,
 }
 
 impl EngineError {
@@ -261,7 +266,14 @@ impl EngineError {
             // Defaulted from the kind, which is the honest answer when the engine raised the
             // error itself and no repository refusal is behind it.
             cause: TaskCause::from_kind(kind),
+            refusal_reason: None,
         }
+    }
+
+    /// Returns the typed store refusal reason if one was attached (without message parsing).
+    #[must_use]
+    pub const fn refusal_reason(&self) -> Option<&'static str> {
+        self.refusal_reason
     }
 
     /// Attaches a task id.
@@ -377,6 +389,8 @@ impl From<TaskRepoError> for EngineError {
             // when the check happened in this crate, so callers see an unchanged
             // wire-level reason for the same retryable condition.
             | TaskRepoError::ConcurrencyLimitReached { .. } => EngineErrorKind::ConcurrencyConflict,
+            TaskRepoError::TaskCancelled { .. } => EngineErrorKind::Cancelled,
+            TaskRepoError::ApprovalBindingMismatch { .. } => EngineErrorKind::PolicyRefused,
             TaskRepoError::UnknownState { .. } | TaskRepoError::Corrupt(_) => {
                 EngineErrorKind::Invariant
             }
@@ -394,8 +408,13 @@ impl From<TaskRepoError> for EngineError {
         };
         // The kind is the engine's altitude; the cause is the caller's. Overriding the
         // defaulted one here is the whole point of carrying both.
+        let refusal_reason = match &e {
+            TaskRepoError::ApprovalBindingMismatch { reason, .. } => Some(*reason),
+            _ => None,
+        };
         let mut out = Self::new(kind, e.to_string());
         out.cause = cause;
+        out.refusal_reason = refusal_reason;
         out
     }
 }

@@ -69,13 +69,42 @@ fn dir(tag: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let d = std::env::temp_dir().join(format!(
+    let base = std::env::temp_dir().join(format!(
         "orxnud-exp-{}-{tag}-{nonce}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn rt() -> tokio::runtime::Runtime {
@@ -470,12 +499,20 @@ fn a_live_approval_is_not_replaceable_and_a_used_one_certainly_is_not() {
         let done = execute(&s.endpoint, &pid, "w1");
         assert_eq!(done["result"]["verified"], true, "{done}");
 
-        // Used: refused, distinctly, so a client can tell this from the live case.
+        // Used: refused by the task-state pre-check — the task is completed,
+        // not waiting-for-user, so the consumed-approval check is never
+        // reached (precedence pinned by daemon taxonomy test 6a, which covers
+        // the waiting-task consumed case separately).
         let after_use = approve(&s.endpoint, &pid, 60_000);
+        assert_eq!(after_use["error"]["code"], -32041, "{after_use}");
         assert_eq!(
-            after_use["error"]["data"]["reason"], "approval-already-consumed",
-            "{after_use}"
+            after_use["error"]["data"]["reason"], "proposal-already-decided",
+            "the completed task cannot be re-approved: {after_use}"
         );
+        let detail = after_use["error"]["data"]["detail"]
+            .as_str()
+            .expect("detail");
+        assert!(detail.contains("not waiting-for-user"), "{after_use}");
         assert_eq!(state_of(&s.endpoint, "s1"), "completed");
 
         s.stop().await;

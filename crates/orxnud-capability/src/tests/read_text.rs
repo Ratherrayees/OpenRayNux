@@ -111,10 +111,26 @@ fn invocation(path: &str) -> CapabilityInvocation {
 }
 
 fn workspace(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("orxnud-fsread-plan-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    dir
+    let base =
+        std::env::temp_dir().join(format!("orxnud-fsread-plan-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let dir = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        if dir.symlink_metadata().is_ok() {
+            continue;
+        }
+        match orxnud_platform_fs::create_private_dir(&dir) {
+            Ok(_) => {
+                return dir;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 /// The plan for `path`, or `None` when the bundle declares none.

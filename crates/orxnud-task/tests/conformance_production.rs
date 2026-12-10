@@ -40,7 +40,7 @@ const SEED: u64 = 0x0F0E_D100;
 
 #[test]
 fn all_twelve_properties_hold_for_the_production_engine() {
-    let report = run_suite(production(), SEED);
+    let report = run_suite(production(), SEED, &orxnud_platform_fs::OsIdentity);
     println!("{}", report.render());
 
     let violations = report.violations();
@@ -58,7 +58,7 @@ fn all_twelve_properties_hold_for_the_production_engine() {
 #[test]
 fn the_production_report_names_all_twelve_properties() {
     // A property silently dropped from the report is as bad as one that failed.
-    let report = run_suite(production(), SEED);
+    let report = run_suite(production(), SEED, &orxnud_platform_fs::OsIdentity);
     let ids: Vec<&str> = report.results.iter().map(|r| r.id).collect();
     let expected = [
         "TP-1", "TP-2", "TP-3", "TP-4", "TP-5", "TP-6", "TP-7", "TP-8", "TP-9", "TP-10", "TP-11",
@@ -73,8 +73,8 @@ fn the_production_report_names_all_twelve_properties() {
 fn the_production_suite_is_reproducible() {
     // The same seed must produce the same verdicts. A conformance report that
     // varies run to run is not evidence of anything.
-    let a = run_suite(production(), SEED);
-    let b = run_suite(production(), SEED);
+    let a = run_suite(production(), SEED, &orxnud_platform_fs::OsIdentity);
+    let b = run_suite(production(), SEED, &orxnud_platform_fs::OsIdentity);
     assert_eq!(a, b);
 }
 
@@ -82,7 +82,7 @@ fn the_production_suite_is_reproducible() {
 fn a_broken_production_store_violates_rather_than_silently_passing() {
     // The suite must have teeth against *this* engine. If a store that rejects
     // every write still produced a clean report, the report would be meaningless.
-    let report = run_suite(production_broken(), SEED);
+    let report = run_suite(production_broken(), SEED, &orxnud_platform_fs::OsIdentity);
     assert!(
         !report.violations().is_empty(),
         "an engine whose store rejects everything must not produce a clean report"
@@ -115,10 +115,38 @@ fn production_engine() -> orxnud_task::DurableEngine {
 /// each other but a *test binary* runs several suites, and sharing one directory
 /// would let one suite's rows be visible to another's.
 pub fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("orxnud-conf-prod-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+    let base = std::env::temp_dir().join(format!("orxnud-conf-prod-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let dir = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&dir)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {dir:?}");
+                }
+                return dir;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {dir:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 /// The database file inside a scratch directory.

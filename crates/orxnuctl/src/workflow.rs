@@ -122,6 +122,29 @@ pub enum CancelStage {
     AwaitingConfirmation,
 }
 
+/// Phase C.1 F-11: the one authoritative cancellation lifecycle state for a
+/// session. Exactly one variant holds at a time, so pending/in-doubt/refused
+/// can never be displayed as simultaneous truths. A previously *known*
+/// committed request (`Requested`) is preserved across transport failures of
+/// a later attempt: the retry's outcome is unchecked, but the earlier durable
+/// request remains established fact. Transitions to `Idle` happen only on
+/// fresh authoritative evidence (a validated reply or a `task/list`
+/// inspection) — never on timers, renders, or reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CancelState {
+    /// No cancellation outcome is latched.
+    #[default]
+    Idle,
+    /// A cancellation request is durably recorded; terminal cancellation is
+    /// not confirmed.
+    Requested,
+    /// A cancellation attempt's outcome could not be established.
+    InDoubt,
+    /// The daemon reported the task in a non-cancelled terminal state (or
+    /// otherwise definitively non-cancellable for this session).
+    Refused,
+}
+
 /// Specific reason a finished `Phase::Done` session ended.
 ///
 /// `Phase` continues to represent workflow interaction state; `DoneOutcome` records
@@ -256,8 +279,17 @@ pub struct Session {
     no_replay: bool,
     execution_uncertain: bool,
     approval_submission_uncertain: bool,
-    cancel_in_doubt: bool,
-    cancel_non_cancellable: bool,
+    /// The single authoritative cancellation lifecycle state (F-11).
+    cancel_state: CancelState,
+    /// Phase C.2 AUD-01: explicit ownership of the recovery restriction
+    /// cancellation itself introduced, as the `(disposition, cause)` tuple it
+    /// set. `Some` only when a cancellation attempt latched recovery state
+    /// into an otherwise latch-free session. Inspection may clear the latch
+    /// only while this still matches the current recovery state (and no
+    /// execution/approval uncertainty has been recorded since) — ownership is
+    /// never inferred from matching flag shapes, which foreign refusals can
+    /// reproduce exactly.
+    cancel_recovery_owned: Option<(RecoveryDisposition, RecoveryCause)>,
     /// The typed reason `no_replay` is set, for callers that must not treat every blocked
     /// state as the same fact. `None` means no failure was recorded.
     recovery: Option<RecoveryDisposition>,
@@ -300,8 +332,8 @@ impl Session {
             no_replay: false,
             execution_uncertain: false,
             approval_submission_uncertain: false,
-            cancel_in_doubt: false,
-            cancel_non_cancellable: false,
+            cancel_state: CancelState::Idle,
+            cancel_recovery_owned: None,
             recovery: None,
             recovery_cause: None,
             outstanding: Vec::new(),
@@ -397,16 +429,46 @@ impl Session {
         self.approval_submission_uncertain
     }
 
+    /// The session's single authoritative cancellation lifecycle state.
+    #[must_use]
+    pub const fn cancel_state(&self) -> CancelState {
+        self.cancel_state
+    }
+
     /// Whether the outcome of a `task/cancel` RPC itself is unknown.
     #[must_use]
     pub fn cancel_in_doubt(&self) -> bool {
-        self.cancel_in_doubt
+        self.cancel_state == CancelState::InDoubt
     }
 
     /// Whether the daemon explicitly reported that the task could not be cancelled.
     #[must_use]
     pub const fn cancel_non_cancellable(&self) -> bool {
-        self.cancel_non_cancellable
+        matches!(self.cancel_state, CancelState::Refused)
+    }
+
+    /// Whether a cancellation request is durably committed but terminal
+    /// cancellation has not been confirmed. This remains visible until fresh
+    /// inspection reconciles it or the person deliberately retries; it is
+    /// never a completion.
+    #[must_use]
+    pub const fn cancel_requested_pending(&self) -> bool {
+        matches!(self.cancel_state, CancelState::Requested)
+    }
+
+    /// Phase C.2 AUD-01: whether the recovery restriction currently latched
+    /// is the one cancellation itself introduced. True only while the owned
+    /// `(disposition, cause)` tuple is still the session's recovery state and
+    /// no execution/approval uncertainty has been recorded since. This is
+    /// recorded provenance, not inference from flag shapes.
+    fn cancel_owns_recovery(&self) -> bool {
+        matches!(
+            self.cancel_recovery_owned,
+            Some((disposition, cause))
+                if self.recovery == Some(disposition)
+                    && self.recovery_cause == Some(cause)
+        ) && !self.execution_uncertain
+            && !self.approval_submission_uncertain
     }
 
     /// Structured open-task records retained from earlier replaceable turns.
@@ -537,8 +599,8 @@ impl Session {
         self.no_replay = false;
         self.execution_uncertain = false;
         self.approval_submission_uncertain = false;
-        self.cancel_in_doubt = false;
-        self.cancel_non_cancellable = false;
+        self.cancel_state = CancelState::Idle;
+        self.cancel_recovery_owned = None;
         self.bump_revision();
     }
 
@@ -813,6 +875,11 @@ impl Session {
                     | "approval-expired"
                     | "approval-already-consumed"
                     | "approval-not-found"
+                    | "approval-proposal-mismatch"
+                    | "approval-step-mismatch"
+                    | "approval-action-mismatch"
+                    | "approval-digest-mismatch"
+                    | "step-already-completed"
                     | "proposal-not-found"
                     | "proposal-already-decided",
                 ) => (
@@ -1608,10 +1675,18 @@ pub fn execute<R: PreviewRequests>(client: &R, session: &mut Session) {
             session.generation = None;
             session.recovery = None;
             session.recovery_cause = None;
+            session.cancel_recovery_owned = None;
             session.execution_uncertain = false;
             session.approval_submission_uncertain = false;
-            session.cancel_in_doubt = false;
-            session.cancel_non_cancellable = false;
+            // A verified execution settles doubt about *this* session's task
+            // progression; a known committed cancel request (unreachable here
+            // under no_replay, kept for coherence) is not erased by it.
+            if matches!(
+                session.cancel_state,
+                CancelState::InDoubt | CancelState::Refused
+            ) {
+                session.cancel_state = CancelState::Idle;
+            }
             session.no_replay = false;
             session.set_done(outcome);
         }
@@ -1625,6 +1700,133 @@ pub fn execute<R: PreviewRequests>(client: &R, session: &mut Session) {
         Err(failure) => {
             session.refuse_failure("Execution", Operation::Execute, &failure);
         }
+    }
+}
+
+/// The daemon's answer to `task/cancel`, reduced to the four truthful outcomes.
+///
+/// Kept private to this module so a client cannot invent a fifth state. A typed
+/// outcome that contradicts its own snapshot is treated as unknown, never as a
+/// success: the snapshot stays authoritative.
+enum ParsedCancellation {
+    /// Persisted state is `cancelled`.
+    Completed,
+    /// Durable request committed; terminal state not reached.
+    Requested { id: String, state: String },
+    /// Refused before a durable request was recorded by this call.
+    Refused {
+        state: Option<String>,
+        detail: Option<String>,
+    },
+    /// The result cannot be established from the reply.
+    Unknown,
+    /// The reply names a different task than this session's. It proves
+    /// nothing about this session's task and must not mutate its state.
+    WrongTask,
+}
+
+/// Terminal states other than `cancelled` (mirrors the daemon's vocabulary;
+/// used only to classify legacy/refused snapshots).
+const TERMINAL_OTHER_STATES: [&str; 5] = [
+    "paused",
+    "completed",
+    "failed",
+    "dead-lettered",
+    "needs-verification",
+];
+
+fn classify_cancel_reply(reply: &Value, expected: &str) -> ParsedCancellation {
+    let task_obj = reply.get("task").and_then(Value::as_object);
+    let returned = task_obj.and_then(|t| t.get("id")).and_then(Value::as_str);
+    let state = task_obj
+        .and_then(|t| t.get("state"))
+        .and_then(Value::as_str)
+        .filter(|s| KNOWN_TASK_STATES.contains(s));
+    let cancelled = reply.get("cancelled").and_then(Value::as_bool);
+    let detail = reply
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // Durable-fence evidence: the snapshot timestamp, or the daemon-derived
+    // top-level boolean on typed replies.
+    let fenced = task_obj
+        .is_some_and(|t| !t.get("cancel_requested_at_ms").is_none_or(Value::is_null))
+        || reply.get("cancel_requested").and_then(Value::as_bool) == Some(true);
+    // Identity guard (F-10): any identity the reply carries must match this
+    // session's task before it may mutate session state.
+    let reply_task_id = reply.get("task_id").and_then(Value::as_str);
+    if (returned.is_some_and(|id| id != expected))
+        || (reply_task_id.is_some_and(|id| id != expected))
+    {
+        return ParsedCancellation::WrongTask;
+    }
+
+    let Some(outcome_field) = reply.get("cancellation_outcome") else {
+        // Legacy daemon (field genuinely absent): classify from the snapshot
+        // fields it does send — state, the `cancelled` boolean's consistency,
+        // and the durable fence — never from the bare boolean alone (F-06).
+        return match (returned, state, cancelled) {
+            (Some(id), Some("cancelled"), Some(true)) if id == expected => {
+                ParsedCancellation::Completed
+            }
+            (Some(id), Some(state), Some(false)) if id == expected && fenced => {
+                if TERMINAL_OTHER_STATES.contains(&state) {
+                    ParsedCancellation::Refused {
+                        state: Some(state.to_owned()),
+                        detail,
+                    }
+                } else {
+                    ParsedCancellation::Requested {
+                        id: id.to_owned(),
+                        state: state.to_owned(),
+                    }
+                }
+            }
+            (Some(id), Some(state), Some(false)) if id == expected => {
+                if TERMINAL_OTHER_STATES.contains(&state) {
+                    ParsedCancellation::Refused {
+                        state: Some(state.to_owned()),
+                        detail,
+                    }
+                } else {
+                    ParsedCancellation::Unknown
+                }
+            }
+            _ => ParsedCancellation::Unknown,
+        };
+    };
+    // Present but unrecognized/future outcome words are Unknown, never a
+    // silent legacy downgrade (F-10).
+    let Ok(outcome) = serde_json::from_value::<crate::CancellationOutcome>(outcome_field.clone())
+    else {
+        return ParsedCancellation::Unknown;
+    };
+    match outcome {
+        crate::CancellationOutcome::Unknown => ParsedCancellation::Unknown,
+        crate::CancellationOutcome::Refused => match (returned, state) {
+            (Some(id), state) if id == expected => ParsedCancellation::Refused {
+                state: state.map(str::to_owned),
+                detail,
+            },
+            _ => ParsedCancellation::Unknown,
+        },
+        crate::CancellationOutcome::Requested => match (returned, state, cancelled) {
+            (Some(id), Some(state), Some(false))
+                if id == expected && state != "cancelled" && fenced =>
+            {
+                ParsedCancellation::Requested {
+                    id: id.to_owned(),
+                    state: state.to_owned(),
+                }
+            }
+            _ => ParsedCancellation::Unknown,
+        },
+        crate::CancellationOutcome::Completed => match (returned, state, cancelled) {
+            (Some(id), Some("cancelled"), Some(true)) if id == expected => {
+                ParsedCancellation::Completed
+            }
+            _ => ParsedCancellation::Unknown,
+        },
     }
 }
 
@@ -1642,6 +1844,22 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
         );
         return;
     };
+    // Phase C.1 F-11: doubt/refused gates fire on the *first* press too —
+    // arming a confirmation the session will refuse to send is misleading.
+    if session.cancel_state == CancelState::InDoubt {
+        session.push(
+            EventKind::Cancellation,
+            "Cancellation outcome is already unconfirmed; refusing to send another cancel request. Inspect the task with Alt+i.",
+        );
+        return;
+    }
+    if session.cancel_state == CancelState::Refused {
+        session.push(
+            EventKind::Cancellation,
+            "The daemon already reported this task in a non-cancelled state; inspect it with Alt+i before acting.",
+        );
+        return;
+    }
     if !confirmed {
         session.cancel_stage = CancelStage::AwaitingConfirmation;
         session.push(
@@ -1651,40 +1869,14 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
         return;
     }
     session.cancel_stage = CancelStage::None;
-    if session.cancel_in_doubt {
-        session.push(
-            EventKind::Cancellation,
-            "Cancellation outcome is already unconfirmed; refusing to send another cancel request. Inspect the task via `orxnuctl task list`.",
-        );
-        return;
-    }
-    if session.cancel_non_cancellable {
-        session.push(
-            EventKind::Cancellation,
-            "The daemon already reported this task in a non-cancelled state; inspect it via `orxnuctl task list` before acting.",
-        );
-        return;
-    }
 
     let prior_no_replay = session.no_replay;
+    let latch_preexisted = session.recovery.is_some();
     match client.call_staged("task/cancel", json!({ "id": task })) {
         Ok(reply) => {
-            let returned = reply
-                .get("task")
-                .and_then(Value::as_object)
-                .and_then(|t| t.get("id"))
-                .and_then(Value::as_str);
-            let state = reply
-                .get("task")
-                .and_then(Value::as_object)
-                .and_then(|t| t.get("state"))
-                .and_then(Value::as_str)
-                .filter(|s| KNOWN_TASK_STATES.contains(s));
-            let cancelled = reply.get("cancelled").and_then(Value::as_bool);
-            match (returned, state, cancelled) {
-                (Some(id), Some("cancelled"), Some(true)) if id == task => {
-                    session.cancel_in_doubt = false;
-                    session.cancel_non_cancellable = false;
+            match classify_cancel_reply(&reply, &task) {
+                ParsedCancellation::Completed => {
+                    session.cancel_state = CancelState::Idle;
                     session.review = None;
                     if !prior_no_replay {
                         session.proposal_id = None;
@@ -1692,6 +1884,7 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
                         session.verdict = None;
                         session.recovery = None;
                         session.recovery_cause = None;
+                        session.cancel_recovery_owned = None;
                         session.execution_uncertain = false;
                         session.approval_submission_uncertain = false;
                         session.no_replay = false;
@@ -1719,34 +1912,96 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
                         session.push(EventKind::Cancellation, text);
                     }
                 }
-                (Some(id), Some(state), Some(false)) if id == task => {
-                    // Valid known daemon state, NOT a lost cancellation reply.
-                    session.cancel_in_doubt = false;
-                    session.cancel_non_cancellable = true;
+                ParsedCancellation::Requested { id, state } => {
+                    // A known, current snapshot with the durable request but no
+                    // terminal state. This is NOT completion: keep the task and
+                    // any prior uncertainty visible until fresh inspection
+                    // reconciles it or the person deliberately retries.
+                    session.cancel_state = CancelState::Requested;
                     session.set_recovery_with_cause(
                         RecoveryDisposition::NeedsReconciliation,
                         RecoveryCause::TaskNeedsInspection,
                     );
+                    // AUD-01: cancellation owns this restriction only if no
+                    // recovery latch pre-existed this attempt (or an earlier
+                    // cancellation attempt already owns it).
+                    if !latch_preexisted && session.cancel_recovery_owned.is_none() {
+                        session.cancel_recovery_owned = Some((
+                            RecoveryDisposition::NeedsReconciliation,
+                            RecoveryCause::TaskNeedsInspection,
+                        ));
+                    }
                     session.done_outcome = None;
                     session.phase = Phase::Failed;
                     session.push(
                         EventKind::Cancellation,
                         format!(
-                            "The daemon did not cancel this task (reported state: {state}); no process-level stop evidence is available. Inspect it via `orxnuctl task list`."
+                            "Cancellation was requested and is durably recorded for task {}, but it has not completed (state: {state}). Press Alt+i to inspect it before retrying; nothing was retried automatically.",
+                            short_task_id(&id)
                         ),
                     );
                 }
-                _ => {
-                    session.cancel_in_doubt = true;
+                ParsedCancellation::Refused { state, detail, .. } => {
+                    // A known daemon answer, NOT a lost response.
+                    session.cancel_state = CancelState::Refused;
                     session.set_recovery_with_cause(
                         RecoveryDisposition::NeedsReconciliation,
                         RecoveryCause::TaskNeedsInspection,
                     );
+                    // AUD-01: cancellation owns this restriction only if no
+                    // recovery latch pre-existed this attempt (or an earlier
+                    // cancellation attempt already owns it).
+                    if !latch_preexisted && session.cancel_recovery_owned.is_none() {
+                        session.cancel_recovery_owned = Some((
+                            RecoveryDisposition::NeedsReconciliation,
+                            RecoveryCause::TaskNeedsInspection,
+                        ));
+                    }
+                    session.done_outcome = None;
+                    session.phase = Phase::Failed;
+                    let reason = detail.unwrap_or_else(|| match state {
+                        Some(state) => format!("reported state: {state}"),
+                        None => "the daemon refused the cancellation".to_owned(),
+                    });
+                    session.push(
+                        EventKind::Cancellation,
+                        format!(
+                            "The daemon did not cancel this task ({reason}); no process-level stop evidence is available. Press Alt+i to inspect it."
+                        ),
+                    );
+                }
+                ParsedCancellation::WrongTask => {
+                    // F-10: a reply naming another task proves nothing here;
+                    // no latch moves on another task's evidence.
+                    session.push(
+                        EventKind::Cancellation,
+                        "The daemon reply named a different task and was ignored; this task's cancellation state is unchanged. Press Alt+i to inspect it.",
+                    );
+                }
+                ParsedCancellation::Unknown => {
+                    // F-11: an unknown *retry* does not erase an earlier known
+                    // committed request; only a first unknown outcome latches doubt.
+                    if session.cancel_state != CancelState::Requested {
+                        session.cancel_state = CancelState::InDoubt;
+                    }
+                    session.set_recovery_with_cause(
+                        RecoveryDisposition::NeedsReconciliation,
+                        RecoveryCause::TaskNeedsInspection,
+                    );
+                    // AUD-01: cancellation owns this restriction only if no
+                    // recovery latch pre-existed this attempt (or an earlier
+                    // cancellation attempt already owns it).
+                    if !latch_preexisted && session.cancel_recovery_owned.is_none() {
+                        session.cancel_recovery_owned = Some((
+                            RecoveryDisposition::NeedsReconciliation,
+                            RecoveryCause::TaskNeedsInspection,
+                        ));
+                    }
                     session.done_outcome = None;
                     session.phase = Phase::Failed;
                     session.push(
                         EventKind::Cancellation,
-                        "Cancellation outcome unconfirmed (malformed response); it may have succeeded. Outcome is unknown; nothing was retried.",
+                        "Cancellation outcome could not be confirmed. Press Alt+i to inspect the task before retrying; nothing was retried.",
                     );
                 }
             }
@@ -1759,27 +2014,44 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
                 _ => "the daemon refused the request",
             };
             match failure.origin {
-                CallOrigin::RequestEncoding => {
-                    session.cancel_in_doubt = false;
+                CallOrigin::RequestEncoding | CallOrigin::PreSendUnavailable => {
+                    // Nothing was sent, so a doubt latched by an earlier lost
+                    // attempt is the only thing this clears; a known committed
+                    // request (Requested) stands.
+                    if session.cancel_state == CancelState::InDoubt {
+                        session.cancel_state = CancelState::Idle;
+                    }
                     session.push(
                         EventKind::Cancellation,
-                        "Cancellation request could not be prepared and was not sent; the task was not cancelled. Try again after fixing the request.",
-                    );
-                }
-                CallOrigin::PreSendUnavailable => {
-                    session.cancel_in_doubt = false;
-                    session.push(
-                        EventKind::Cancellation,
-                        "Cancellation request was not sent because the daemon is unavailable; the task was not cancelled. Start orxnud and press Alt+c twice to try again.",
+                        if matches!(failure.origin, CallOrigin::RequestEncoding) {
+                            "Cancellation request could not be prepared and was not sent; the task was not cancelled. Try again after fixing the request."
+                        } else {
+                            "Cancellation request was not sent because the daemon is unavailable; the task was not cancelled. Start orxnud and press Alt+c twice to try again."
+                        },
                     );
                 }
                 CallOrigin::Refusal => {
-                    // Known daemon refusal before cancellation is NOT a lost response.
-                    session.cancel_in_doubt = false;
+                    // Known daemon refusal before cancellation is NOT a lost
+                    // response. It proves nothing about an *earlier* attempt:
+                    // doubt from a lost attempt clears (approved Phase 2A.1
+                    // semantics), but a known committed request is preserved
+                    // until fresh inspection says otherwise (F-11).
+                    if session.cancel_state == CancelState::InDoubt {
+                        session.cancel_state = CancelState::Idle;
+                    }
                     session.set_recovery_with_cause(
                         RecoveryDisposition::NeedsReconciliation,
                         RecoveryCause::TaskNeedsInspection,
                     );
+                    // AUD-01: cancellation owns this restriction only if no
+                    // recovery latch pre-existed this attempt (or an earlier
+                    // cancellation attempt already owns it).
+                    if !latch_preexisted && session.cancel_recovery_owned.is_none() {
+                        session.cancel_recovery_owned = Some((
+                            RecoveryDisposition::NeedsReconciliation,
+                            RecoveryCause::TaskNeedsInspection,
+                        ));
+                    }
                     session.done_outcome = None;
                     session.phase = Phase::Failed;
                     session.push(
@@ -1790,20 +2062,211 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
                     );
                 }
                 CallOrigin::Transport | CallOrigin::ResponseDecoding | CallOrigin::Unknown => {
-                    session.cancel_in_doubt = true;
+                    // F-11: a lost retry does not erase an earlier known
+                    // committed request. From Idle this attempt is doubt;
+                    // from Requested the known request stands (completion is
+                    // simply unchecked until Alt+i inspection).
+                    if session.cancel_state == CancelState::Idle {
+                        session.cancel_state = CancelState::InDoubt;
+                    }
                     session.set_recovery_with_cause(
                         RecoveryDisposition::NeedsReconciliation,
                         RecoveryCause::TaskNeedsInspection,
                     );
+                    // AUD-01: cancellation owns this restriction only if no
+                    // recovery latch pre-existed this attempt (or an earlier
+                    // cancellation attempt already owns it).
+                    if !latch_preexisted && session.cancel_recovery_owned.is_none() {
+                        session.cancel_recovery_owned = Some((
+                            RecoveryDisposition::NeedsReconciliation,
+                            RecoveryCause::TaskNeedsInspection,
+                        ));
+                    }
                     session.done_outcome = None;
                     session.phase = Phase::Failed;
                     session.push(
                         EventKind::Cancellation,
-                        "Cancellation outcome unknown; the cancellation may or may not have succeeded, and in-flight work may continue. Nothing was retried.",
+                        "Cancellation outcome unknown; the cancellation may or may not have succeeded, and in-flight work may continue. Press Alt+i to inspect it; nothing was retried.",
                     );
                 }
             }
         }
+    }
+}
+
+/// Display form for a task id in ordinary conversation text (F-11): full ids
+/// stay in session state for inspection/RPC; prose shows a shortened prefix.
+fn short_task_id(id: &str) -> String {
+    if id.chars().count() <= 12 {
+        id.to_owned()
+    } else {
+        let prefix: String = id.chars().take(8).collect();
+        format!("{prefix}…")
+    }
+}
+
+/// Phase C.1 F-05: fresh, authoritative inspection of this session's task,
+/// reconciling cancellation state from the returned snapshot.
+///
+/// This is the *only* path that resolves a latched `Requested`/`InDoubt`/
+/// `Refused` state short of a new validated `task/cancel` reply: a fresh
+/// `task/list` read whose row id matches this session's task. Inspection
+/// failure, a missing row, or a malformed row changes nothing — uncertainty
+/// is never cleared by transport success alone, timers, or renders. No
+/// cancellation request is ever issued here; a deliberate retry remains the
+/// person's explicit Alt+c twice.
+pub fn inspect_task<R: PreviewRequests>(client: &R, session: &mut Session) {
+    let Some(task) = session.task_id.as_deref().map(str::to_owned) else {
+        session.push(
+            EventKind::Cancellation,
+            "There is no task to inspect in this session.",
+        );
+        return;
+    };
+    let prior_no_replay = session.no_replay;
+    // Phase C.2 AUD-01: explicit ownership, recorded when cancellation itself
+    // latched recovery state into a latch-free session — never inferred from
+    // flag shapes, which foreign refusals reproduce exactly. Only an owned
+    // restriction may be cleared by cancellation evidence; anything else
+    // (pre-existing or later-introduced) survives untouched (R11).
+    let only_cancel = session.cancel_owns_recovery();
+    let reply = match client.call("task/list", json!({})) {
+        Ok(reply) => reply,
+        Err(_) => {
+            session.push(
+                EventKind::Cancellation,
+                "Task inspection failed; cancellation state is unchanged. Nothing was retried.",
+            );
+            return;
+        }
+    };
+    let Some(row) = reply
+        .get("tasks")
+        .and_then(Value::as_array)
+        .and_then(|tasks| {
+            tasks
+                .iter()
+                .find(|t| t.get("id").and_then(Value::as_str) == Some(task.as_str()))
+        })
+    else {
+        session.push(
+            EventKind::Cancellation,
+            "Inspection returned no row for this session's task; cancellation state is unchanged.",
+        );
+        return;
+    };
+    let Some(state) = row
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| KNOWN_TASK_STATES.contains(s))
+        .map(str::to_owned)
+    else {
+        session.push(
+            EventKind::Cancellation,
+            "Inspection returned a malformed task state; cancellation state is unchanged.",
+        );
+        return;
+    };
+    // Phase C.2 AUD-03: absent is not false. Only an explicit null (unfenced)
+    // or a valid non-negative integer timestamp (fenced) is evidence; every
+    // other shape is a malformed snapshot and mutates nothing.
+    let fenced = match row.get("cancel_requested_at_ms") {
+        Some(Value::Null) => false,
+        Some(value) => match value.as_i64() {
+            Some(ts) if ts >= 0 => true,
+            _ => {
+                session.push(
+                    EventKind::Cancellation,
+                    "Inspection returned a malformed cancellation timestamp; cancellation state is unchanged.",
+                );
+                return;
+            }
+        },
+        None => {
+            session.push(
+                EventKind::Cancellation,
+                "Inspection returned no cancellation timestamp field; cancellation state is unchanged.",
+            );
+            return;
+        }
+    };
+    if state == "cancelled" {
+        session.cancel_state = CancelState::Idle;
+        session.review = None;
+        if !prior_no_replay || only_cancel {
+            session.proposal_id = None;
+            session.generation = None;
+            session.verdict = None;
+            session.recovery = None;
+            session.recovery_cause = None;
+            session.cancel_recovery_owned = None;
+            session.execution_uncertain = false;
+            session.approval_submission_uncertain = false;
+            session.no_replay = false;
+            session.set_done(DoneOutcome::Cancelled);
+            session.push(
+                EventKind::Cancellation,
+                "Inspection confirms the task is cancelled. In-flight work may continue; no process-level stop evidence is available.",
+            );
+        } else {
+            // Cancellation is resolved; whatever latch remains is not ours.
+            session.cancel_recovery_owned = None;
+            session.done_outcome = None;
+            session.phase = Phase::Failed;
+            session.push(
+                EventKind::Cancellation,
+                "Inspection confirms the task is cancelled, but an earlier unresolved workflow outcome still requires attention. Cancellation does not prove the earlier effect did not happen or stopped.",
+            );
+        }
+    } else if TERMINAL_OTHER_STATES.contains(&state.as_str()) {
+        session.cancel_state = CancelState::Refused;
+        session.set_recovery_with_cause(
+            RecoveryDisposition::NeedsReconciliation,
+            RecoveryCause::TaskNeedsInspection,
+        );
+        session.done_outcome = None;
+        session.phase = Phase::Failed;
+        session.push(
+            EventKind::Cancellation,
+            format!(
+                "Inspection shows this task is {state}, not cancelled; the cancellation did not complete it."
+            ),
+        );
+    } else if fenced {
+        session.cancel_state = CancelState::Requested;
+        session.set_recovery_with_cause(
+            RecoveryDisposition::NeedsReconciliation,
+            RecoveryCause::TaskNeedsInspection,
+        );
+        session.done_outcome = None;
+        session.phase = Phase::Failed;
+        session.push(
+            EventKind::Cancellation,
+            format!(
+                "Inspection confirms a cancellation request is recorded for this task, but it has not completed (state: {state}). Press Alt+c twice to retry deliberately, or Alt+i to inspect again."
+            ),
+        );
+    } else {
+        // Authoritative fresh evidence: no request was recorded. This is the
+        // only inspection outcome that clears doubt without a cancel reply.
+        session.cancel_state = CancelState::Idle;
+        session.cancel_recovery_owned = None;
+        if only_cancel {
+            session.recovery = None;
+            session.recovery_cause = None;
+            session.cancel_recovery_owned = None;
+            session.no_replay = false;
+            if session.phase == Phase::Failed {
+                session.phase = Phase::Idle;
+            }
+            session.bump_revision();
+        }
+        session.push(
+            EventKind::Cancellation,
+            format!(
+                "Inspection shows no cancellation request recorded for this task (state: {state}). Press Alt+c twice to cancel deliberately if that is still wanted."
+            ),
+        );
     }
 }
 
@@ -2177,6 +2640,511 @@ mod tests {
                 .text
                 .contains("outcome unknown")
         );
+    }
+
+    #[test]
+    fn a_committed_request_is_not_a_completion_and_stays_visible() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "waiting-for-user" },
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancellation_outcome": "cancellation-requested",
+            "task_id": "t1",
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert!(
+            session.cancel_requested_pending(),
+            "partial state must remain visible"
+        );
+        assert!(!session.cancel_in_doubt(), "the reply itself is known");
+        assert_eq!(session.done_outcome(), None);
+        assert_eq!(session.task_id(), Some("t1"), "task context is retained");
+        let text = &session.events().last().unwrap().text;
+        assert!(text.contains("has not completed"), "{text}");
+        assert!(text.contains("t1"), "{text}");
+        assert!(!text.contains("Cancellation confirmed"), "{text}");
+    }
+
+    #[test]
+    fn an_unknown_outcome_latches_uncertainty_and_retains_the_task() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task_id": "t1",
+            "cancellation_outcome": "cancellation-outcome-unknown",
+            "cancel_request_known_committed": true,
+            "cancel_requested": true,
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert!(session.cancel_in_doubt());
+        assert!(!session.cancel_requested_pending());
+        assert_eq!(session.task_id(), Some("t1"));
+        let text = &session.events().last().unwrap().text;
+        assert!(text.contains("could not be confirmed"), "{text}");
+        assert!(!text.contains("Cancellation confirmed"), "{text}");
+        cancel(&fake, &mut session, true);
+        assert_eq!(fake.methods(), ["task/cancel"], "no automatic retry");
+    }
+
+    #[test]
+    fn a_refused_outcome_is_not_reported_as_a_cancellation() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "completed" },
+            "cancelled": false,
+            "cancel_requested": false,
+            "cancellation_outcome": "cancellation-refused",
+            "detail": "already terminal",
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert!(session.cancel_non_cancellable());
+        assert!(!session.cancel_in_doubt());
+        assert_eq!(session.done_outcome(), None);
+        let text = &session.events().last().unwrap().text;
+        assert!(text.contains("did not cancel"), "{text}");
+        assert!(text.contains("already terminal"), "{text}");
+    }
+
+    #[test]
+    fn a_typed_completed_outcome_still_completes_the_session() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "cancelled" },
+            "cancelled": true,
+            "cancel_requested": true,
+            "cancellation_outcome": "cancellation-completed",
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert_eq!(session.done_outcome(), Some(DoneOutcome::Cancelled));
+        assert!(!session.cancel_requested_pending());
+    }
+
+    /// Phase C.1 F-06: a legacy reply (no outcome field) whose snapshot
+    /// carries the durable fence is a pending request — not a refusal, and
+    /// not "already terminal".
+    #[test]
+    fn legacy_partial_cancellation_is_requested_pending_not_refused() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "waiting-for-user", "cancel_requested_at_ms": 42 },
+            "cancelled": false,
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert!(
+            session.cancel_requested_pending(),
+            "{:?}",
+            session.cancel_state()
+        );
+        assert!(!session.cancel_non_cancellable());
+        assert!(!session.cancel_in_doubt());
+        assert_eq!(session.done_outcome(), None);
+    }
+
+    /// Phase C.1 F-06: legacy terminal-without-fence is a refusal; legacy
+    /// nonterminal-without-fence proves nothing and is unknown, not terminal.
+    #[test]
+    fn legacy_terminal_without_fence_is_refused_and_evidenceless_is_unknown() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "completed", "cancel_requested_at_ms": Value::Null },
+            "cancelled": false,
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert!(
+            session.cancel_non_cancellable(),
+            "{:?}",
+            session.cancel_state()
+        );
+
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "waiting-for-user" },
+            "cancelled": false,
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert!(session.cancel_in_doubt(), "{:?}", session.cancel_state());
+        assert!(!session.cancel_non_cancellable());
+    }
+
+    /// Phase C.1 F-10: a present but unrecognized outcome word latches doubt;
+    /// it never falls back to legacy completion over a cancelled snapshot.
+    #[test]
+    fn malformed_outcome_word_latches_doubt_not_legacy_completion() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "cancelled" },
+            "cancelled": true,
+            "cancellation_outcome": "cancellation-mystery",
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert!(session.cancel_in_doubt(), "{:?}", session.cancel_state());
+        assert_eq!(session.done_outcome(), None);
+    }
+
+    /// Phase C.1 F-10: a reply naming another task mutates nothing here.
+    #[test]
+    fn wrong_task_refused_reply_does_not_latch_this_session() {
+        let fake = Fake::new(vec![Ok(json!({
+            "task": { "id": "t2", "state": "completed" },
+            "cancelled": false,
+            "cancellation_outcome": "cancellation-refused",
+        }))]);
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&fake, &mut session, true);
+        assert_eq!(session.cancel_state(), CancelState::Idle);
+        assert!(!session.cancel_non_cancellable());
+        let text = &session.events().last().unwrap().text;
+        assert!(text.contains("different task"), "{text}");
+    }
+
+    fn requested_reply() -> Value {
+        json!({
+            "task": { "id": "t1", "state": "waiting-for-user", "cancel_requested_at_ms": 42 },
+            "cancelled": false,
+            "cancel_requested": true,
+            "cancellation_outcome": "cancellation-requested",
+            "task_id": "t1",
+        })
+    }
+
+    fn list_reply(state: &str, fence: Value) -> Value {
+        json!({
+            "tasks": [{
+                "id": "t1", "state": state, "cancel_requested_at_ms": fence,
+            }],
+            "count": 1,
+        })
+    }
+
+    /// Phase C.1 F-05: fresh inspection showing `Cancelled` resolves a
+    /// pending request to a completed cancellation (only-cancel latch clears).
+    #[test]
+    fn inspect_resolves_pending_to_cancelled() {
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&Fake::new(vec![Ok(requested_reply())]), &mut session, true);
+        assert!(session.cancel_requested_pending());
+        inspect_task(
+            &Fake::new(vec![Ok(list_reply("cancelled", json!(42)))]),
+            &mut session,
+        );
+        assert_eq!(session.cancel_state(), CancelState::Idle);
+        assert_eq!(session.done_outcome(), Some(DoneOutcome::Cancelled));
+        assert!(!session.no_replay());
+    }
+
+    /// Phase C.1 F-05: inspection confirming the request is still pending
+    /// keeps `Requested`; inspection proving no request clears doubt and a
+    /// deliberate retry is then sent.
+    #[test]
+    fn inspect_reconciles_pending_and_clears_doubt_on_no_request() {
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&Fake::new(vec![Ok(requested_reply())]), &mut session, true);
+        inspect_task(
+            &Fake::new(vec![Ok(list_reply("waiting-for-user", json!(42)))]),
+            &mut session,
+        );
+        assert!(session.cancel_requested_pending());
+        assert_eq!(session.done_outcome(), None);
+
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(
+            &Fake::new(vec![Ok(json!({
+                "task_id": "t1",
+                "cancellation_outcome": "cancellation-outcome-unknown",
+                "cancel_request_known_committed": false,
+            }))]),
+            &mut session,
+            true,
+        );
+        assert!(session.cancel_in_doubt());
+        inspect_task(
+            &Fake::new(vec![Ok(list_reply("waiting-for-user", Value::Null))]),
+            &mut session,
+        );
+        assert_eq!(session.cancel_state(), CancelState::Idle);
+        assert!(
+            !session.no_replay(),
+            "only-cancel doubt is cleared by evidence"
+        );
+        // Deliberate retry is available again — explicitly, never automatic.
+        let retry = Fake::new(vec![Ok(json!({
+            "task": { "id": "t1", "state": "cancelled" },
+            "cancelled": true,
+            "cancel_requested": true,
+            "cancellation_outcome": "cancellation-completed",
+        }))]);
+        cancel(&retry, &mut session, true);
+        assert_eq!(retry.methods(), ["task/cancel"]);
+        assert_eq!(session.done_outcome(), Some(DoneOutcome::Cancelled));
+    }
+
+    /// Phase C.1 F-05/F-11: failed inspection retains uncertainty; a lost
+    /// retry after a known request preserves `Requested` rather than
+    /// rewriting history as first-attempt doubt.
+    #[test]
+    fn inspect_failure_retains_doubt_and_lost_retry_preserves_requested() {
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(
+            &Fake::new(vec![Ok(json!({
+                "task_id": "t1",
+                "cancellation_outcome": "cancellation-outcome-unknown",
+                "cancel_request_known_committed": true,
+                "cancel_requested": true,
+            }))]),
+            &mut session,
+            true,
+        );
+        assert!(session.cancel_in_doubt());
+        inspect_task(
+            &Fake::new(vec![Err(ClientError::Transport("down".to_owned()))]),
+            &mut session,
+        );
+        assert!(
+            session.cancel_in_doubt(),
+            "failed inspection changes nothing"
+        );
+
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(&Fake::new(vec![Ok(requested_reply())]), &mut session, true);
+        assert!(session.cancel_requested_pending());
+        cancel(
+            &Fake::new(vec![Err(ClientError::Transport("down".to_owned()))]),
+            &mut session,
+            true,
+        );
+        assert!(
+            session.cancel_requested_pending(),
+            "known request survives a lost retry: {:?}",
+            session.cancel_state()
+        );
+        assert!(!session.cancel_in_doubt());
+    }
+
+    /// Phase C.2 AUD-01 (reproduction): an execution pre-spending refusal
+    /// latches `(NeedsReconciliation, TaskNeedsInspection)` with both
+    /// uncertainty flags false — the exact shape `inspect_task` used to infer
+    /// as cancellation-owned. A lost cancel then an unfenced inspection must
+    /// NOT clear that foreign restriction.
+    #[test]
+    fn inspect_does_not_clear_execution_owned_recovery_restriction() {
+        let mut session = ready_session("t1");
+        execute(
+            &StagedFake::new(vec![failed(CallOrigin::Refusal, "approval-expired")]),
+            &mut session,
+        );
+        assert_eq!(session.phase(), Phase::Failed);
+        assert!(session.no_replay());
+        assert_eq!(
+            session.recovery_cause(),
+            Some(RecoveryCause::TaskNeedsInspection)
+        );
+        assert!(!session.execution_uncertain());
+        assert_eq!(session.cancel_state(), CancelState::Idle);
+
+        // Cancellation attempt lost in transport -> InDoubt (cancel's own state).
+        cancel(
+            &StagedFake::new(vec![Err(CallFailure {
+                origin: CallOrigin::Transport,
+                error: ClientError::Transport("lost".to_owned()),
+            })]),
+            &mut session,
+            true,
+        );
+        assert!(session.cancel_in_doubt());
+
+        // Fresh inspection: no cancellation fence recorded.
+        inspect_task(
+            &StagedFake::new(vec![ok(list_reply("waiting-for-user", Value::Null))]),
+            &mut session,
+        );
+        assert_eq!(
+            session.cancel_state(),
+            CancelState::Idle,
+            "the doubt itself is resolved by fresh evidence"
+        );
+        assert!(
+            session.no_replay(),
+            "AUD-01: inspection must not erase the execution-owned restriction"
+        );
+        assert_eq!(
+            session.recovery_cause(),
+            Some(RecoveryCause::TaskNeedsInspection),
+            "AUD-01: foreign recovery cause survives cancellation inspection"
+        );
+        assert_eq!(
+            session.recovery_disposition(),
+            Some(RecoveryDisposition::NeedsReconciliation)
+        );
+        assert_eq!(session.phase(), Phase::Failed);
+    }
+
+    /// Phase C.2 AUD-01 (approval variant): an approval-refusal latch
+    /// (`approval-already-valid` family) likewise survives cancel+inspect.
+    #[test]
+    fn inspect_does_not_clear_approval_owned_recovery_restriction() {
+        let fake = Fake::new(vec![
+            Ok(created("tui-0000000000000001")),
+            Ok(claimed("tui-0000000000000001", 7)),
+            Ok(proposal("p-1", "tui-0000000000000001")),
+            Ok(direct_preview("p-1", "tui-0000000000000001")),
+            Err(ClientError::Refused {
+                code: -32041,
+                message: "conflict".to_owned(),
+                reason: Some("approval-already-valid".to_owned()),
+                detail: None,
+            }),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "do it");
+        assert!(session.no_replay(), "{:?}", session.events());
+        assert_eq!(
+            session.recovery_cause(),
+            Some(RecoveryCause::TaskNeedsInspection)
+        );
+        assert!(!session.approval_submission_uncertain());
+        assert_eq!(session.cancel_state(), CancelState::Idle);
+
+        cancel(
+            &Fake::new(vec![Err(ClientError::Transport("lost".to_owned()))]),
+            &mut session,
+            true,
+        );
+        assert!(
+            session.cancel_in_doubt(),
+            "state={:?} task={:?} events={:?}",
+            session.cancel_state(),
+            session.task_id(),
+            session.events()
+        );
+        inspect_task(
+            &Fake::new(vec![Ok(json!({
+                "tasks": [{
+                    "id": "tui-0000000000000001",
+                    "state": "waiting-for-user",
+                    "cancel_requested_at_ms": Value::Null,
+                }],
+                "count": 1,
+            }))]),
+            &mut session,
+        );
+        assert!(session.no_replay(), "AUD-01: approval-owned latch survives");
+        assert_eq!(
+            session.recovery_cause(),
+            Some(RecoveryCause::TaskNeedsInspection)
+        );
+        assert_eq!(session.phase(), Phase::Failed);
+    }
+
+    /// Phase C.2 AUD-01 (later foreign restriction): a restriction introduced
+    /// after cancellation became uncertain survives a later inspection.
+    #[test]
+    fn inspect_preserves_restriction_introduced_after_cancellation() {
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(
+            &Fake::new(vec![Err(ClientError::Transport("lost".to_owned()))]),
+            &mut session,
+            true,
+        );
+        assert!(session.cancel_in_doubt());
+        assert!(session.no_replay());
+
+        // A new, unrelated execution uncertainty is recorded after the doubt.
+        session.refuse_failure(
+            "Execution",
+            Operation::Execute,
+            &CallFailure {
+                origin: CallOrigin::Transport,
+                error: ClientError::Transport("exec lost".to_owned()),
+            },
+        );
+        assert!(session.execution_uncertain());
+        assert_eq!(
+            session.recovery_cause(),
+            Some(RecoveryCause::ExecutionMayHaveOccurred)
+        );
+
+        inspect_task(
+            &Fake::new(vec![Ok(list_reply("waiting-for-user", Value::Null))]),
+            &mut session,
+        );
+        assert!(session.no_replay());
+        assert!(session.execution_uncertain(), "newer restriction survives");
+        assert_eq!(
+            session.recovery_cause(),
+            Some(RecoveryCause::ExecutionMayHaveOccurred)
+        );
+    }
+
+    /// Phase C.2 AUD-03: a missing or malformed `cancel_requested_at_ms`
+    /// field is not unfenced evidence — doubt and protections survive intact.
+    #[test]
+    fn inspect_malformed_fence_field_preserves_state() {
+        for bad in [
+            json!({"id": "t1", "state": "waiting-for-user"}),
+            json!({"id": "t1", "state": "waiting-for-user", "cancel_requested_at_ms": "42"}),
+            json!({"id": "t1", "state": "waiting-for-user", "cancel_requested_at_ms": true}),
+            json!({"id": "t1", "state": "waiting-for-user", "cancel_requested_at_ms": -1}),
+            json!({"id": "t1", "state": "waiting-for-user", "cancel_requested_at_ms": 1.5}),
+        ] {
+            let mut session = Session::new();
+            session.task_id = Some("t1".to_owned());
+            cancel(
+                &Fake::new(vec![Err(ClientError::Transport("lost".to_owned()))]),
+                &mut session,
+                true,
+            );
+            assert!(session.cancel_in_doubt());
+            assert!(session.no_replay());
+            inspect_task(
+                &Fake::new(vec![Ok(json!({"tasks": [bad], "count": 1}))]),
+                &mut session,
+            );
+            assert!(
+                session.cancel_in_doubt(),
+                "malformed fence must preserve doubt: {:?}",
+                session.events().last()
+            );
+            assert!(
+                session.no_replay(),
+                "protections survive malformed inspection"
+            );
+            assert_eq!(
+                session.recovery_cause(),
+                Some(RecoveryCause::TaskNeedsInspection)
+            );
+        }
+        // Wrong-task row with a valid fence likewise preserves everything.
+        let mut session = Session::new();
+        session.task_id = Some("t1".to_owned());
+        cancel(
+            &Fake::new(vec![Err(ClientError::Transport("lost".to_owned()))]),
+            &mut session,
+            true,
+        );
+        inspect_task(
+            &Fake::new(vec![Ok(json!({
+                "tasks": [{"id": "t2", "state": "cancelled", "cancel_requested_at_ms": 42}],
+                "count": 1,
+            }))]),
+            &mut session,
+        );
+        assert!(session.cancel_in_doubt());
+        assert_eq!(session.done_outcome(), None);
     }
 
     fn file_read_preview(proposal: &str, task: &str, challenge: bool) -> Value {
@@ -3449,6 +4417,36 @@ mod tests {
                 false,
             ),
             (
+                "approval-proposal-mismatch",
+                RecoveryCause::TaskNeedsInspection,
+                false,
+            ),
+            (
+                "approval-step-mismatch",
+                RecoveryCause::TaskNeedsInspection,
+                false,
+            ),
+            (
+                "approval-action-mismatch",
+                RecoveryCause::TaskNeedsInspection,
+                false,
+            ),
+            (
+                "approval-digest-mismatch",
+                RecoveryCause::TaskNeedsInspection,
+                false,
+            ),
+            (
+                "step-already-completed",
+                RecoveryCause::TaskNeedsInspection,
+                false,
+            ),
+            (
+                "proposal-already-decided",
+                RecoveryCause::TaskNeedsInspection,
+                false,
+            ),
+            (
                 "read-authorization-expired",
                 RecoveryCause::ApprovalMayBeCommitted,
                 true,
@@ -3492,6 +4490,87 @@ mod tests {
         assert_eq!(cause, RecoveryCause::ApprovalMayBeCommitted);
         assert!(unc);
         assert!(!msg.contains("request was not sent"));
+    }
+
+    #[test]
+    fn t2a1_phase_a_forbidden_refusals_do_not_claim_approval_committed_or_replay() {
+        let id = "tui-0000000000000001";
+        let forbidden_code = -32042;
+        for reason in [
+            "approval-digest-mismatch",
+            "approval-proposal-mismatch",
+            "approval-action-mismatch",
+            "step-already-completed",
+        ] {
+            let mut replies = prelude(id);
+            replies.push(ok(direct_preview("p-1", id)));
+            replies.push(Err(CallFailure {
+                origin: CallOrigin::Refusal,
+                error: ClientError::Refused {
+                    code: forbidden_code,
+                    message: "forbidden".to_owned(),
+                    reason: Some(reason.to_owned()),
+                    detail: Some(format!("refused: {reason}")),
+                },
+            }));
+            let fake = StagedFake::new(replies);
+            let mut session = Session::new();
+            submit(&fake, &mut session, "do it");
+            assert_eq!(session.phase(), Phase::Failed, "reason {reason}");
+            assert_eq!(
+                session.recovery_disposition(),
+                Some(RecoveryDisposition::NeedsReconciliation),
+                "reason {reason}"
+            );
+            assert_eq!(
+                session.recovery_cause(),
+                Some(RecoveryCause::TaskNeedsInspection),
+                "reason {reason}"
+            );
+            assert!(session.no_replay(), "reason {reason}");
+            assert!(!session.approval_submission_uncertain(), "reason {reason}");
+            assert!(!session.execution_uncertain(), "reason {reason}");
+
+            let err_event = session.events().last().expect("refusal event recorded");
+            assert_eq!(err_event.kind, EventKind::Error);
+            assert_eq!(err_event.reason_code(), Some(reason));
+            assert_eq!(
+                err_event.recovery_cause(),
+                Some(RecoveryCause::TaskNeedsInspection)
+            );
+            assert!(
+                err_event.text.contains(reason)
+                    && err_event.text.contains("requires daemon inspection"),
+                "unexpected message for {reason}: {}",
+                err_event.text
+            );
+            assert!(
+                !err_event.text.contains("may have changed")
+                    && !err_event.text.contains("may have been committed"),
+                "false uncertainty claim in message for {reason}: {}",
+                err_event.text
+            );
+
+            // No automatic approval replay, and no further consequential RPCs while latched.
+            assert_eq!(
+                fake.methods(),
+                [
+                    "task/create",
+                    "task/claim",
+                    "task/ai-propose",
+                    "capability/preview",
+                    "capability/approve",
+                ],
+                "unexpected RPC sequence for {reason}"
+            );
+            submit(&fake, &mut session, "retry");
+            execute(&fake, &mut session);
+            assert_eq!(
+                fake.methods().len(),
+                5,
+                "blocked session must not replay after {reason}"
+            );
+        }
     }
 
     #[test]
@@ -3568,6 +4647,9 @@ mod tests {
         for reason in [
             "proposal-not-found",
             "approval-expired",
+            "approval-proposal-mismatch",
+            "approval-action-mismatch",
+            "approval-digest-mismatch",
             "read-not-authorized",
         ] {
             let mut s = ready_session(id);

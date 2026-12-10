@@ -51,7 +51,7 @@ fn broken() -> EngineFactory {
 /// The whole suite, against a working engine. All twelve must hold.
 #[test]
 fn all_twelve_properties_hold_for_a_conforming_engine() {
-    let report = run_suite(conforming(), SEED);
+    let report = run_suite(conforming(), SEED, &orxnud_platform_fs::OsIdentity);
 
     // Always render the report, so a failure is diagnosable from the log alone.
     println!("{}", report.render());
@@ -68,8 +68,8 @@ fn all_twelve_properties_hold_for_a_conforming_engine() {
 /// The suite is deterministic: the same seed must produce the same verdicts.
 #[test]
 fn the_suite_is_reproducible() {
-    let r1 = run_suite(conforming(), SEED);
-    let r2 = run_suite(conforming(), SEED);
+    let r1 = run_suite(conforming(), SEED, &orxnud_platform_fs::OsIdentity);
+    let r2 = run_suite(conforming(), SEED, &orxnud_platform_fs::OsIdentity);
     assert_eq!(r1, r2, "the same seed must produce an identical report");
 }
 
@@ -77,7 +77,7 @@ fn the_suite_is_reproducible() {
 /// pass. "We chose not to implement it" is not "it works".
 #[test]
 fn an_engine_without_fencing_reports_tp5_as_unsupported() {
-    let report = run_suite(unfenced(), SEED);
+    let report = run_suite(unfenced(), SEED, &orxnud_platform_fs::OsIdentity);
     assert_eq!(report.gaps(), vec!["TP-5"], "TP-5 should be the only gap");
     assert_eq!(report.verdict(), Verdict::ConformsWithGaps);
     assert!(
@@ -183,7 +183,7 @@ fn a_engine_that_checks_identity_but_not_liveness_fails_tp5() {
 /// it must report a violation rather than an empty success.
 #[test]
 fn a_broken_engine_violates_rather_than_silently_passing() {
-    let report = run_suite(broken(), SEED);
+    let report = run_suite(broken(), SEED, &orxnud_platform_fs::OsIdentity);
     let violations = report.violations();
     assert!(
         !violations.is_empty(),
@@ -200,7 +200,12 @@ fn power_loss_never_yields_an_impossible_state() {
 
     let mut engine = TrivialEngine::new();
     let mut clock = FixedClock::default();
-    let outcome = tp7_power_loss_cannot_corrupt(&mut engine, &mut clock, SEED);
+    let outcome = tp7_power_loss_cannot_corrupt(
+        &mut engine,
+        &mut clock,
+        SEED,
+        &orxnud_platform_fs::OsIdentity,
+    );
     match outcome {
         PropertyOutcome::Holds { cases } => {
             assert!(cases >= 1, "TP-7 reported no cases");

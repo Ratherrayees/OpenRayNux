@@ -58,10 +58,38 @@ const ENV_EFFECT: &str = "ORXNUD_V93_EFFECT";
 const ENV_READY: &str = "ORXNUD_V93_READY";
 
 fn dir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("orxnud-v93-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
+    let base = std::env::temp_dir().join(format!("orxnud-v93-{}-{tag}", std::process::id()));
+    for attempt in 0..64u32 {
+        let d = if attempt == 0 {
+            base.clone()
+        } else {
+            std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&d) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(&d)
+                        .expect("workspace metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o700, "temp workspace must be private: {d:?}");
+                }
+                return d;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create private temp dir {d:?}: {e}"),
+        }
+    }
+    panic!("could not create a unique private temp dir");
 }
 
 fn db_in(dir: &Path) -> PathBuf {
@@ -411,20 +439,21 @@ fn the_approval_that_authorised_the_interrupted_execution_is_not_reusable() {
             .expect("present")
             .attempts;
         let mut e = e;
-        e.record_approval(&orxnud_store::task_repo::ApprovalRow {
-            task_id: tid("v93-task"),
-            step_no: 1,
-            attempt_no: attempt,
-            digest_hex: "aa".repeat(32),
-            capability: "filesystem/write-text".to_owned(),
-            target: Some("out.txt".to_owned()),
-            params: "{}".to_owned(),
-            issued_at_ms: NOW,
-            expires_at_ms: NOW + 60_000,
-            proposal_id: None,
-            consumed_at_ms: None,
-        })
-        .expect("record the approval the interrupted execution used");
+        orxnud_store::task_repo::TaskRepository::new(e.conn_mut())
+            .record_approval(&orxnud_store::task_repo::ApprovalRow {
+                task_id: tid("v93-task"),
+                step_no: 1,
+                attempt_no: attempt,
+                digest_hex: "aa".repeat(32),
+                capability: "filesystem/write-text".to_owned(),
+                target: Some("out.txt".to_owned()),
+                params: "{}".to_owned(),
+                issued_at_ms: NOW,
+                expires_at_ms: NOW + 60_000,
+                proposal_id: None,
+                consumed_at_ms: None,
+            })
+            .expect("record the approval the interrupted execution used");
         e.recover(NOW).expect("recovery");
     }
 
@@ -1121,13 +1150,41 @@ fn an_approval_is_spent_once_and_a_crash_after_it_still_needs_verification() {
             )
             .expect("propose")
             .proposal_id;
-        repo.record_approval(&approval_row(attempt))
-            .expect("record the approval");
+        let mut ap = approval_row(attempt);
+        ap.proposal_id = Some(proposal.clone());
+        repo.record_approval(&ap).expect("record the approval");
         repo.decide_proposal(&proposal, "approved", NOW)
             .expect("approve");
 
         // One call: lease and spend, or neither.
-        repo.begin_execution_spending_approval(&proposal, "doomed-worker", NOW, 30_000)
+        let task_t = tid("v93-task");
+        let digest = "ab".repeat(32);
+        let expected = orxnud_store::task_repo::ExpectedExecutionApproval {
+            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                proposal_id: &proposal,
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: attempt,
+                capability: "filesystem/write-text",
+                target: Some("out.txt"),
+                params: r#"{"path":"out.txt","contents":"x"}"#,
+                proposer_json: r#"{"kind":"human"}"#,
+                authority_root: None,
+            },
+            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                task_id: &task_t,
+                step_no: 1,
+                attempt_no: attempt,
+                proposal_id: &proposal,
+                capability: "filesystem/write-text",
+                target: Some("out.txt"),
+                params: r#"{"path":"out.txt","contents":"x"}"#,
+                digest_hex: &digest,
+                issued_at_ms: NOW,
+                expires_at_ms: NOW + 60_000,
+            },
+        };
+        repo.begin_execution_spending_approval(&expected, "doomed-worker", NOW, 30_000)
             .expect("begin the execution");
 
         // Spent exactly once.
@@ -1140,7 +1197,7 @@ fn an_approval_is_spent_once_and_a_crash_after_it_still_needs_verification() {
             "the approval must be marked spent"
         );
         assert!(
-            repo.begin_execution_spending_approval(&proposal, "other", NOW, 30_000)
+            repo.begin_execution_spending_approval(&expected, "other", NOW, 30_000)
                 .is_err(),
             "a second execution on the same proposal must be refused: the approval is \
              already spent and the task is no longer waiting"
@@ -1217,8 +1274,35 @@ fn a_refused_approval_spend_grants_no_lease() {
         .expect("approve");
     // Deliberately no approval recorded: the spend has nothing to consume.
 
+    let task_t = tid("v93-task");
+    let digest = "ab".repeat(32);
+    let expected = orxnud_store::task_repo::ExpectedExecutionApproval {
+        proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+            proposal_id: &proposal,
+            task_id: &task_t,
+            step_no: 1,
+            attempt_no: 1,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            proposer_json: r#"{"kind":"human"}"#,
+            authority_root: None,
+        },
+        approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+            task_id: &task_t,
+            step_no: 1,
+            attempt_no: 1,
+            proposal_id: &proposal,
+            capability: "filesystem/write-text",
+            target: Some("out.txt"),
+            params: r#"{"path":"out.txt","contents":"x"}"#,
+            digest_hex: &digest,
+            issued_at_ms: NOW,
+            expires_at_ms: NOW + 60_000,
+        },
+    };
     let err = repo
-        .begin_execution_spending_approval(&proposal, "w", NOW, 30_000)
+        .begin_execution_spending_approval(&expected, "w", NOW, 30_000)
         .expect_err("an attempt with no approval must not begin an execution");
     assert!(
         matches!(err, orxnud_store::task_repo::TaskRepoError::NotFound(_)),

@@ -3822,7 +3822,6 @@ async fn execute_proposal<S: SecretsContract>(
     let proposer = proposal
         .proposer()
         .map_err(|e| RequestError::Invalid(format!("proposal proposer unusable: {e}")))?;
-    let canonical = orxnud_domain::NormalizedParams::canonical(proposal.params.clone());
 
     // 2. The approval for *this attempt*, recomposed against the trusted approver. The
     //    digest was computed over that approver, so if it were minted under anyone else
@@ -3847,45 +3846,11 @@ async fn execute_proposal<S: SecretsContract>(
                 detail: Some("no approval is recorded for this proposal's attempt".to_owned()),
             })?;
     let record = approval_record_from_row(&approval_row, actor, &proposer, &proposal)?;
+    let approval_digest_hex = digest_hex(&record.digest);
 
-    // **A read must also carry a daemon-issued authorisation.**
-    //
-    // The digest proves this approval covers this action; it does not prove the daemon
-    // issued it through a permitted path. The registry does, and this is the route that
-    // actually executes an approved proposal -- the raw `capability/dispatch` route
-    // recomputes the digest against the *authenticated caller*, so a proposal-issued
-    // tuple legitimately cannot be honoured there.
-    //
-    // The policy's own verdict comes first: an approval that is already expired keeps
-    // the policy's established refusal rather than being masked by the registry's, so
-    // the registry is consulted only for an approval the policy would otherwise honour.
-    if record.capability == READ_TEXT_CAPABILITY && record.is_valid_at(now) {
-        let digest = digest_hex(&record.digest);
-        let mono_now = g.0.read_clock.now_ms();
-        if !g.0.read_authorizations.claim(&digest, mono_now) {
-            return Err(RequestError::Forbidden {
-                reason: "read-not-authorized".to_owned(),
-                detail: Some(
-                    "this read approval was not issued by this daemon through a \
-                     reviewed proposal path, so it cannot authorise a read."
-                        .to_owned(),
-                ),
-            });
-        }
-    }
-
-    // 3. Refuse an expired approval *before* taking the execution lease.
-    //
-    // This used to be left entirely to the policy stage, which does refuse it correctly and
-    // with nothing written -- but by then `begin_approved_execution` had already flipped the
-    // task to `running` under a fresh lease. So the refusal was correct and the aftermath was
-    // a task that could not be executed again until that lease expired, which is the same
-    // dead end as V-82 reached by a different route (and, unlike V-82, reached on *every*
-    // expired attempt rather than only the awkward ones).
-    //
-    // The check uses `now` -- the same single reading that is then handed to the dispatcher,
-    // and so to the policy stage. Two clock reads here would be two chances to decide an
-    // authority question differently, which is exactly the bug class V-82 is.
+    // 3. The approval's wall-clock expiry still holds, checked BEFORE consulting or
+    //    holding the in-memory read-authorization registry so an expired approval is
+    //    always reported as `approval-expired`.
     if !record.is_valid_at(now) {
         return Err(RequestError::Forbidden {
             reason: "approval-expired".to_owned(),
@@ -3896,39 +3861,84 @@ async fn execute_proposal<S: SecretsContract>(
         });
     }
 
-    // 4. Take the fresh execution lease **and** spend the approval, in one transaction.
-    //
-    // V-94. These were two calls, and a failure of the second was logged while execution
-    // proceeded -- so a capability could run with no durable record that its approval had
-    // been spent. Reproduced over a real daemon with a real `write-text`: the reply came
-    // back `verified: true`, `state: completed`, `steps_completed: 1`, with the
-    // consumption refused.
-    //
-    // One transaction means the two cannot disagree. Every refusal below -- a missing
-    // proposal, a task not waiting, an attempt whose approval is already spent -- rolls the
-    // whole thing back, so no lease is granted and the task stays exactly where it was
-    // with its approval still retryable.
-    //
-    // # Which ledger is authoritative
-    //
-    // Neither one mirrors the other, and it is worth being precise because the old comment
-    // claimed otherwise:
-    //
-    // * `spent_approvals`, written by `PolicyEngine::authorise` *inside* `dispatch` below,
-    //   is the replay gate. It is read by `evaluate` before the decision and burned before
-    //   the capability runs, so it stops one approval being presented twice across the
-    //   whole installation and across restarts.
-    // * `task_approvals.consumed_at_ms` is the task domain's record of which approval
-    //   authorised which attempt of which step. `record_approval_replacing_expired` reads
-    //   it when deciding whether a step's approval may be replaced.
-    //
-    // So at this point the authoritative ledger has *not* committed -- that happens four
-    // steps down -- and the "the ledger is authoritative, so a failure here is only a
-    // reporting fault" argument this call site used to make was not available. It is a
-    // precondition now.
-    let began =
-        g.2.begin_execution_spending_approval(&proposal_id, &worker, now)
+    // 4. Durable cancellation fence BEFORE touching the in-memory read-authorization
+    //    registry, so a cancelled task refuses cleanly and never mutates in-memory state.
+    let task =
+        g.2.task(&proposal.task_id)
+            .map_err(task_fault)?
+            .ok_or(TaskFault::NotFound)
             .map_err(task_fault)?;
+    if task.state == TaskState::Cancelled || task.cancel_requested_at_ms.is_some() {
+        return Err(RequestError::Conflict {
+            reason: "conflict".to_owned(),
+            detail: Some(format!(
+                "task {} is cancelled and cannot execute approved proposals",
+                proposal.task_id
+            )),
+        });
+    }
+
+    // 5 + 5a. **Governed read-authorization hold + atomic execution approval-spend + lease acquisition.**
+    //
+    // `begin_execution_hold` borrows `&mut g.0` (under the `governed` mutex) non-consumingly
+    // before the durable spend commits:
+    // - Missing or mismatched read authorization refuses BEFORE `begin_execution_spending_approval`,
+    //   keeping the durable approval unspent.
+    // - If `begin_execution_spending_approval` refuses or fails, dropping `read_hold` releases
+    //   only the `in_flight` guard, keeping the live read authorization intact.
+    // - While `read_hold` is held, `&mut Daemon` cannot be borrowed to revoke or dispatch, and
+    //   no `.await` can suspend this function (`the_effect_critical_section_never_suspends`),
+    //   making post-commit `read_hold.commit()` structurally infallible once DB spend commits.
+    let expected_exec = orxnud_store::task_repo::ExpectedExecutionApproval {
+        proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+            proposal_id: &proposal.proposal_id,
+            task_id: &proposal.task_id,
+            step_no: proposal.step_no,
+            attempt_no: proposal.attempt_no,
+            capability: &proposal.capability,
+            target: proposal.target.as_deref(),
+            params: &proposal.params,
+            proposer_json: &proposal.proposer_json,
+            authority_root: proposal.authority_root.as_deref(),
+        },
+        approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+            task_id: &proposal.task_id,
+            step_no: proposal.step_no,
+            attempt_no: proposal.attempt_no,
+            proposal_id: &proposal.proposal_id,
+            capability: &record.capability,
+            target: proposal.target.as_deref(),
+            params: record.params.as_str(),
+            digest_hex: &approval_digest_hex,
+            issued_at_ms: record.issued_at_ms,
+            expires_at_ms: record.expires_at_ms,
+        },
+    };
+    let began = if record.capability == READ_TEXT_CAPABILITY {
+        let (daemon, _secrets, tasks) = &mut *g;
+        let mono_now = daemon.read_state().clock_now_ms();
+        let read_binding = read_auth_binding_for_proposal(&proposal);
+        let read_hold = daemon
+            .read_state_mut()
+            .begin_execution_hold(&approval_digest_hex, &read_binding, mono_now)
+            .map_err(|_| RequestError::Forbidden {
+                reason: "read-not-authorized".to_owned(),
+                detail: Some(
+                    "this read approval was not issued by this daemon through a \
+                     reviewed proposal path, so it cannot authorise a read."
+                        .to_owned(),
+                ),
+            })?;
+        let began = tasks
+            .begin_execution_spending_approval(&expected_exec, &worker, now)
+            .map_err(task_fault)?;
+        read_hold.commit();
+        began
+    } else {
+        g.2.begin_execution_spending_approval(&expected_exec, &worker, now)
+            .map_err(task_fault)?
+    };
+    let committed_proposal = &began.proposal;
 
     // 5b. Reserve the side effect, *before* it is dispatched.
     //
@@ -3983,31 +3993,35 @@ async fn execute_proposal<S: SecretsContract>(
     // Read here, before the reservation, because the reservation records it and the
     // recovery path reads it back. V-92 established the same source for the same
     // reason: the task row cannot answer this question.
-    let capability_id = orxnud_domain::ids::CapabilityId::new(proposal.capability.as_str());
+    let capability_id =
+        orxnud_domain::ids::CapabilityId::new(committed_proposal.capability.as_str());
     let idempotent =
         g.0.registry()
             .get(&capability_id)
             .is_some_and(|d| d.idempotent);
 
-    let effect_attempt_class = format!("{}/{}", proposal.step_no, proposal.attempt_no);
+    let effect_attempt_class = format!(
+        "{}/{}",
+        committed_proposal.step_no, committed_proposal.attempt_no
+    );
     let effect_key = orxnud_task::DurableEngine::idempotency_key(
-        &proposal.task_id,
-        &proposal.capability,
+        &committed_proposal.task_id,
+        &committed_proposal.capability,
         &effect_attempt_class,
     );
     if !g
         .2
         .reserve_effect(
             &effect_key,
-            &proposal.task_id,
+            &committed_proposal.task_id,
             &worker,
             began.claim_generation,
-            // From the proposal, not recomputed. The proposal is the durable record of
+            // From the committed proposal, not recomputed. The proposal is the durable record of
             // which step and attempt this execution is, and the reservation has to
             // describe the same execution `recover()` will later ask about.
-            proposal.step_no,
-            proposal.attempt_no,
-            &proposal.capability,
+            committed_proposal.step_no,
+            committed_proposal.attempt_no,
+            &committed_proposal.capability,
             idempotent,
             now,
         )
@@ -4025,17 +4039,9 @@ async fn execute_proposal<S: SecretsContract>(
         });
     }
 
-    // 6. Dispatch. The action comes from the proposal; `action.params` and
-    //    `canonical_params` are the same value by construction, which is what the
-    //    dispatcher's digest check then confirms.
-    // The stored parameters are parsed, and a parse failure is **fatal**.
-    //
-    // This line used to be `.unwrap_or(json!({}))`, which was fail-*open* in the worst
-    // way available: the digest is computed over the stored canonical *text*, so a
-    // corrupt row still verified, and the adapter then ran with `{}` — a side effect
-    // from parameters nobody approved. Durable state that cannot be read is refused,
-    // never defaulted.
-    let stored_params: serde_json::Value = match serde_json::from_str(&proposal.params) {
+    // 6. Dispatch. The action is derived directly from `began.proposal` returned inside
+    //    the committing execution-begin transaction.
+    let stored_params: serde_json::Value = match serde_json::from_str(&committed_proposal.params) {
         Ok(v) => v,
         Err(_) => {
             return Err(RequestError::Internal {
@@ -4044,16 +4050,21 @@ async fn execute_proposal<S: SecretsContract>(
             });
         }
     };
+    let committed_proposer = committed_proposal
+        .proposer()
+        .map_err(|e| RequestError::Invalid(format!("proposal proposer unusable: {e}")))?;
+    let committed_canonical =
+        orxnud_domain::NormalizedParams::canonical(committed_proposal.params.clone());
     // Per-attempt process control. Registration happens before the capability process
     // can spawn, and the supervisor owns its own database connection so it can detect
     // genuine claim loss while `governed` is held by this dispatch.
     let execution_key = crate::execution_control::ExecutionKey {
-        task_id: proposal.task_id.as_str().to_owned(),
-        step_no: proposal.step_no,
-        attempt_no: proposal.attempt_no,
+        task_id: committed_proposal.task_id.as_str().to_owned(),
+        step_no: committed_proposal.step_no,
+        attempt_no: committed_proposal.attempt_no,
         worker: worker.clone(),
         claim_generation: began.claim_generation,
-        proposal_id: Some(proposal_id.clone()),
+        proposal_id: Some(committed_proposal.proposal_id.clone()),
     };
     let control = Arc::new(orxnud_platform_sandbox::AttemptControl::new());
     if !execution
@@ -4081,9 +4092,9 @@ async fn execute_proposal<S: SecretsContract>(
         }
     };
 
-    let action = action_from_proposal(&proposal, stored_params);
+    let action = action_from_proposal(committed_proposal, stored_params);
     let context = orxnud_domain::InvocationContext::new(
-        format!("proposal-{proposal_id}"),
+        format!("proposal-{}", committed_proposal.proposal_id),
         30_000,
         format!("ipc-{}", request.id),
     );
@@ -4110,10 +4121,10 @@ async fn execute_proposal<S: SecretsContract>(
         let mut d: Dispatcher<'_, S> = daemon.dispatcher(secrets);
         d.dispatch(
             action,
-            proposer,
+            committed_proposer,
             context,
-            proposal.target.clone(),
-            canonical,
+            committed_proposal.target.clone(),
+            committed_canonical,
             Some(&record),
             None,
             now,
@@ -4294,7 +4305,7 @@ async fn execute_proposal<S: SecretsContract>(
         retain_read_observation(
             VerifiedRead {
                 task_id: &began.task_id,
-                proposal: &proposal,
+                proposal: committed_proposal,
                 approval: &record,
                 outcome: &o,
                 step_no,
@@ -4308,29 +4319,11 @@ async fn execute_proposal<S: SecretsContract>(
             worker: &worker,
             claim_generation: began.claim_generation,
             step_no,
-            proposal_id: &proposal_id,
+            proposal_id: &committed_proposal.proposal_id,
             status: orxnud_store::task_repo::StepStatus::Verified,
-            // Bounded metadata only, never the bytes. See `note_durable_evidence`: the
-            // verifier's evidence is already path/count/digest shaped, and the verifier is
-            // the component that established the content independently.
             verification: Some(o.verification.to_string()),
-            // `structured_output` is durable, so it may only hold what a caller is willing to
-            // keep. A capability that declares its output ephemeral (a workspace read) has
-            // its output dropped here rather than written into the step result: the bytes
-            // were returned to the dispatcher, and persisting them would copy file contents
-            // into `task_step_results` merely because something read a file.
-            //
-            // Behaviour-neutral for every other capability: the default is `false`, and the
-            // branch below is the same expression as before in that case.
             structured_output: durable_output(&o),
-            // The step's target, as a workspace-relative reference. This is the capability
-            // contract's own path vocabulary, already validated at dispatch, so it is the one
-            // string a later step needs in order to *ask* for the content through a governed
-            // read -- and it is a reference, not the content.
-            //
-            // `None` when the capability declared no target, and `Some` only when the stored
-            // proposal named one, so nothing is synthesised here.
-            artifacts: safe_artifact_reference(proposal.target.as_deref()),
+            artifacts: safe_artifact_reference(committed_proposal.target.as_deref()),
             recorded_at_ms: complete_at,
         };
         Some(g.2.complete_verified_step(&step).map_err(task_fault)?)
@@ -4344,7 +4337,7 @@ async fn execute_proposal<S: SecretsContract>(
             (
                 certainty_of(&o.verification),
                 idempotent,
-                proposal.capability.as_str(),
+                committed_proposal.capability.as_str(),
             ),
             unverified_reason(&o.verification),
             settle_at,
@@ -4357,7 +4350,7 @@ async fn execute_proposal<S: SecretsContract>(
     };
 
     Ok(json!({
-        "proposal": proposal_json(&began),
+        "proposal": proposal_json(committed_proposal),
         "verified": o.is_verified(),
         "refuted": o.verification.is_refuted(),
         "undetermined": o.verification.is_undetermined(),
@@ -4642,34 +4635,38 @@ fn approval_record_from_row(
             detail: Some("the approval was issued for a different action".to_owned()),
         });
     }
-    // Package 2: a v4 approval must name this exact proposal, and its digest must be
-    // recomputed over that proposal id before the approval is consumed. Refusing here
-    // keeps a mismatch from spending the approval in the claim transaction below.
-    if let Some(id) = row.proposal_id.as_deref() {
-        if id != proposal.proposal_id {
-            return Err(RequestError::Forbidden {
-                reason: "approval-proposal-mismatch".to_owned(),
-                detail: Some("the approval was issued for a different proposal".to_owned()),
-            });
-        }
-        let canonical = orxnud_domain::NormalizedParams::canonical(row.params.clone());
-        let expected = orxnud_policy::digest::digest_for_v4(
-            approver,
-            proposer,
-            &orxnud_domain::CapabilityId::new(proposal.capability.as_str()),
-            proposal.target.as_deref(),
-            &canonical,
-            row.issued_at_ms,
-            row.expires_at_ms,
-            row.step_no,
-            id,
-        );
-        if expected != digest {
-            return Err(RequestError::Forbidden {
-                reason: "approval-digest-mismatch".to_owned(),
-                detail: Some("the stored approval does not bind this proposal".to_owned()),
-            });
-        }
+    // Strict proposal binding (v4): legacy unbound `proposal_id = NULL` rows are never
+    // accepted by `task/execute`; every approval must name the exact proposal and pass
+    // v4 digest verification before spending.
+    let Some(id) = row.proposal_id.as_deref() else {
+        return Err(RequestError::Forbidden {
+            reason: "approval-proposal-mismatch".to_owned(),
+            detail: Some("the stored approval is not bound to any proposal".to_owned()),
+        });
+    };
+    if id != proposal.proposal_id {
+        return Err(RequestError::Forbidden {
+            reason: "approval-proposal-mismatch".to_owned(),
+            detail: Some("the approval was issued for a different proposal".to_owned()),
+        });
+    }
+    let canonical = orxnud_domain::NormalizedParams::canonical(row.params.clone());
+    let expected = orxnud_policy::digest::digest_for_v4(
+        approver,
+        proposer,
+        &orxnud_domain::CapabilityId::new(proposal.capability.as_str()),
+        proposal.target.as_deref(),
+        &canonical,
+        row.issued_at_ms,
+        row.expires_at_ms,
+        row.step_no,
+        id,
+    );
+    if expected != digest {
+        return Err(RequestError::Forbidden {
+            reason: "approval-digest-mismatch".to_owned(),
+            detail: Some("the stored approval does not bind this proposal".to_owned()),
+        });
     }
     Ok(orxnud_domain::ApprovalRecord {
         actor_label: proposer.label().to_owned(),
@@ -4739,31 +4736,17 @@ fn approval_record_from_row(
 /// either.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PersistenceFault {
-    /// The approval row cannot be written.
-    ApprovalRow,
-    /// The proposal cannot be decided.
-    ProposalDecision,
+pub(crate) enum PersistenceFault {
+    /// The single atomic proposal-approval transaction fails.
+    AtomicApproval,
+    /// The task snapshot read after a cancellation transaction fails, so the
+    /// daemon cannot assert a current state and must report an unknown outcome.
+    CancelSnapshotRead,
 }
 
 #[cfg(test)]
 thread_local! {
     /// The persistence step the current test wants to fail, if any.
-    ///
-    /// **Thread-scoped, and consumed once.**
-    ///
-    /// The test harness runs each test on its own thread inside one process, so a
-    /// thread-local fault is seen only by the test that armed it. A process-global
-    /// fault would not be: any other test that reaches an instrumented operation
-    /// would consume it, so the capacity test could be handed a storage failure
-    /// instead of the capacity refusal it is about, and a test that panicked
-    /// between arming and clearing would poison every later approval in the
-    /// process.
-    ///
-    /// Consuming the fault when it fires makes the second half of that safe as
-    /// well: an armed fault fires exactly once, so the operation that follows it
-    /// in the same test -- the retry with a fresh challenge -- is unaffected even
-    /// if the test never got to clear it.
     static PERSISTENCE_FAULT: std::cell::RefCell<Option<PersistenceFault>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -4787,11 +4770,8 @@ fn persistence_fault(fault: PersistenceFault) -> bool {
 }
 
 /// Whether the named persistence step should fail, consuming the fault if it does.
-///
-/// The consumption is what keeps a fault from firing twice: the operation it
-/// names fails once, and everything after it behaves normally.
 #[cfg(test)]
-fn take_persistence_fault(fault: PersistenceFault) -> bool {
+pub(crate) fn take_persistence_fault(fault: PersistenceFault) -> bool {
     PERSISTENCE_FAULT.with(|slot| {
         let mut armed = slot.borrow_mut();
         if *armed == Some(fault) {
@@ -4803,44 +4783,206 @@ fn take_persistence_fault(fault: PersistenceFault) -> bool {
     })
 }
 
-/// Writes the approval row for a proposal that is about to be decided.
-///
-/// A thin seam over the task service, so a test can make **this** write fail, at
-/// this point in the handler, deterministically -- and so the handler's own
-/// failure path is what runs, rather than a re-implementation of it.
-fn record_approval_row(
+/// Atomically persists the approval row and updates a pending proposal (or replaces an
+/// expired approval bound to an approved proposal).
+fn approve_proposal_atomic(
     tasks: &mut TaskService,
+    expected_proposal: &orxnud_store::task_repo::ExpectedProposalBinding<'_>,
     row: &orxnud_store::task_repo::ApprovalRow,
     now: i64,
-) -> Result<orxnud_store::task_repo::ApprovalOutcome, TaskFault> {
+) -> Result<orxnud_store::task_repo::ProposalApprovalOutcome, TaskFault> {
     #[cfg(test)]
-    if take_persistence_fault(PersistenceFault::ApprovalRow) {
+    if take_persistence_fault(PersistenceFault::AtomicApproval) {
         return Err(TaskFault::Engine {
             cause: orxnud_task::TaskCause::Storage,
-            detail: "the injected fault: the approval row could not be written".to_owned(),
+            detail: "the injected fault: the atomic approval transaction failed".to_owned(),
         });
     }
-    tasks.record_approval_replacing_expired(row, now)
+    tasks.approve_proposal(expected_proposal, row, now)
 }
 
-/// Records the proposal's decision.
-///
-/// A thin seam over the task service, for the same reason as
-/// [`record_approval_row`].
-fn decide_proposal_status(
+fn replace_unconsumed_read_approval_atomic(
     tasks: &mut TaskService,
-    proposal_id: &str,
-    status: &'static str,
+    expected_proposal: &orxnud_store::task_repo::ExpectedProposalBinding<'_>,
+    expected_prior: &orxnud_store::task_repo::ExpectedPriorApproval<'_>,
+    row: &orxnud_store::task_repo::ApprovalRow,
     now: i64,
-) -> Result<orxnud_store::task_repo::ProposalRow, TaskFault> {
+) -> Result<orxnud_store::task_repo::ProposalApprovalOutcome, TaskFault> {
     #[cfg(test)]
-    if take_persistence_fault(PersistenceFault::ProposalDecision) {
+    if take_persistence_fault(PersistenceFault::AtomicApproval) {
         return Err(TaskFault::Engine {
             cause: orxnud_task::TaskCause::Storage,
-            detail: "the injected fault: the proposal could not be decided".to_owned(),
+            detail: "the injected fault: the atomic approval transaction failed".to_owned(),
         });
     }
-    tasks.decide_proposal(proposal_id, status, now)
+    tasks.replace_unconsumed_read_approval_for_recovery(expected_proposal, expected_prior, row, now)
+}
+
+fn read_auth_binding_for_proposal(
+    proposal: &orxnud_store::task_repo::ProposalRow,
+) -> crate::read_dispatch_authorization::ReadAuthorizationBinding {
+    crate::read_dispatch_authorization::ReadAuthorizationBinding {
+        task_id: proposal.task_id.clone(),
+        proposal_id: proposal.proposal_id.clone(),
+        step_no: proposal.step_no,
+        attempt_no: proposal.attempt_no,
+        capability: proposal.capability.clone(),
+        target: proposal.target.clone(),
+    }
+}
+
+/// Returns whether an already-approved `filesystem/read-text` proposal is currently
+/// eligible for restart recovery (lost in-memory authorization, unconsumed matching
+/// durable approval, incomplete step, `waiting-for-user`, and uncancelled).
+fn is_recoverable_approved_read_without_live_auth(
+    daemon: &mut Daemon,
+    tasks: &TaskService,
+    proposal: &orxnud_store::task_repo::ProposalRow,
+) -> Result<bool, RequestError> {
+    if proposal.status != "approved" || proposal.capability != READ_TEXT_CAPABILITY {
+        return Ok(false);
+    }
+    let Some(task) = tasks.task(&proposal.task_id).map_err(task_fault)? else {
+        return Ok(false);
+    };
+    if task.cancel_requested_at_ms.is_some()
+        || task.state != TaskState::WaitingForUser
+        || task.steps_completed >= proposal.step_no
+    {
+        return Ok(false);
+    }
+    let Some(prior) = tasks
+        .engine()
+        .approval_for(&proposal.task_id, proposal.step_no, proposal.attempt_no)
+        .map_err(|_e| RequestError::Internal {
+            fault: InternalFault::StorageUnavailable,
+            detail: Some("the approval ledger could not be read".to_owned()),
+        })?
+    else {
+        return Ok(false);
+    };
+    if prior.consumed_at_ms.is_some()
+        || prior.proposal_id.as_deref() != Some(proposal.proposal_id.as_str())
+        || prior.capability != proposal.capability
+        || prior.target != proposal.target
+        || prior.params != proposal.params
+    {
+        return Ok(false);
+    }
+    let wall_now = tasks.clock_now_ms();
+    let mono_now = daemon.read_state().clock_now_ms();
+    let read_binding = read_auth_binding_for_proposal(proposal);
+    let prior_digest = prior.digest_hex.to_ascii_lowercase();
+    if daemon
+        .read_state()
+        .is_in_flight_authorization(&prior_digest, &read_binding)
+    {
+        return Ok(false);
+    }
+    if wall_now >= prior.expires_at_ms {
+        return Ok(true);
+    }
+    Ok(!daemon
+        .read_state_mut()
+        .has_live_authorization(&prior_digest, &read_binding, mono_now))
+}
+
+/// Maps a [`TaskFault`] from `TaskService::approve_proposal` to a [`RequestError`],
+/// preserving typed `TaskFault::Refused` reasons (`approval-proposal-mismatch`,
+/// `approval-step-mismatch`, `approval-action-mismatch`) without masking them.
+fn map_approve_proposal_fault(fault: TaskFault) -> RequestError {
+    match fault {
+        // Store binding mismatches and typed refusals carry exact wire reasons in `Refused`.
+        refused @ TaskFault::Refused { .. } => task_fault(refused),
+        TaskFault::Engine {
+            cause: orxnud_task::TaskCause::Conflict,
+            detail,
+        } => RequestError::Conflict {
+            reason: "proposal-already-decided".to_owned(),
+            detail: Some(detail),
+        },
+        TaskFault::Engine {
+            cause: orxnud_task::TaskCause::NotFound,
+            detail,
+        } => RequestError::NotFound {
+            reason: "proposal-not-found".to_owned(),
+            detail: Some(detail),
+        },
+        other => task_fault(other),
+    }
+}
+
+/// Maps a [`ProposalApprovalRefusal`] from atomic store approval into a [`RequestError`]
+/// whose wire code and `data.reason` match the preflight checks without parsing prose or
+/// fabricating consumption timestamps.
+fn map_proposal_approval_refusal(
+    refusal: orxnud_store::task_repo::ProposalApprovalRefusal,
+) -> RequestError {
+    match refusal {
+        orxnud_store::task_repo::ProposalApprovalRefusal::AlreadyValid { expires_at_ms } => {
+            RequestError::Forbidden {
+                reason: "approval-already-valid".to_owned(),
+                detail: Some(format!(
+                    "an approval for this attempt is valid until {expires_at_ms}"
+                )),
+            }
+        }
+        orxnud_store::task_repo::ProposalApprovalRefusal::AlreadyConsumed { .. } => {
+            RequestError::Forbidden {
+                reason: "approval-already-consumed".to_owned(),
+                detail: Some("the approval for this attempt has already been used".to_owned()),
+            }
+        }
+        orxnud_store::task_repo::ProposalApprovalRefusal::StepAlreadyConcluded {
+            step_no,
+            steps_completed,
+        } => RequestError::Forbidden {
+            reason: "step-already-completed".to_owned(),
+            detail: Some(format!(
+                "step {step_no} has already concluded (steps_completed={steps_completed})"
+            )),
+        },
+        orxnud_store::task_repo::ProposalApprovalRefusal::ProposalAlreadyDecided { .. } => {
+            RequestError::Conflict {
+                reason: "proposal-already-decided".to_owned(),
+                detail: Some("the proposal has already been decided".to_owned()),
+            }
+        }
+        orxnud_store::task_repo::ProposalApprovalRefusal::ApprovalNotFound => {
+            RequestError::Forbidden {
+                reason: "approval-not-found".to_owned(),
+                detail: Some(
+                    "the proposal is approved but no approval is recorded for it".to_owned(),
+                ),
+            }
+        }
+        orxnud_store::task_repo::ProposalApprovalRefusal::ApprovalProposalMismatch {
+            found_proposal_id,
+            ..
+        } => RequestError::Forbidden {
+            reason: "approval-proposal-mismatch".to_owned(),
+            detail: Some(
+                if found_proposal_id.is_none() {
+                    "the stored approval is not bound to any proposal"
+                } else {
+                    "the stored approval was issued for a different proposal"
+                }
+                .to_owned(),
+            ),
+        },
+        orxnud_store::task_repo::ProposalApprovalRefusal::ApprovalActionMismatch { detail } => {
+            RequestError::Forbidden {
+                reason: "approval-action-mismatch".to_owned(),
+                detail: Some(detail),
+            }
+        }
+        orxnud_store::task_repo::ProposalApprovalRefusal::IneligibleReplacement { detail } => {
+            RequestError::Conflict {
+                reason: "proposal-already-decided".to_owned(),
+                detail: Some(detail),
+            }
+        }
+    }
 }
 
 async fn approve_proposal<S: SecretsContract>(
@@ -4867,21 +5009,40 @@ async fn approve_proposal<S: SecretsContract>(
                 reason: "proposal-not-found".to_owned(),
                 detail: Some(format!("no proposal {proposal_id:?}")),
             })?;
-    // The proposal's status records *the decision to approve*, and expiry is a property of
-    // the approval row rather than of that decision. Before this, an `approved` proposal was
-    // refused unconditionally, so an approval that expired while the task waited left the
-    // proposal decided with no authority behind it and no way to issue another: the only
-    // recovery was cancelling the task (V-82).
-    //
-    // So an `approved` proposal is re-approvable exactly when its approval has expired
-    // unconsumed, and refused otherwise — and the refusal says which, because "there is a
-    // live approval, use it" and "the approval was used, this step is done" ask a client to
-    // do opposite things.
+    let task =
+        g.2.task(&proposal.task_id)
+            .map_err(task_fault)?
+            .ok_or_else(|| RequestError::NotFound {
+                reason: "proposal-not-found".to_owned(),
+                detail: Some(format!("task {} no longer exists", proposal.task_id)),
+            })?;
+    if task.cancel_requested_at_ms.is_some() || task.state != TaskState::WaitingForUser {
+        return Err(RequestError::Conflict {
+            reason: "proposal-already-decided".to_owned(),
+            detail: Some(if task.cancel_requested_at_ms.is_some() {
+                "the task has been cancelled, so the proposal cannot be approved".to_owned()
+            } else {
+                format!(
+                    "the task is {}, not waiting-for-user",
+                    task.state.as_wire_str()
+                )
+            }),
+        });
+    }
     let was_pending = proposal.is_pending();
     if !was_pending && proposal.status != "approved" {
         return Err(RequestError::Conflict {
             reason: "proposal-already-decided".to_owned(),
             detail: Some("only a pending proposal can be approved".to_owned()),
+        });
+    }
+    if task.steps_completed >= proposal.step_no {
+        return Err(RequestError::Forbidden {
+            reason: "step-already-completed".to_owned(),
+            detail: Some(format!(
+                "step {} has already concluded (steps_completed={})",
+                proposal.step_no, task.steps_completed
+            )),
         });
     }
     let replacing = if was_pending {
@@ -4915,16 +5076,66 @@ async fn approve_proposal<S: SecretsContract>(
         }
     };
 
-    // Both refusals decided from durable state, and both before anything is written.
+    // Refusals decided from durable state before redeeming challenges, reserving read capacity,
+    // or writing anything, matching the atomic store checks in `TaskRepository::approve_proposal`.
+    let mut is_unexpired_read_recovery = false;
+    let mut requires_explicit_read_confirmation = false;
+    let mut retire_prior_digest: Option<String> = None;
+    let registry_now = g.0.read_state().clock_now_ms();
+    let read_binding = read_auth_binding_for_proposal(&proposal);
     if let Some(prior) = &replacing {
+        if prior.proposal_id.as_deref() != Some(proposal.proposal_id.as_str()) {
+            return Err(RequestError::Forbidden {
+                reason: "approval-proposal-mismatch".to_owned(),
+                detail: Some(
+                    if prior.proposal_id.is_none() {
+                        "the stored approval is not bound to any proposal"
+                    } else {
+                        "the stored approval was issued for a different proposal"
+                    }
+                    .to_owned(),
+                ),
+            });
+        }
         if prior.consumed_at_ms.is_some() {
             return Err(RequestError::Forbidden {
                 reason: "approval-already-consumed".to_owned(),
                 detail: Some("the approval for this attempt has already been used".to_owned()),
             });
         }
-        // Half-open, matching `is_valid_at`: live while `now < expires_at_ms`.
-        if now < prior.expires_at_ms {
+        if prior.capability != proposal.capability
+            || prior.target != proposal.target
+            || prior.params != proposal.params
+        {
+            return Err(RequestError::Forbidden {
+                reason: "approval-action-mismatch".to_owned(),
+                detail: Some("existing approval action tuple does not match proposal".to_owned()),
+            });
+        }
+        let prior_digest_hex = prior.digest_hex.to_ascii_lowercase();
+        if proposal.capability == READ_TEXT_CAPABILITY
+            && g.0
+                .read_state()
+                .is_in_flight_authorization(&prior_digest_hex, &read_binding)
+        {
+            return Err(RequestError::Conflict {
+                reason: "read-authorization-unavailable".to_owned(),
+                detail: Some(
+                    "a read execution is currently in flight for this approval".to_owned(),
+                ),
+            });
+        }
+        let has_live_read = proposal.capability == READ_TEXT_CAPABILITY
+            && g.0.read_state_mut().has_live_authorization(
+                &prior_digest_hex,
+                &read_binding,
+                registry_now,
+            );
+        // Wall-clock expiry (`now >= prior.expires_at_ms`) is authoritative over a still-live
+        // monotonic token: do not let a lingering monotonic entry block explicit recovery once
+        // the durable approval has already expired under the wall clock.
+        let durable_unexpired = now < prior.expires_at_ms;
+        if durable_unexpired && (has_live_read || proposal.capability != READ_TEXT_CAPABILITY) {
             return Err(RequestError::Forbidden {
                 reason: "approval-already-valid".to_owned(),
                 detail: Some(format!(
@@ -4932,6 +5143,14 @@ async fn approve_proposal<S: SecretsContract>(
                     prior.expires_at_ms
                 )),
             });
+        }
+        if proposal.capability == READ_TEXT_CAPABILITY {
+            if durable_unexpired {
+                is_unexpired_read_recovery = true;
+            } else if has_live_read {
+                retire_prior_digest = Some(prior_digest_hex);
+                requires_explicit_read_confirmation = true;
+            }
         }
     }
     let proposer = proposal
@@ -4998,8 +5217,8 @@ async fn approve_proposal<S: SecretsContract>(
             });
         };
         // Consumed first. A challenge that does not match is gone anyway.
-        g.0.challenges
-            .redeem(challenge_id, &expected)
+        g.0.read_state_mut()
+            .redeem_challenge(challenge_id, &expected)
             .map_err(|e| RequestError::Conflict {
                 reason: "preview-challenge-invalid".to_owned(),
                 detail: Some(e.to_string()),
@@ -5018,15 +5237,80 @@ async fn approve_proposal<S: SecretsContract>(
                 ),
             });
         }
+    } else if is_unexpired_read_recovery || requires_explicit_read_confirmation {
+        let confirmed = params
+            .get("confirmed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if !confirmed {
+            return Err(RequestError::Conflict {
+                reason: "read-approval-not-confirmed".to_owned(),
+                detail: Some(
+                    "re-authorising a read approval requires explicit confirmation.".to_owned(),
+                ),
+            });
+        }
     }
 
+    // Validate deadline arithmetic and issue the approval tuple **before** reserving
+    // registry capacity or writing durable state so overflows and expired TTLs fail fast.
+    let expires_at_ms = now.checked_add(ttl_ms).ok_or_else(|| {
+        RequestError::Invalid("`ttl_ms` overflows approval expiry timestamp".to_owned())
+    })?;
+
+    let canonical = orxnud_domain::NormalizedParams::canonical(proposal.params.clone());
+    let record = orxnud_policy::issue_approval(
+        actor,
+        &proposer,
+        &orxnud_domain::CapabilityId::new(proposal.capability.as_str()),
+        proposal.target.as_deref(),
+        &canonical,
+        now,
+        expires_at_ms,
+        orxnud_domain::enums::RiskClass::High,
+        // From the durable proposal, not from the caller and not from `attempt_no`: a
+        // retried step keeps its step, so the two are not interchangeable.
+        proposal.step_no,
+        // Package 2: the exact proposal is bound into both the stored row and the digest.
+        Some(&proposal.proposal_id),
+    );
+    let record_digest_hex = digest_hex(&record.digest);
+
+    // An approval that is expired the moment it is minted authorises nothing, so minting one
+    // would move the proposal to `approved` with no authority behind it — refused *before*
+    // reserving registry capacity or writing any durable state.
+    if !record.is_valid_at(now) {
+        return Err(RequestError::Forbidden {
+            reason: "approval-expired".to_owned(),
+            detail: Some(
+                "the requested time to live leaves the approval already expired".to_owned(),
+            ),
+        });
+    }
+
+    let mono_expiry = if proposal.capability == READ_TEXT_CAPABILITY {
+        Some(
+            monotonic_expiry(registry_now, now, record.expires_at_ms).ok_or_else(|| {
+                RequestError::Invalid(
+                    "read-authorization deadline overflows monotonic registry bounds".to_owned(),
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+
     // **A read dispatch needs a daemon-issued authorization**, not only a digest-valid
-    // approval. Capacity is reserved here -- after every check that may legitimately
-    // refuse the approval, and before the approval record is created -- so that a
-    // failure between the two gives the capacity back and leaves nothing dispatchable.
-    let registry_now = g.0.read_clock.now_ms();
-    let mut read_reservation = if proposal.capability == READ_TEXT_CAPABILITY {
-        match g.0.read_authorizations.reserve(registry_now) {
+    // approval. Capacity is reserved here -- after every input and deadline check has
+    // passed, and before any durable approval write -- so that a failure during
+    // persistence automatically drops the RAII reservation guard and frees only that slot.
+    let mut read_reservation = if let Some(expires_mono_ms) = mono_expiry {
+        match g.0.read_state_mut().reserve_authorization(
+            read_binding.clone(),
+            &record_digest_hex,
+            registry_now,
+            expires_mono_ms,
+        ) {
             Ok(reservation) => Some(reservation),
             Err(e) => {
                 return Err(RequestError::Conflict {
@@ -5039,30 +5323,13 @@ async fn approve_proposal<S: SecretsContract>(
         None
     };
 
-    let canonical = orxnud_domain::NormalizedParams::canonical(proposal.params.clone());
-    let record = orxnud_policy::issue_approval(
-        actor,
-        &proposer,
-        &orxnud_domain::CapabilityId::new(proposal.capability.as_str()),
-        proposal.target.as_deref(),
-        &canonical,
-        now,
-        now.saturating_add(ttl_ms),
-        orxnud_domain::enums::RiskClass::High,
-        // From the durable proposal, not from the caller and not from `attempt_no`: a
-        // retried step keeps its step, so the two are not interchangeable.
-        proposal.step_no,
-        // Package 2: the exact proposal is bound into both the stored row and the digest.
-        Some(&proposal.proposal_id),
-    );
-
     // Recorded against the attempt, so a retry would not inherit it (TP-6), and marked
     // decided, so the proposal stops being approvable.
     let approval_row = orxnud_store::task_repo::ApprovalRow {
         task_id: proposal.task_id.clone(),
         attempt_no: proposal.attempt_no,
         step_no: proposal.step_no,
-        digest_hex: digest_hex(&record.digest),
+        digest_hex: record_digest_hex.clone(),
         capability: record.capability.clone(),
         target: proposal.target.clone(),
         params: record.params.as_str().to_owned(),
@@ -5071,122 +5338,88 @@ async fn approve_proposal<S: SecretsContract>(
         consumed_at_ms: None,
         proposal_id: record.proposal_id.clone(),
     };
-    // An approval that is expired the moment it is minted authorises nothing, so minting one
-    // would move the proposal to `approved` with no authority behind it — the dead end this
-    // whole change exists to remove, arrived at in a single request. Refused *before* any
-    // write, so the proposal stays `pending` and the task stays `waiting-for-user`, and the
-    // same call with a usable TTL simply works.
-    //
-    // The half-open comparison is `is_valid_at`'s, so an approval expires at exactly
-    // `expires_at_ms` rather than one instant either side of it.
-    if !record.is_valid_at(now) {
-        return Err(RequestError::Forbidden {
-            reason: "approval-expired".to_owned(),
-            detail: Some(
-                "the requested time to live leaves the approval already expired".to_owned(),
-            ),
-        });
-    }
 
-    let outcome = match record_approval_row(&mut g.2, &approval_row, now) {
+    let expected_proposal = orxnud_store::task_repo::ExpectedProposalBinding {
+        proposal_id: &proposal.proposal_id,
+        task_id: &proposal.task_id,
+        step_no: proposal.step_no,
+        attempt_no: proposal.attempt_no,
+        capability: &proposal.capability,
+        target: proposal.target.as_deref(),
+        params: &proposal.params,
+        proposer_json: &proposal.proposer_json,
+        authority_root: proposal.authority_root.as_deref(),
+    };
+
+    let outcome = if is_unexpired_read_recovery {
+        let prior = replacing
+            .as_ref()
+            .expect("is_unexpired_read_recovery implies a prior approval row exists");
+        let expected_prior = orxnud_store::task_repo::ExpectedPriorApproval {
+            digest_hex: &prior.digest_hex,
+            issued_at_ms: prior.issued_at_ms,
+            expires_at_ms: prior.expires_at_ms,
+        };
+        replace_unconsumed_read_approval_atomic(
+            &mut g.2,
+            &expected_proposal,
+            &expected_prior,
+            &approval_row,
+            now,
+        )
+    } else {
+        approve_proposal_atomic(&mut g.2, &expected_proposal, &approval_row, now)
+    };
+    let outcome = match outcome {
         Ok(outcome) => outcome,
-        Err(e) => {
+        Err(fault) => {
             if let Some(r) = read_reservation.take() {
-                g.0.read_authorizations.release(r);
+                g.0.read_state_mut().release_reservation(r);
             }
-            return Err(task_fault(e));
+            return Err(map_approve_proposal_fault(fault));
         }
     };
-    match outcome {
-        orxnud_store::task_repo::ApprovalOutcome::Recorded
-        | orxnud_store::task_repo::ApprovalOutcome::ReplacedExpired => {}
-        // The store re-reads inside its own transaction, so this is the answer as of the
-        // write rather than as of the read above. Reported as itself rather than retried:
-        // the caller has to know which of "a live approval exists" and "the approval was
-        // used" it is looking at, and one deterministic answer is worth more than a
-        // transparent retry here.
-        orxnud_store::task_repo::ApprovalOutcome::Refused(r) => {
+    let decided = match outcome {
+        orxnud_store::task_repo::ProposalApprovalOutcome::Recorded { proposal: p }
+        | orxnud_store::task_repo::ProposalApprovalOutcome::ReplacedExpired { proposal: p }
+        | orxnud_store::task_repo::ProposalApprovalOutcome::ReplacedForReadRecovery {
+            proposal: p,
+        } => p,
+        orxnud_store::task_repo::ProposalApprovalOutcome::Refused(r) => {
             if let Some(res) = read_reservation.take() {
-                g.0.read_authorizations.release(res);
+                g.0.read_state_mut().release_reservation(res);
             }
-            return Err(RequestError::Declined {
-                reason: r.as_str().to_owned(),
-                detail: Some(match r {
-                    orxnud_store::task_repo::ApprovalRefusal::AlreadyValid { expires_at_ms } => {
-                        format!("an approval for this attempt is valid until {expires_at_ms}")
-                    }
-                    orxnud_store::task_repo::ApprovalRefusal::AlreadyConsumed { .. } => {
-                        "the approval for this attempt has already been used".to_owned()
-                    }
-                }),
-            });
+            return Err(map_proposal_approval_refusal(r));
         }
-    }
-
-    // `decide_proposal` transitions a *pending* proposal. On the replacement path the
-    // proposal is already `approved` and there is nothing to decide, so the call is skipped
-    // rather than made tolerant: the transition table stays one-way, and an `approved`
-    // proposal that somehow lost its approval row is reported by the check above rather than
-    // papered over here.
-    let decided = if was_pending {
-        match decide_proposal_status(&mut g.2, &proposal_id, "approved", now) {
-            Ok(decided) => decided,
-            Err(e) => {
-                if let Some(r) = read_reservation.take() {
-                    g.0.read_authorizations.release(r);
-                }
-                // The approval row was written **before** the decision, because a
-                // proposal that says `approved` with no approval behind it is a
-                // dead end. If the decision fails, that row would otherwise
-                // remain: live, unconsumed, and belonging to a proposal that is
-                // still pending.
-                //
-                // Such a row cannot be dispatched -- a dispatch needs the proposal
-                // decided *and* a registry entry activated after the decision -- but
-                // it would refuse a later, legitimate approval with "an approval
-                // for this attempt is valid until ...", leaving the task unable to
-                // proceed until the row expired on its own.
-                //
-                // So it is removed, and the two statements stay one statement: an
-                // approval exists if and only if its proposal was decided. A
-                // failure to remove it is not reported as the decision's failure:
-                // the decision's failure is what happened, and the leftover row is
-                // exactly the state this compensation exists to prevent.
-                let _ =
-                    g.2.delete_approval(&proposal.task_id, proposal.step_no, proposal.attempt_no);
-                return Err(task_fault(e));
-            }
-        }
-    } else {
-        proposal
     };
 
     // The durable operations have all succeeded: the approval row is written and the
-    // proposal is decided. Only now does the read authorization become live. If
-    // anything above had failed, the reservation guard would have released the capacity
-    // and no digest would be dispatchable.
-    if let Some(reservation) = read_reservation.take() {
-        // The approval's expiry is wall-clock; the registry's clock is monotonic. The two
-        // absolute values are not comparable, so the approval's **remaining lifetime**
-        // is computed against the current wall clock and re-based onto the monotonic
-        // one. An approval with no safe remaining lifetime is not registered at all.
-        match monotonic_expiry(registry_now, now, record.expires_at_ms) {
-            Some(expires_at_ms) => g.0.read_authorizations.activate(
-                reservation,
-                digest_hex(&record.digest),
-                expires_at_ms,
-            ),
-            None => {
-                g.0.read_authorizations.release(reservation);
-                return Err(RequestError::Conflict {
-                    reason: "read-authorization-expired".to_owned(),
-                    detail: Some(
-                        "the approval has no remaining lifetime, so it authorises no read"
-                            .to_owned(),
-                    ),
-                });
-            }
+    // proposal is decided. Retire only the exact wall-expired prior authorization (if
+    // one lingered in monotonic time) before activating the replacement authorization.
+    if let Some(old_digest_hex) = retire_prior_digest
+        && let Err(e) =
+            g.0.read_state_mut()
+                .retire_wall_expired_authorization(&old_digest_hex, &read_binding)
+    {
+        if let Some(res) = read_reservation.take() {
+            g.0.read_state_mut().release_reservation(res);
         }
+        return Err(RequestError::Conflict {
+            reason: "read-authorization-unavailable".to_owned(),
+            detail: Some(e.to_string()),
+        });
+    }
+
+    // Only now does the new read authorization become live. If anything above had
+    // failed, the RAII reservation guard released the capacity and no digest is
+    // dispatchable.
+    if let Some(reservation) = read_reservation.take() {
+        g.0.read_state_mut()
+            .activate_authorization(reservation, &read_binding, &record_digest_hex, registry_now)
+            .map_err(|e| RequestError::Conflict {
+                reason: "read-authorization-unavailable".to_owned(),
+                detail: Some(e.to_string()),
+            })?;
     }
 
     Ok(json!({
@@ -5404,14 +5637,17 @@ async fn preview_proposal<S: SecretsContract>(
     check_len("proposal", &proposal_id, MAX_TASK_ID_BYTES)?;
 
     let mut g = governed.lock().await;
-    let proposal =
-        g.2.proposal(&proposal_id)
-            .map_err(task_fault)?
-            .ok_or_else(|| RequestError::NotFound {
-                reason: "proposal-not-found".to_owned(),
-                detail: Some(format!("no proposal {proposal_id:?}")),
-            })?;
-    if !proposal.is_pending() {
+    let (daemon, _secrets, tasks) = &mut *g;
+    let proposal = tasks
+        .proposal(&proposal_id)
+        .map_err(task_fault)?
+        .ok_or_else(|| RequestError::NotFound {
+            reason: "proposal-not-found".to_owned(),
+            detail: Some(format!("no proposal {proposal_id:?}")),
+        })?;
+    if !proposal.is_pending()
+        && !is_recoverable_approved_read_without_live_auth(daemon, tasks, &proposal)?
+    {
         return Err(RequestError::Conflict {
             reason: "proposal-not-pending".to_owned(),
             detail: Some("only a pending proposal can be previewed".to_owned()),
@@ -5442,8 +5678,8 @@ async fn preview_proposal<S: SecretsContract>(
             return Ok(preview);
         }
         let id =
-            g.0.challenges
-                .allocate(binding)
+            g.0.read_state_mut()
+                .allocate_challenge(binding)
                 .map_err(|e| RequestError::Conflict {
                     reason: "preview-challenge-unavailable".to_owned(),
                     detail: Some(e.to_string()),
@@ -5498,7 +5734,7 @@ fn monotonic_expiry(registry_now_ms: i64, wall_now_ms: i64, wall_expiry_ms: i64)
     if remaining <= 0 {
         return None;
     }
-    Some(registry_now_ms.saturating_add(remaining))
+    registry_now_ms.checked_add(remaining)
 }
 
 /// The capability this preview covers.
@@ -5608,6 +5844,9 @@ async fn approve<S: SecretsContract>(
     // cannot nominate its own approver: this line is the whole reason the approver field
     // is evidence rather than decoration. `issue_approval` independently refuses a
     // non-granting principal, so a future caller cannot quietly widen it.
+    let expires_at_ms = now_ms.checked_add(ttl_ms).ok_or_else(|| {
+        RequestError::Invalid("`ttl_ms` overflows approval expiry timestamp".to_owned())
+    })?;
     let record = orxnud_policy::issue_approval(
         actor,
         actor,
@@ -5615,7 +5854,7 @@ async fn approve<S: SecretsContract>(
         target,
         &canonical,
         now_ms,
-        now_ms.saturating_add(ttl_ms),
+        expires_at_ms,
         // Risk is not negotiated here. `authorise` derives risk from the capability's
         // *declaration* and ignores this field, so putting the declared risk here would
         // be a claim this method cannot make; it is recorded as the class the caller
@@ -5892,6 +6131,18 @@ fn schedule_fault(e: crate::task_service::TaskServiceError) -> RequestError {
     }
 }
 
+/// Revokes task-scoped read authorization only when the durable cancellation
+/// fence is present in the snapshot.
+///
+/// The revocation still goes through `GovernedReadState` and its verified proof;
+/// this helper only decides whether a fence exists, never grants one. It is kept
+/// in one place so every `task/cancel` outcome applies the same rule.
+fn revoke_if_durable_cancellation(daemon: &mut Daemon, row: &orxnud_store::task_repo::TaskRow) {
+    if row.cancel_requested_at_ms.is_some() || row.state == TaskState::Cancelled {
+        let _ = daemon.read_state_mut().revoke_cancelled_task(row);
+    }
+}
+
 async fn tasks<S: SecretsContract>(
     method: Method,
     request: &Request,
@@ -5901,7 +6152,7 @@ async fn tasks<S: SecretsContract>(
     let delegated_by = authenticated.user();
     let params = request.params.clone().unwrap_or(json!({}));
     let mut g = governed.lock().await;
-    let (_daemon, _secrets, tasks) = &mut *g;
+    let (daemon, _secrets, tasks) = &mut *g;
     let now = tasks.clock_now_ms();
 
     match method {
@@ -6002,22 +6253,100 @@ async fn tasks<S: SecretsContract>(
         Method::TaskCancel => {
             let id = required_str(&params, "id")?;
             check_len("id", &id, MAX_TASK_ID_BYTES)?;
-            // No worker identity: cancellation is a decision about the task, not a
-            // report from a lease holder, so requiring one would make an unclaimed
-            // task uncancellable. The engine owns that decision; this only asks.
-            //
-            // The reply is whatever the task is *now*. A cancel against an already
-            // terminal task is a no-op that succeeds, and reporting a hard-coded
-            // `cancelled` here would misreport a task that was already `completed`.
-            let row = tasks
-                .cancel_task(&TaskId::new(id), now)
-                .map_err(task_fault)?;
-            Ok(json!({
-                "task": task_json(&row),
-                // Derived from the state the daemon just reported, so a client can
-                // branch without re-deriving the engine's cancellable-state set.
-                "cancelled": row.state == TaskState::Cancelled,
-            }))
+            let task_id = TaskId::new(id);
+            match tasks.cancel_task_outcome(&task_id, now) {
+                Ok(crate::task_service::CancellationSuccess::Completed { task }) => {
+                    revoke_if_durable_cancellation(daemon, &task);
+                    // Phase C.1 F-01: booleans are derived from the validated
+                    // snapshot, never asserted independently of it.
+                    Ok(json!({
+                        "task": task_json(&task),
+                        "task_id": task.id.as_str(),
+                        "cancelled": task.state == TaskState::Cancelled,
+                        "cancel_requested": task.cancel_requested_at_ms.is_some(),
+                        "cancellation_outcome": orxnud_protocol::CancellationOutcome::Completed,
+                    }))
+                }
+                Ok(crate::task_service::CancellationSuccess::Requested { task }) => {
+                    // Transaction 1 committed; this snapshot is current and proves the
+                    // request but not terminal cancellation. Never say "cancelled".
+                    revoke_if_durable_cancellation(daemon, &task);
+                    Ok(json!({
+                        "task": task_json(&task),
+                        "task_id": task.id.as_str(),
+                        "cancelled": task.state == TaskState::Cancelled,
+                        "cancel_requested": task.cancel_requested_at_ms.is_some(),
+                        "cancellation_outcome": orxnud_protocol::CancellationOutcome::Requested,
+                        "detail": "cancellation request is durably recorded; the task has not reached the cancelled state",
+                    }))
+                }
+                Ok(crate::task_service::CancellationSuccess::AlreadyTerminal { task }) => {
+                    // No new request was recorded by this call. An already cancelled
+                    // task is truthfully completed; any other terminal state is a refusal.
+                    revoke_if_durable_cancellation(daemon, &task);
+                    let state_is_cancelled = task.state == TaskState::Cancelled;
+                    let outcome = if state_is_cancelled {
+                        orxnud_protocol::CancellationOutcome::Completed
+                    } else {
+                        orxnud_protocol::CancellationOutcome::Refused
+                    };
+                    Ok(json!({
+                        "task": task_json(&task),
+                        "task_id": task.id.as_str(),
+                        "cancelled": state_is_cancelled,
+                        "cancel_requested": task.cancel_requested_at_ms.is_some(),
+                        "cancellation_outcome": outcome,
+                        "detail": if state_is_cancelled {
+                            "the task was already cancelled"
+                        } else {
+                            "the task is already in a terminal state; no cancellation was requested by this call"
+                        },
+                    }))
+                }
+                Ok(crate::task_service::CancellationSuccess::Unknown {
+                    task_id,
+                    evidence,
+                    state_before_cancel_attempt,
+                }) => {
+                    // Phase C.1 F-03 / C.2 AUD-02: revocation authority is the
+                    // task service's typed evidence, minted only from a store
+                    // disposition establishing the durable commit — no bool,
+                    // no fabricated TaskRow. Absent evidence (unconfirmed
+                    // commit) claims no revocation.
+                    let request_known_committed = evidence.is_some();
+                    if let Some(evidence) = &evidence {
+                        daemon
+                            .read_state_mut()
+                            .revoke_committed_cancel_request(evidence);
+                    }
+                    // No fabricated snapshot and no invented booleans. `cancelled`
+                    // is absent on purpose so a client cannot read it as evidence.
+                    let mut reply = json!({
+                        "task_id": task_id.as_str(),
+                        "cancellation_outcome": orxnud_protocol::CancellationOutcome::Unknown,
+                        "cancel_request_known_committed": request_known_committed,
+                        "detail": "the cancellation outcome could not be confirmed; inspect the task before retrying",
+                    });
+                    if request_known_committed {
+                        reply["cancel_requested"] = json!(true);
+                    }
+                    // Phase C.1 F-12D: this is the state observed *before* the
+                    // cancel attempt, not a post-request observation — named so.
+                    if let Some(state) = state_before_cancel_attempt {
+                        reply["state_before_cancel_attempt"] = json!(state.as_wire_str());
+                    }
+                    Ok(reply)
+                }
+                Err(fault) => {
+                    // A refusal keeps its existing structured classification. If a
+                    // durable fence exists from an earlier request, preserve the
+                    // existing governed-state revocation.
+                    if let Ok(Some(row)) = tasks.task(&task_id) {
+                        revoke_if_durable_cancellation(daemon, &row);
+                    }
+                    Err(task_fault(fault))
+                }
+            }
         }
         Method::TaskPropose => {
             let task_id = required_str(&params, "task")?;
@@ -6109,6 +6438,39 @@ fn task_fault(fault: TaskFault) -> RequestError {
         TaskFault::Stopped => RequestError::Unavailable {
             reason: reason.to_owned(),
             detail: fault_detail,
+        },
+        TaskFault::Refused {
+            cause,
+            reason,
+            detail,
+        } => match cause {
+            orxnud_task::TaskCause::NotFound => RequestError::NotFound {
+                reason: reason.to_owned(),
+                detail: Some(detail),
+            },
+            orxnud_task::TaskCause::AlreadyExists | orxnud_task::TaskCause::Conflict => {
+                RequestError::Conflict {
+                    reason: reason.to_owned(),
+                    detail: Some(detail),
+                }
+            }
+            orxnud_task::TaskCause::Forbidden => RequestError::Forbidden {
+                reason: reason.to_owned(),
+                detail: Some(detail),
+            },
+            orxnud_task::TaskCause::Unavailable => RequestError::Unavailable {
+                reason: reason.to_owned(),
+                detail: Some(detail),
+            },
+            orxnud_task::TaskCause::InvalidInput => RequestError::Invalid(detail),
+            orxnud_task::TaskCause::Corrupt => RequestError::Internal {
+                fault: InternalFault::DurableStateCorrupt,
+                detail: fault_detail,
+            },
+            orxnud_task::TaskCause::Storage => RequestError::Internal {
+                fault: InternalFault::StorageUnavailable,
+                detail: fault_detail,
+            },
         },
         TaskFault::Engine { cause, detail } => match cause {
             orxnud_task::TaskCause::NotFound => RequestError::NotFound {
@@ -6362,9 +6724,10 @@ async fn dispatch<S: SecretsContract>(
             });
         };
         let digest = digest_hex(&approval.digest);
+        let mono_now = daemon.read_state().clock_now_ms();
         if !daemon
-            .read_authorizations
-            .claim(&digest, daemon.read_clock.now_ms())
+            .read_state_mut()
+            .claim_standalone_authorization(&digest, mono_now)
         {
             return Err(RequestError::Forbidden {
                 reason: "read-not-authorized".to_owned(),
@@ -6485,11 +6848,48 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "orxnud-adjudication-audit-retry-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-adjudication-audit-retry-{}",
+                std::process::id()
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared");
         let runtime = Runtime::build(paths, EmptySecrets, None)
             .await
@@ -6648,11 +7048,48 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "orxnud-adjudication-concurrent-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-adjudication-concurrent-{}",
+                std::process::id()
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared");
         let runtime = Runtime::build(paths, EmptySecrets, None)
             .await
@@ -6757,9 +7194,46 @@ mod tests {
             }
         }
 
-        let root =
-            std::env::temp_dir().join(format!("orxnud-adjudication-route-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = {
+            let base = std::env::temp_dir()
+                .join(format!("orxnud-adjudication-route-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared");
         let runtime = Runtime::build(paths, EmptySecrets, None)
             .await
@@ -6875,11 +7349,48 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "orxnud-install-ownership-runtime-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-install-ownership-runtime-{}",
+                std::process::id()
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared paths");
         let first = Runtime::build(paths.clone(), EmptySecrets, None)
             .await
@@ -6926,12 +7437,48 @@ mod tests {
             }
         }
 
-        let root = std::env::temp_dir().join(format!(
-            "orxnud-install-ownership-no-db-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("root");
+        let root = {
+            let base = std::env::temp_dir().join(format!(
+                "orxnud-install-ownership-no-db-{}",
+                std::process::id()
+            ));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let holder = crate::instance_ownership::InstanceOwnership::acquire(&root)
             .expect("an unrelated process holds ownership");
         let paths = crate::prepare_state_paths(Paths::under(&root)).expect("prepared paths");
@@ -7018,15 +7565,119 @@ mod tests {
             }
         }
 
+        fn ensure_test_fsread_binary() -> &'static std::path::Path {
+            static HELPER: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+            HELPER
+                .get_or_init(|| {
+                    let exe = std::env::current_exe().expect("locate current unit-test binary");
+                    let profile_dir = exe
+                        .ancestors()
+                        .find(|p| p.file_name().is_some_and(|n| n == "deps" || n == "build"))
+                        .and_then(|p| p.parent())
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| exe.parent().expect("exe parent").to_path_buf());
+                    let is_release = profile_dir
+                        .file_name()
+                        .is_some_and(|n| n == "release");
+                    let profile_name = if is_release { "release" } else { "debug" };
+                    let target_root = profile_dir
+                        .ancestors()
+                        .find(|p| p.join(".rustc_info.json").is_file() || p.join("CACHEDIR.TAG").is_file())
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| {
+                            profile_dir
+                                .parent()
+                                .expect("target directory")
+                                .to_path_buf()
+                        });
+                    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+                    let workspace_manifest = manifest_dir
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .expect("workspace root")
+                        .join("Cargo.toml");
+                    let bin_name = format!("orxnud-fsread{}", std::env::consts::EXE_SUFFIX);
+                    let helper_target_dir = target_root.join("test-fsread-target");
+                    let helper_path = helper_target_dir.join(profile_name).join(&bin_name);
+                    // Build into a dedicated helper target directory so running inside `cargo test`
+                    // never deadlocks on the outer Cargo build lock, and fail loudly if building fails.
+                    let mut cmd = std::process::Command::new("cargo");
+                    cmd.arg("build")
+                        .arg("--manifest-path")
+                        .arg(&workspace_manifest)
+                        .arg("--offline")
+                        .arg("--locked")
+                        .arg("--target-dir")
+                        .arg(&helper_target_dir)
+                        .arg("-p")
+                        .arg("orxnud-capability")
+                        .arg("--bin")
+                        .arg("orxnud-fsread");
+                    if is_release {
+                        cmd.arg("--release");
+                    }
+                    let output = cmd.output().expect("spawn cargo build for orxnud-fsread");
+                    assert!(
+                        output.status.success(),
+                        "cargo build for orxnud-fsread failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    assert!(
+                        helper_path.is_file(),
+                        "built orxnud-fsread helper is missing at {}",
+                        helper_path.display()
+                    );
+                    helper_path
+                })
+                .as_path()
+        }
+
         /// A disposable state root for one test.
         fn root(tag: &str) -> std::path::PathBuf {
-            let dir = std::env::temp_dir().join(format!(
-                "orxnud-daemon-capacity-{}-{tag}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("mkdir");
-            dir
+            {
+                let base = std::env::temp_dir().join(format!(
+                    "orxnud-daemon-capacity-{}-{tag}",
+                    std::process::id()
+                ));
+                let mut created = None;
+                for attempt in 0..64u32 {
+                    let candidate = if attempt == 0 {
+                        base.clone()
+                    } else {
+                        std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                    };
+                    let mut builder = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    match builder.create(&candidate) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mode = std::fs::metadata(&candidate)
+                                    .expect("workspace metadata")
+                                    .permissions()
+                                    .mode()
+                                    & 0o777;
+                                assert_eq!(
+                                    mode, 0o700,
+                                    "temp workspace must be private: {candidate:?}"
+                                );
+                            }
+                            created = Some(candidate);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                    }
+                }
+                created.expect("could not create a unique private temp dir")
+            }
         }
 
         /// A protocol request, built the way a client would send one.
@@ -7055,7 +7706,8 @@ mod tests {
             async fn start(tag: &str) -> Self {
                 let root = root(tag);
                 let paths = Paths::under(&root);
-                let mut daemon = Daemon::compose(PreparedPaths::unchecked(paths.clone()));
+                let mut daemon = Daemon::compose(PreparedPaths::unchecked(paths.clone()))
+                    .with_test_read_text_helper(ensure_test_fsread_binary());
                 daemon
                     .attach_durable_security_state(&paths.database)
                     .expect("durable security state");
@@ -7206,7 +7858,7 @@ mod tests {
 
             /// The registry's clock, in the registry's own domain.
             async fn registry_now(&self) -> i64 {
-                self.governed.lock().await.0.read_clock.now_ms()
+                self.governed.lock().await.0.read_state().clock_now_ms()
             }
         }
 
@@ -7218,35 +7870,22 @@ mod tests {
         /// by an operation that is not the one it names.
         #[test]
         fn an_armed_fault_is_not_seen_by_another_thread() {
-            arm_persistence_fault(PersistenceFault::ApprovalRow);
-            let seen = std::thread::spawn(|| {
-                // Another thread: neither the named operation nor the other one may
-                // see the fault this thread armed.
-                (
-                    persistence_fault(PersistenceFault::ApprovalRow),
-                    persistence_fault(PersistenceFault::ProposalDecision),
-                )
-            })
-            .join()
-            .expect("the other thread");
-            assert_eq!(
-                seen,
-                (false, false),
-                "an armed fault must not cross threads"
-            );
-            // The arming thread still has it.
-            assert!(persistence_fault(PersistenceFault::ApprovalRow));
-            // And it is consumed by the operation it names, exactly once.
-            assert!(take_persistence_fault(PersistenceFault::ApprovalRow));
+            arm_persistence_fault(PersistenceFault::AtomicApproval);
+            let seen = std::thread::spawn(|| persistence_fault(PersistenceFault::AtomicApproval))
+                .join()
+                .expect("the other thread");
+            assert!(!seen, "an armed fault must not cross threads");
+            assert!(persistence_fault(PersistenceFault::AtomicApproval));
+            assert!(take_persistence_fault(PersistenceFault::AtomicApproval));
             assert!(
-                !take_persistence_fault(PersistenceFault::ApprovalRow),
+                !take_persistence_fault(PersistenceFault::AtomicApproval),
                 "a fault must fire once"
             );
             clear_persistence_fault();
         }
 
-        /// A failure to write the approval row is refused, and leaves nothing
-        /// behind: no approval, no decision, and no dispatchable authorization.
+        /// A failure of the atomic approval write is refused, and leaves nothing behind:
+        /// no approval, no proposal decision, and no dispatchable authorization.
         #[tokio::test]
         async fn a_failed_approval_write_releases_the_reservation_and_writes_nothing() {
             let fixture = Fixture::start("approval-write").await;
@@ -7255,21 +7894,43 @@ mod tests {
             let registry_now = fixture.registry_now().await;
             {
                 let mut g = fixture.governed.lock().await;
+                let pre_binding = crate::read_dispatch_authorization::ReadAuthorizationBinding {
+                    task_id: TaskId::new("pre-existing-task"),
+                    proposal_id: "pre-existing-proposal".to_owned(),
+                    step_no: 1,
+                    attempt_no: 1,
+                    capability: READ_TEXT_CAPABILITY.to_owned(),
+                    target: Some("a.txt".to_owned()),
+                };
                 let reservation =
-                    g.0.read_authorizations
-                        .reserve(registry_now)
+                    g.0.read_state_mut()
+                        .reserve_authorization(
+                            pre_binding.clone(),
+                            "pre-existing-digest",
+                            registry_now,
+                            registry_now + 60_000,
+                        )
                         .expect("a reservation");
-                g.0.read_authorizations.activate(
-                    reservation,
-                    "pre-existing-digest".to_owned(),
-                    registry_now + 60_000,
-                );
+                g.0.read_state_mut()
+                    .activate_authorization(
+                        reservation,
+                        &pre_binding,
+                        "pre-existing-digest",
+                        registry_now,
+                    )
+                    .expect("activate");
             }
-            let live_before = fixture.governed.lock().await.0.read_authorizations.live();
+            let live_before = fixture
+                .governed
+                .lock()
+                .await
+                .0
+                .read_state()
+                .live_authorization_count();
 
-            // The write fails, at the write.
+            // The atomic approval fails.
             let challenge = fixture.challenge().await;
-            arm_persistence_fault(PersistenceFault::ApprovalRow);
+            arm_persistence_fault(PersistenceFault::AtomicApproval);
             let refused = approve_proposal(
                 &fixture.approval(&challenge),
                 &local_actor(),
@@ -7297,128 +7958,24 @@ mod tests {
             {
                 let mut g = fixture.governed.lock().await;
                 assert_eq!(
-                    g.0.read_authorizations.live(),
+                    g.0.read_state().live_authorization_count(),
                     live_before,
                     "the reservation must have been released"
                 );
                 assert_eq!(
-                    g.0.read_authorizations.reserved(),
+                    g.0.read_state().reserved_authorization_count(),
                     0,
                     "no reservation may be left behind"
                 );
                 assert!(
-                    g.0.read_authorizations
-                        .claim("pre-existing-digest", registry_now),
+                    g.0.read_state_mut()
+                        .claim_standalone_authorization("pre-existing-digest", registry_now),
                     "a pre-existing live authorization must survive"
                 );
             }
 
             // The challenge was consumed by the attempt, so a fresh preview is
             // required -- and with it, the retry succeeds.
-            let spent = approve_proposal(
-                &fixture.approval(&challenge),
-                &local_actor(),
-                &fixture.governed,
-                &Some(Arc::clone(&fixture.provider)),
-            )
-            .await
-            .expect_err("a spent challenge must not be accepted");
-            assert!(
-                matches!(&spent, RequestError::Conflict { reason, .. }
-                    if reason == "preview-challenge-invalid"),
-                "the challenge must be consumed by the attempt: {spent:?}"
-            );
-
-            let fresh = fixture.challenge().await;
-            let approved = approve_proposal(
-                &fixture.approval(&fresh),
-                &local_actor(),
-                &fixture.governed,
-                &Some(Arc::clone(&fixture.provider)),
-            )
-            .await
-            .expect("the retry with a fresh challenge must succeed");
-            assert!(
-                approved.get("approval").is_some(),
-                "the retry must issue an approval: {approved:?}"
-            );
-            assert_eq!(fixture.proposal_status(), "approved");
-            assert_eq!(fixture.approval_count(), 1);
-
-            let _ = std::fs::remove_dir_all(&fixture.root);
-        }
-
-        /// A failure to decide the proposal is refused, and the approval row that
-        /// had already been written is removed: an approval exists if and only if
-        /// its proposal was decided.
-        #[tokio::test]
-        async fn a_failed_proposal_decision_removes_the_approval_it_had_written() {
-            let fixture = Fixture::start("proposal-decision").await;
-
-            // One pre-existing live authorization, to prove it is not evicted.
-            let registry_now = fixture.registry_now().await;
-            {
-                let mut g = fixture.governed.lock().await;
-                let reservation =
-                    g.0.read_authorizations
-                        .reserve(registry_now)
-                        .expect("a reservation");
-                g.0.read_authorizations.activate(
-                    reservation,
-                    "pre-existing-digest".to_owned(),
-                    registry_now + 60_000,
-                );
-            }
-            let live_before = fixture.governed.lock().await.0.read_authorizations.live();
-
-            let challenge = fixture.challenge().await;
-            arm_persistence_fault(PersistenceFault::ProposalDecision);
-            let refused = approve_proposal(
-                &fixture.approval(&challenge),
-                &local_actor(),
-                &fixture.governed,
-                &Some(Arc::clone(&fixture.provider)),
-            )
-            .await
-            .expect_err("a failed decision must refuse the approval");
-            clear_persistence_fault();
-
-            assert!(
-                matches!(
-                    &refused,
-                    RequestError::Internal { .. } | RequestError::Conflict { .. }
-                ),
-                "a storage fault must not look like a policy decision: {refused:?}"
-            );
-
-            // The proposal was not decided, and the approval it had been given is
-            // gone: the two are the same statement.
-            assert_eq!(fixture.proposal_status(), "pending");
-            assert_eq!(
-                fixture.approval_count(),
-                0,
-                "an approval must not outlive the decision that failed"
-            );
-            assert_eq!(fixture.effect_count(), 0);
-
-            // The reservation was released, and no dispatchable entry exists.
-            {
-                let mut g = fixture.governed.lock().await;
-                assert_eq!(
-                    g.0.read_authorizations.live(),
-                    live_before,
-                    "the reservation must have been released"
-                );
-                assert_eq!(g.0.read_authorizations.reserved(), 0);
-                assert!(
-                    g.0.read_authorizations
-                        .claim("pre-existing-digest", registry_now),
-                    "a pre-existing live authorization must survive"
-                );
-            }
-
-            // The challenge was consumed, and a fresh one lets the retry through:
-            // the durable state permits it, because the failed attempt left none.
             let spent = approve_proposal(
                 &fixture.approval(&challenge),
                 &local_actor(),
@@ -7528,25 +8085,41 @@ mod tests {
 
             // Fill the registry through its own API, in its own clock domain: no
             // durable approval cycles, and nothing is evicted to make room.
-            let registry_now = governed.lock().await.0.read_clock.now_ms();
+            let registry_now = governed.lock().await.0.read_state().clock_now_ms();
             for index in 0..MAX_READ_AUTHORIZATIONS {
+                let binding = crate::read_dispatch_authorization::ReadAuthorizationBinding {
+                    task_id: TaskId::new(format!("synthetic-task-{index}")),
+                    proposal_id: format!("synthetic-proposal-{index}"),
+                    step_no: 1,
+                    attempt_no: 1,
+                    capability: READ_TEXT_CAPABILITY.to_owned(),
+                    target: Some("a.txt".to_owned()),
+                };
+                let digest_str = format!("synthetic-digest-{index}");
                 let reservation = governed
                     .lock()
                     .await
                     .0
-                    .read_authorizations
-                    .reserve(registry_now)
+                    .read_state_mut()
+                    .reserve_authorization(
+                        binding.clone(),
+                        &digest_str,
+                        registry_now,
+                        registry_now + 60_000,
+                    )
                     .expect("a reservation");
-                governed.lock().await.0.read_authorizations.activate(
-                    reservation,
-                    format!("synthetic-digest-{index}"),
-                    registry_now + 60_000,
-                );
+                governed
+                    .lock()
+                    .await
+                    .0
+                    .read_state_mut()
+                    .activate_authorization(reservation, &binding, &digest_str, registry_now)
+                    .expect("activate");
             }
             {
                 let g = governed.lock().await;
                 assert_eq!(
-                    g.0.read_authorizations.live(),
+                    g.0.read_state().live_authorization_count(),
                     MAX_READ_AUTHORIZATIONS,
                     "the registry must be full"
                 );
@@ -7625,13 +8198,13 @@ mod tests {
             {
                 let mut g = governed.lock().await;
                 assert_eq!(
-                    g.0.read_authorizations.live(),
+                    g.0.read_state().live_authorization_count(),
                     MAX_READ_AUTHORIZATIONS,
                     "a refused approval must not change the registry"
                 );
                 assert!(
-                    g.0.read_authorizations
-                        .claim("synthetic-digest-0", registry_now),
+                    g.0.read_state_mut()
+                        .claim_standalone_authorization("synthetic-digest-0", registry_now),
                     "a pre-existing live authorization must still be there"
                 );
             }
@@ -7661,6 +8234,3924 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn phase_a_cancel_requested_task_refuses_approval_before_reserving_or_writing() {
+            let fixture = Fixture::start("phase-a-cancel-approve").await;
+            let challenge = fixture.challenge().await;
+
+            // Simulate Tx1 durable cancel_requested_at_ms via an independent connection.
+            fixture
+                .state()
+                .execute(
+                    "UPDATE tasks SET cancel_requested_at_ms = 1234567 WHERE id = ?1;",
+                    [fixture.task_id.as_str()],
+                )
+                .expect("seed cancel request");
+
+            let refused = approve_proposal(
+                &fixture.approval(&challenge),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("cancelled task must refuse approval");
+
+            assert!(
+                matches!(
+                    &refused,
+                    RequestError::Conflict { reason, .. } if reason == "proposal-already-decided"
+                ),
+                "refusal must use safe wire reason recognised by orxnuctl: {refused:?}"
+            );
+            assert_eq!(fixture.proposal_status(), "pending");
+            assert_eq!(fixture.approval_count(), 0);
+            {
+                let g = fixture.governed.lock().await;
+                assert_eq!(g.0.read_state().reserved_authorization_count(), 0);
+                assert_eq!(g.0.read_state().live_authorization_count(), 0);
+            }
+
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        #[tokio::test]
+        async fn phase_a_execute_fences_null_binding_and_cancel_then_executes_committed_proposal() {
+            let root = root("phase-a-exec");
+            let paths = Paths::under(&root);
+            let mut daemon = Daemon::compose(PreparedPaths::unchecked(paths.clone()));
+            daemon
+                .attach_durable_security_state(&paths.database)
+                .expect("durable security state");
+            let mut tasks = TaskService::open(
+                &paths.database,
+                EngineLimits::default(),
+                &daemon.components().identity,
+            )
+            .expect("open task service");
+            daemon.start().expect("daemon starts");
+            let now = tasks.clock_now_ms();
+
+            let task_id = orxnud_domain::ids::TaskId::new("t-exec");
+            tasks
+                .create(
+                    &orxnud_store::task_repo::NewTask {
+                        id: task_id.clone(),
+                        kind: orxnud_domain::task_state::TaskKind::Workflow,
+                        priority: 0,
+                        max_attempts: 1,
+                        run_after_ms: now,
+                        schedule_id: None,
+                        fire_time_ms: None,
+                        catch_up: false,
+                        payload: None,
+                        max_steps: 1,
+                    },
+                    now,
+                )
+                .expect("create");
+            let claimed = tasks.claim_task(&task_id, "w1", now).expect("claim");
+            let prop = tasks
+                .propose_action(
+                    "p-wc",
+                    &task_id,
+                    "w1",
+                    claimed.claim_generation,
+                    &orxnud_domain::ids::CapabilityId::new("text/word-count"),
+                    None,
+                    r#"{"text":"alpha beta gamma"}"#,
+                    &local_actor(),
+                    now,
+                )
+                .expect("propose");
+            assert_eq!(prop.proposal_id, "p-wc");
+
+            let execution = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    paths.database.clone(),
+                    daemon.components().identity,
+                    30_000,
+                ),
+            });
+            let observations = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+            let governed = tokio::sync::Mutex::new((daemon, NoSecrets, tasks));
+
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": "p-wc",
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect("approve");
+
+            let exec_req = || {
+                request(
+                    "task/execute",
+                    serde_json::json!({
+                        "proposal": "p-wc",
+                        "worker": "w1",
+                    }),
+                )
+            };
+
+            let raw_conn = rusqlite::Connection::open(&paths.database).expect("raw sqlite");
+
+            // (a) Unbound legacy NULL proposal_id fails closed before spending.
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET proposal_id = NULL WHERE task_id = 't-exec';",
+                    [],
+                )
+                .expect("nullify proposal_id");
+            let err = execute_proposal(
+                &exec_req(),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("legacy NULL proposal_id must fail closed");
+            assert!(
+                matches!(
+                    &err,
+                    RequestError::Forbidden { reason, .. } if reason == "approval-proposal-mismatch"
+                ),
+                "unexpected error: {err:?}"
+            );
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET proposal_id = 'p-wc' WHERE task_id = 't-exec';",
+                    [],
+                )
+                .expect("restore proposal_id");
+
+            // (b) Cancel Tx1 after approval fences execution before spending or effect reservation.
+            raw_conn
+                .execute(
+                    "UPDATE tasks SET cancel_requested_at_ms = ?1 WHERE id = 't-exec';",
+                    [now + 1],
+                )
+                .expect("seed cancel tx1");
+            let cancelled = execute_proposal(
+                &exec_req(),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("cancel-requested task must refuse execute");
+            assert!(
+                matches!(&cancelled, RequestError::Conflict { .. }),
+                "expected conflict refusal, got {cancelled:?}"
+            );
+            let consumed_after_cancel: Option<i64> = raw_conn
+                .query_row(
+                    "SELECT consumed_at_ms FROM task_approvals WHERE task_id = 't-exec';",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read consumed");
+            assert!(consumed_after_cancel.is_none());
+            raw_conn
+                .execute(
+                    "UPDATE tasks SET cancel_requested_at_ms = NULL WHERE id = 't-exec';",
+                    [],
+                )
+                .expect("clear cancel");
+
+            // (c) Happy path executes from committed `began.proposal` and completes step 1.
+            let done = execute_proposal(
+                &exec_req(),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect("clean execute");
+            assert_eq!(done["verified"], serde_json::json!(true));
+            assert_eq!(done["proposal"]["proposal_id"], serde_json::json!("p-wc"));
+            assert_eq!(done["task"]["state"], serde_json::json!("completed"));
+
+            let consumed_after_ok: Option<i64> = raw_conn
+                .query_row(
+                    "SELECT consumed_at_ms FROM task_approvals WHERE task_id = 't-exec';",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read consumed");
+            assert!(consumed_after_ok.is_some());
+
+            drop(raw_conn);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn phase_a_task_service_startup_recovers_cancelled_tasks_and_preserves_effect_precedence() {
+            let root = root("phase-a-startup-recover");
+            let paths = Paths::under(&root);
+            std::fs::create_dir_all(paths.database.parent().expect("parent")).expect("mkdir");
+            let identity = orxnud_platform_fs::OsIdentity;
+            {
+                let mut tasks =
+                    TaskService::open(&paths.database, EngineLimits::default(), &identity)
+                        .expect("open 1");
+                let now = tasks.clock_now_ms();
+                for id in ["t-wait", "t-ext", "t-pend", "t-uncertain"] {
+                    tasks
+                        .create(
+                            &orxnud_store::task_repo::NewTask::new(
+                                orxnud_domain::ids::TaskId::new(id),
+                                orxnud_domain::task_state::TaskKind::Workflow,
+                                now,
+                            ),
+                            now,
+                        )
+                        .expect("create");
+                }
+                let cl = tasks
+                    .claim_task(&orxnud_domain::ids::TaskId::new("t-uncertain"), "w1", now)
+                    .expect("claim");
+                assert!(
+                    tasks
+                        .reserve_effect(
+                            "eff-uncertain",
+                            &orxnud_domain::ids::TaskId::new("t-uncertain"),
+                            "w1",
+                            cl.claim_generation,
+                            1,
+                            cl.attempt_no,
+                            "cap.write",
+                            false,
+                            now + 1,
+                        )
+                        .expect("reserve")
+                );
+            }
+            // Seed Tx1 cancel_requested_at_ms across non-terminal states via raw connection.
+            {
+                let conn = rusqlite::Connection::open(&paths.database).expect("raw sqlite");
+                conn.execute_batch(
+                    "UPDATE tasks SET state = 'waiting-for-user', cancel_requested_at_ms = 100 WHERE id = 't-wait';
+                     UPDATE tasks SET state = 'waiting-for-external', cancel_requested_at_ms = 100 WHERE id = 't-ext';
+                     UPDATE tasks SET attempts = max_attempts, cancel_requested_at_ms = 100 WHERE id = 't-pend';
+                     UPDATE tasks SET cancel_requested_at_ms = 100 WHERE id = 't-uncertain';",
+                )
+                .expect("seed cancel tx1");
+            }
+
+            // Reopen TaskService: startup recover() must converge all cancelled states and
+            // preserve NeedsVerification precedence on unresolved non-idempotent effects.
+            let mut tasks = TaskService::open(&paths.database, EngineLimits::default(), &identity)
+                .expect("reopen recovering");
+            for id in ["t-wait", "t-ext", "t-pend"] {
+                let row = tasks
+                    .task(&orxnud_domain::ids::TaskId::new(id))
+                    .expect("read")
+                    .expect("present");
+                assert_eq!(row.state, orxnud_domain::task_state::TaskState::Cancelled);
+                assert_eq!(row.cancel_requested_at_ms, Some(100));
+            }
+            let uncertain = tasks
+                .task(&orxnud_domain::ids::TaskId::new("t-uncertain"))
+                .expect("read")
+                .expect("present");
+            assert_eq!(
+                uncertain.state,
+                orxnud_domain::task_state::TaskState::NeedsVerification
+            );
+
+            // Phase C: after restart recovery a repeat request is truthfully an
+            // already-cancelled task, not a new cancellation and not uncertainty.
+            let repeated = tasks
+                .cancel_task_outcome(&orxnud_domain::ids::TaskId::new("t-wait"), 200)
+                .expect("repeat cancel after restart");
+            assert!(
+                matches!(
+                    repeated,
+                    crate::task_service::CancellationSuccess::AlreadyTerminal { ref task }
+                        if task.state == TaskState::Cancelled
+                            && task.cancel_requested_at_ms.is_some()
+                ),
+                "a recovered cancellation must stay terminal and identifiable: {repeated:?}"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test]
+        async fn phase_a_refusal_reasons_and_jsonrpc_wire_mapping_are_preserved() {
+            let root_dir = root("phase-a-refusal-wire");
+            let paths = Paths::under(&root_dir);
+            let mut daemon = Daemon::compose(PreparedPaths::unchecked(paths.clone()));
+            daemon
+                .attach_durable_security_state(&paths.database)
+                .expect("durable security state");
+            let mut tasks = TaskService::open(
+                &paths.database,
+                EngineLimits::default(),
+                &daemon.components().identity,
+            )
+            .expect("open task service");
+            daemon.start().expect("daemon starts");
+            let now = tasks.clock_now_ms();
+
+            for (id, prop_id) in [
+                ("t-valid", "p-valid"),
+                ("t-miss", "p-miss"),
+                ("t-legacy", "p-legacy"),
+                ("t-other-prop", "p-other-prop"),
+                ("t-cancel", "p-cancel"),
+                ("t-exp", "p-exp"),
+                ("t-cons", "p-cons"),
+                ("t-concluded-init", "p-concluded-init"),
+                ("t-concluded-exp", "p-concluded-exp"),
+            ] {
+                let tid = orxnud_domain::ids::TaskId::new(id);
+                tasks
+                    .create(
+                        &orxnud_store::task_repo::NewTask {
+                            id: tid.clone(),
+                            kind: orxnud_domain::task_state::TaskKind::Workflow,
+                            priority: 0,
+                            max_attempts: 1,
+                            run_after_ms: now,
+                            schedule_id: None,
+                            fire_time_ms: None,
+                            catch_up: false,
+                            payload: None,
+                            max_steps: 1,
+                        },
+                        now,
+                    )
+                    .expect("create");
+                let cl = tasks.claim_task(&tid, "w1", now).expect("claim");
+                tasks
+                    .propose_action(
+                        prop_id,
+                        &tid,
+                        "w1",
+                        cl.claim_generation,
+                        &orxnud_domain::ids::CapabilityId::new("text/word-count"),
+                        None,
+                        r#"{"text":"one two"}"#,
+                        &local_actor(),
+                        now,
+                    )
+                    .expect("propose");
+            }
+
+            let governed = tokio::sync::Mutex::new((daemon, NoSecrets, tasks));
+            let execution = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    paths.database.clone(),
+                    {
+                        let g = governed.lock().await;
+                        g.0.components().identity
+                    },
+                    30_000,
+                ),
+            });
+            let observations = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+
+            let rpc_err_json = |err: RequestError| -> serde_json::Value {
+                serde_json::to_value(err.to_rpc()).expect("serialize rpc error")
+            };
+            let assert_wire = |err: RequestError, code: i32, reason: &str| {
+                let response = Response::err(RequestId::Number(1), err.to_rpc());
+                let frame = serde_json::to_value(&response).expect("serialize json-rpc frame");
+                assert_eq!(frame["jsonrpc"], serde_json::json!("2.0"), "{frame}");
+                assert_eq!(frame["error"]["code"], serde_json::json!(code), "{frame}");
+                assert_eq!(
+                    frame["error"]["data"]["reason"],
+                    serde_json::json!(reason),
+                    "wire reason: {frame}"
+                );
+                let raw_rpc = rpc_err_json(err);
+                assert_eq!(raw_rpc["code"], serde_json::json!(code));
+                assert_eq!(raw_rpc["data"]["reason"], serde_json::json!(reason));
+            };
+
+            // 1. proposal-not-found
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-unknown", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("missing proposal");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::RESOURCE_NOT_FOUND.code(),
+                "proposal-not-found",
+            );
+
+            // 2. approval-expired (ttl_ms == 0)
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-exp", "ttl_ms": 0}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("expired ttl");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-expired",
+            );
+
+            // 3. approval-already-valid
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-valid", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect("first approval");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-valid", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("live duplicate");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-already-valid",
+            );
+
+            // 4. proposal-already-decided on cancelled task
+            {
+                let mut g = governed.lock().await;
+                g.2.cancel_task(&orxnud_domain::ids::TaskId::new("t-cancel"), now + 1)
+                    .expect("cancel");
+            }
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-cancel", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("cancelled");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::CONFLICT.code(),
+                "proposal-already-decided",
+            );
+
+            // 5a. Genuinely absent approval row for an approved proposal retains `approval-not-found`.
+            let raw_conn = rusqlite::Connection::open(&paths.database).expect("raw sqlite");
+            raw_conn
+                .execute(
+                    "UPDATE task_proposals SET status = 'approved', decided_at_ms = ?1 WHERE proposal_id = 'p-miss';",
+                    [now],
+                )
+                .expect("seed missing row");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-miss", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("missing approval row");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-not-found",
+            );
+
+            // 5b. Existing NULL-bound legacy approval row (both expired and unexpired) maps to
+            //     `approval-proposal-mismatch`, NEVER `approval-not-found` or `approval-already-valid`.
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-legacy", "ttl_ms": 1}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect("seed legacy");
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET proposal_id = NULL, expires_at_ms = 0 WHERE task_id = 't-legacy';",
+                    [],
+                )
+                .expect("nullify expired legacy proposal_id");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-legacy", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("expired NULL-bound legacy row");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-proposal-mismatch",
+            );
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET expires_at_ms = ?1 WHERE task_id = 't-legacy';",
+                    [now + 60_000],
+                )
+                .expect("make NULL-bound legacy row unexpired");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-legacy", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("unexpired NULL-bound legacy row");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-proposal-mismatch",
+            );
+
+            // 5c. Existing approval row bound to a different non-NULL proposal_id (both expired
+            //     and unexpired) maps to `approval-proposal-mismatch`.
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-other-prop", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect("seed other-prop");
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET proposal_id = 'p-someone-else', expires_at_ms = 0 WHERE task_id = 't-other-prop';",
+                    [],
+                )
+                .expect("rebind to other expired proposal");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-other-prop", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("expired other-proposal row");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-proposal-mismatch",
+            );
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET expires_at_ms = ?1 WHERE task_id = 't-other-prop';",
+                    [now + 60_000],
+                )
+                .expect("make other-proposal row unexpired");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-other-prop", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("unexpired other-proposal row");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-proposal-mismatch",
+            );
+
+            // 6a. proposal-already-decided after task completion, and approval-already-consumed when
+            //     reset to an incomplete step (`steps_completed = 0`) with consumed approval row.
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-cons", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect("approve cons");
+            execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": "p-cons", "worker": "w1"}),
+                ),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect("execute cons");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-cons", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("consumed approval");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::CONFLICT.code(),
+                "proposal-already-decided",
+            );
+            // Reset task to waiting-for-user on an incomplete step (`steps_completed = 0`) while
+            // keeping the consumed `consumed_at_ms` row: yields FORBIDDEN + `approval-already-consumed`.
+            raw_conn
+                .execute(
+                    "UPDATE tasks SET state = 'waiting-for-user', steps_completed = 0 WHERE id = 't-cons';",
+                    [],
+                )
+                .expect("reset t-cons to incomplete waiting step");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-cons", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("waiting task with consumed approval");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-already-consumed",
+            );
+
+            // 6b. Already-concluded step (`steps_completed >= step_no`, BOTH initial pending proposal
+            //     without approval row AND expired-replacement approved proposal) maps to
+            //     FORBIDDEN + `step-already-completed` without fabricating consumed_at_ms.
+            raw_conn
+                .execute(
+                    "UPDATE tasks SET max_steps = 2, steps_completed = 1 WHERE id = 't-concluded-init';",
+                    [],
+                )
+                .expect("advance t-concluded-init steps_completed");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-concluded-init", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("concluded step initial approval");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "step-already-completed",
+            );
+
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-concluded-exp", "ttl_ms": 1}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect("seed concluded-exp");
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET expires_at_ms = 0 WHERE task_id = 't-concluded-exp';",
+                    [],
+                )
+                .expect("expire concluded-exp");
+            raw_conn
+                .execute(
+                    "UPDATE tasks SET max_steps = 2, steps_completed = 1 WHERE id = 't-concluded-exp';",
+                    [],
+                )
+                .expect("advance t-concluded-exp steps_completed");
+            let err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-concluded-exp", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed,
+                &None,
+            )
+            .await
+            .expect_err("concluded step expired replacement");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "step-already-completed",
+            );
+
+            // Direct mapper verification for every store refusal variant (store race / TOCTOU).
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::AlreadyConsumed {
+                        consumed_at_ms: now,
+                    },
+                ),
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-already-consumed",
+            );
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::AlreadyValid {
+                        expires_at_ms: now + 60_000,
+                    },
+                ),
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-already-valid",
+            );
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::StepAlreadyConcluded {
+                        step_no: 1,
+                        steps_completed: 1,
+                    },
+                ),
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "step-already-completed",
+            );
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::ProposalAlreadyDecided {
+                        status: "rejected".to_owned(),
+                    },
+                ),
+                orxnud_protocol::RpcErrorCode::CONFLICT.code(),
+                "proposal-already-decided",
+            );
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::ApprovalNotFound,
+                ),
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-not-found",
+            );
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::ApprovalProposalMismatch {
+                        found_proposal_id: None,
+                        expected_proposal_id: "p-1".to_owned(),
+                    },
+                ),
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-proposal-mismatch",
+            );
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::ApprovalProposalMismatch {
+                        found_proposal_id: Some("p-other".to_owned()),
+                        expected_proposal_id: "p-1".to_owned(),
+                    },
+                ),
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-proposal-mismatch",
+            );
+            assert_wire(
+                map_proposal_approval_refusal(
+                    orxnud_store::task_repo::ProposalApprovalRefusal::ApprovalActionMismatch {
+                        detail: "existing approval action tuple does not match proposal".to_owned(),
+                    },
+                ),
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-action-mismatch",
+            );
+
+            // 7. Store `ApprovalBindingMismatch` reasons must survive both `approve_proposal` and
+            //    execution binding paths with exact taxonomy separation:
+            //    - proposer_json / authority_root / proposal_id -> `approval-proposal-mismatch`
+            //    - step_no / attempt_no -> `approval-step-mismatch`
+            //    - capability / target / params -> `approval-action-mismatch`
+            //    - digest / issued_at_ms / expires_at_ms -> `approval-digest-mismatch`
+            let (orig_issued_at_ms, orig_expires_at_ms) = {
+                let mut g = governed.lock().await;
+                let tid_v = orxnud_domain::ids::TaskId::new("t-valid");
+                let stored_prop =
+                    g.2.proposal("p-valid")
+                        .expect("read proposal")
+                        .expect("present");
+                let stored_ap =
+                    g.2.engine()
+                        .approval_for(&tid_v, 1, 1)
+                        .expect("read approval")
+                        .expect("present");
+                let base_ap = orxnud_store::task_repo::ApprovalRow {
+                    task_id: tid_v.clone(),
+                    attempt_no: 1,
+                    step_no: 1,
+                    digest_hex: "aa".repeat(32),
+                    capability: "text/word-count".to_owned(),
+                    target: None,
+                    params: r#"{"text":"one two"}"#.to_owned(),
+                    issued_at_ms: now,
+                    expires_at_ms: now + 60_000,
+                    consumed_at_ms: None,
+                    proposal_id: Some("p-valid".to_owned()),
+                };
+                for (tamper_prop_proposer, tamper_prop_auth, bad_ap, expected_reason) in [
+                    (
+                        None,
+                        None,
+                        orxnud_store::task_repo::ApprovalRow {
+                            proposal_id: Some("p-wrong".to_owned()),
+                            ..base_ap.clone()
+                        },
+                        "approval-proposal-mismatch",
+                    ),
+                    (
+                        Some(r#"{"kind":"ai","model":"rogue"}"#),
+                        None,
+                        base_ap.clone(),
+                        "approval-proposal-mismatch",
+                    ),
+                    (
+                        None,
+                        Some(Some("wrong-root")),
+                        base_ap.clone(),
+                        "approval-proposal-mismatch",
+                    ),
+                    (
+                        None,
+                        None,
+                        orxnud_store::task_repo::ApprovalRow {
+                            step_no: 2,
+                            ..base_ap.clone()
+                        },
+                        "approval-step-mismatch",
+                    ),
+                    (
+                        None,
+                        None,
+                        orxnud_store::task_repo::ApprovalRow {
+                            capability: "filesystem/write-text".to_owned(),
+                            ..base_ap.clone()
+                        },
+                        "approval-action-mismatch",
+                    ),
+                    (
+                        None,
+                        None,
+                        orxnud_store::task_repo::ApprovalRow {
+                            target: Some("evil.txt".to_owned()),
+                            ..base_ap.clone()
+                        },
+                        "approval-action-mismatch",
+                    ),
+                    (
+                        None,
+                        None,
+                        orxnud_store::task_repo::ApprovalRow {
+                            params: r#"{"text":"tampered"}"#.to_owned(),
+                            ..base_ap
+                        },
+                        "approval-action-mismatch",
+                    ),
+                ] {
+                    let auth = tamper_prop_auth.unwrap_or(stored_prop.authority_root.as_deref());
+                    let expected_prop = orxnud_store::task_repo::ExpectedProposalBinding {
+                        proposal_id: "p-valid",
+                        task_id: &tid_v,
+                        step_no: 1,
+                        attempt_no: 1,
+                        capability: &bad_ap.capability,
+                        target: bad_ap.target.as_deref(),
+                        params: &bad_ap.params,
+                        proposer_json: tamper_prop_proposer.unwrap_or(&stored_prop.proposer_json),
+                        authority_root: auth,
+                    };
+                    let fault =
+                        g.2.approve_proposal(&expected_prop, &bad_ap, now)
+                            .expect_err("binding mismatch must fail");
+                    assert_wire(
+                        map_approve_proposal_fault(fault),
+                        orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                        expected_reason,
+                    );
+                }
+
+                // Also verify execution-begin binding path maps origin & authority mismatches to
+                // `approval-proposal-mismatch`, while step & action mismatches retain their
+                // exact wire reasons on the JSON-RPC frame (`task_fault`).
+                let base_exec = orxnud_store::task_repo::ExpectedExecutionApproval {
+                    proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                        proposal_id: "p-valid",
+                        task_id: &tid_v,
+                        step_no: 1,
+                        attempt_no: 1,
+                        capability: "text/word-count",
+                        target: None,
+                        params: r#"{"text":"one two"}"#,
+                        proposer_json: &stored_prop.proposer_json,
+                        authority_root: stored_prop.authority_root.as_deref(),
+                    },
+                    approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                        task_id: &tid_v,
+                        step_no: 1,
+                        attempt_no: 1,
+                        proposal_id: "p-valid",
+                        capability: "text/word-count",
+                        target: None,
+                        params: r#"{"text":"one two"}"#,
+                        digest_hex: &stored_ap.digest_hex,
+                        issued_at_ms: stored_ap.issued_at_ms,
+                        expires_at_ms: stored_ap.expires_at_ms,
+                    },
+                };
+                let mut bad_digest_hex = stored_ap.digest_hex.clone();
+                bad_digest_hex.replace_range(
+                    ..2,
+                    if stored_ap.digest_hex.starts_with("ff") {
+                        "00"
+                    } else {
+                        "ff"
+                    },
+                );
+                for (tampered_exec, expected_reason) in [
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                                proposer_json: r#"{"kind":"ai"}"#,
+                                ..base_exec.proposal
+                            },
+                            ..base_exec
+                        },
+                        "approval-proposal-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                                authority_root: Some("wrong-root"),
+                                ..base_exec.proposal
+                            },
+                            ..base_exec
+                        },
+                        "approval-proposal-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                                step_no: 2,
+                                ..base_exec.proposal
+                            },
+                            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                                step_no: 2,
+                                ..base_exec.approval
+                            },
+                        },
+                        "approval-step-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                                capability: "filesystem/write-text",
+                                ..base_exec.proposal
+                            },
+                            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                                capability: "filesystem/write-text",
+                                ..base_exec.approval
+                            },
+                        },
+                        "approval-action-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                                target: Some("evil.txt"),
+                                ..base_exec.proposal
+                            },
+                            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                                target: Some("evil.txt"),
+                                ..base_exec.approval
+                            },
+                        },
+                        "approval-action-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            proposal: orxnud_store::task_repo::ExpectedExecutionProposal {
+                                params: r#"{"text":"tampered"}"#,
+                                ..base_exec.proposal
+                            },
+                            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                                params: r#"{"text":"tampered"}"#,
+                                ..base_exec.approval
+                            },
+                        },
+                        "approval-action-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                                digest_hex: &bad_digest_hex,
+                                ..base_exec.approval
+                            },
+                            ..base_exec
+                        },
+                        "approval-digest-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                                issued_at_ms: stored_ap.issued_at_ms - 1,
+                                ..base_exec.approval
+                            },
+                            ..base_exec
+                        },
+                        "approval-digest-mismatch",
+                    ),
+                    (
+                        orxnud_store::task_repo::ExpectedExecutionApproval {
+                            approval: orxnud_store::task_repo::ExpectedApprovalBinding {
+                                expires_at_ms: stored_ap.expires_at_ms + 1,
+                                ..base_exec.approval
+                            },
+                            ..base_exec
+                        },
+                        "approval-digest-mismatch",
+                    ),
+                ] {
+                    let fault =
+                        g.2.begin_execution_spending_approval(&tampered_exec, "w1", now)
+                            .expect_err("execution binding mismatch must fail");
+                    assert_wire(
+                        task_fault(fault),
+                        orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                        expected_reason,
+                    );
+                }
+                (stored_ap.issued_at_ms, stored_ap.expires_at_ms)
+            };
+
+            // 8. `execute_proposal` preserves `approval-digest-mismatch` (tampered expiry,
+            //    issued_at_ms, and digest) and `approval-proposal-mismatch` on JSON-RPC wire.
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET expires_at_ms = ?1 WHERE task_id = 't-valid';",
+                    [orig_expires_at_ms + 1000],
+                )
+                .expect("tamper expires_at_ms");
+            let err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": "p-valid", "worker": "w1"}),
+                ),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("tampered expires_at_ms execution must fail");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-digest-mismatch",
+            );
+
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET expires_at_ms = ?1, issued_at_ms = ?2 WHERE task_id = 't-valid';",
+                    [orig_expires_at_ms, orig_issued_at_ms - 1],
+                )
+                .expect("tamper issued_at_ms");
+            let err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": "p-valid", "worker": "w1"}),
+                ),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("tampered issued_at_ms execution must fail");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-digest-mismatch",
+            );
+
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET issued_at_ms = ?1, digest = zeroblob(32) WHERE task_id = 't-valid';",
+                    [orig_issued_at_ms],
+                )
+                .expect("tamper digest");
+            let err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": "p-valid", "worker": "w1"}),
+                ),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("tampered digest execution must fail");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-digest-mismatch",
+            );
+
+            raw_conn
+                .execute(
+                    "UPDATE task_approvals SET proposal_id = NULL WHERE task_id = 't-valid';",
+                    [],
+                )
+                .expect("nullify valid row");
+            let err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": "p-valid", "worker": "w1"}),
+                ),
+                &local_actor(),
+                &governed,
+                None,
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("unbound execution must fail");
+            assert_wire(
+                err,
+                orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                "approval-proposal-mismatch",
+            );
+
+            drop(raw_conn);
+            let _ = std::fs::remove_dir_all(&root_dir);
+        }
+
+        #[tokio::test]
+        async fn phase_a_initial_approval_event_failure_rolls_back_and_releases_read_reservation() {
+            let fixture = Fixture::start("phase-a-event-rollback").await;
+            let registry_now = fixture.registry_now().await;
+            {
+                let mut g = fixture.governed.lock().await;
+                let base_binding = crate::read_dispatch_authorization::ReadAuthorizationBinding {
+                    task_id: TaskId::new("baseline-task"),
+                    proposal_id: "baseline-proposal".to_owned(),
+                    step_no: 1,
+                    attempt_no: 1,
+                    capability: READ_TEXT_CAPABILITY.to_owned(),
+                    target: Some("a.txt".to_owned()),
+                };
+                let res =
+                    g.0.read_state_mut()
+                        .reserve_authorization(
+                            base_binding.clone(),
+                            "baseline-digest",
+                            registry_now,
+                            registry_now + 60_000,
+                        )
+                        .expect("reserve baseline");
+                g.0.read_state_mut()
+                    .activate_authorization(res, &base_binding, "baseline-digest", registry_now)
+                    .expect("activate");
+            }
+            let live_before = fixture
+                .governed
+                .lock()
+                .await
+                .0
+                .read_state()
+                .live_authorization_count();
+
+            // Inject a real SQLite failure right after `INSERT INTO task_approvals` and
+            // `UPDATE task_proposals` when appending the `action-approved` audit event.
+            fixture
+                .state()
+                .execute_batch(
+                    "CREATE TRIGGER test_fail_action_approved
+                     BEFORE INSERT ON task_events
+                     WHEN NEW.kind = 'action-approved'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected action-approved failure');
+                     END;",
+                )
+                .expect("install event trigger");
+
+            let challenge = fixture.challenge().await;
+            let refused = approve_proposal(
+                &fixture.approval(&challenge),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("event failure must abort atomic approval");
+            let wire = serde_json::to_value(refused.to_rpc()).expect("rpc");
+            assert_eq!(
+                wire["code"],
+                serde_json::json!(orxnud_protocol::RpcErrorCode::INTERNAL_ERROR.code())
+            );
+
+            // Both durable mutations rolled back together.
+            assert_eq!(fixture.approval_count(), 0);
+            assert_eq!(fixture.proposal_status(), "pending");
+            let decided_at_ms: Option<i64> = fixture
+                .state()
+                .query_row(
+                    "SELECT decided_at_ms FROM task_proposals WHERE proposal_id = ?1;",
+                    [&fixture.proposal_id],
+                    |r| r.get(0),
+                )
+                .expect("read decided_at_ms");
+            assert!(
+                decided_at_ms.is_none(),
+                "decided_at_ms must roll back to NULL"
+            );
+            let approved_events: i64 = fixture
+                .state()
+                .query_row(
+                    "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND kind = 'action-approved';",
+                    [fixture.task_id.to_string()],
+                    |r| r.get(0),
+                )
+                .expect("count events");
+            assert_eq!(approved_events, 0);
+
+            {
+                let g = fixture.governed.lock().await;
+                assert_eq!(g.0.read_state().reserved_authorization_count(), 0);
+                assert_eq!(g.0.read_state().live_authorization_count(), live_before);
+            }
+
+            // Drop the fault trigger and confirm a valid retry commits cleanly.
+            fixture
+                .state()
+                .execute_batch("DROP TRIGGER test_fail_action_approved;")
+                .expect("drop event trigger");
+            let fresh = fixture.challenge().await;
+            let approved = approve_proposal(
+                &fixture.approval(&fresh),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("retry after event rollback must succeed");
+            assert_eq!(
+                approved["proposal"]["status"],
+                serde_json::json!("approved")
+            );
+            assert_eq!(fixture.approval_count(), 1);
+            assert_eq!(fixture.proposal_status(), "approved");
+            {
+                let g = fixture.governed.lock().await;
+                assert_eq!(g.0.read_state().reserved_authorization_count(), 0);
+                assert_eq!(g.0.read_state().live_authorization_count(), live_before + 1);
+            }
+
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        fn rpc_code_and_reason(err: RequestError) -> (i32, Option<String>) {
+            let rpc = err.to_rpc();
+            let reason = rpc
+                .data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            (rpc.code.code(), reason)
+        }
+
+        #[tokio::test]
+        async fn phase_b_monotonic_expiry_and_deadline_overflows_reject_before_reserve_or_write() {
+            // Direct unit checks on `monotonic_expiry`.
+            assert_eq!(monotonic_expiry(100, 1_000, 1_500), Some(600));
+            assert_eq!(monotonic_expiry(100, 1_000, 1_000), None);
+            assert_eq!(monotonic_expiry(100, 1_000, 999), None);
+            assert_eq!(monotonic_expiry(100, -10, i64::MAX), None);
+            assert_eq!(
+                monotonic_expiry(i64::MAX - 5, 1_000, 1_010),
+                None,
+                "overflowing monotonic deadline addition must return None rather than saturating"
+            );
+
+            // Handler checks: wall-clock overflow (`i64::MAX`) and zero TTL refuse cleanly before
+            // reserving capacity or mutating durable state.
+            let fixture = Fixture::start("phase-b-deadlines").await;
+            for (ttl, expected_code, expected_reason) in [
+                (
+                    i64::MAX,
+                    orxnud_protocol::RpcErrorCode::INVALID_REQUEST.code(),
+                    "invalid-request",
+                ),
+                (
+                    0,
+                    orxnud_protocol::RpcErrorCode::FORBIDDEN.code(),
+                    "approval-expired",
+                ),
+            ] {
+                let challenge = fixture.challenge().await;
+                let err = approve_proposal(
+                    &request(
+                        "capability/approve",
+                        serde_json::json!({
+                            "proposal": fixture.proposal_id,
+                            "challenge": challenge,
+                            "confirmed": true,
+                            "ttl_ms": ttl,
+                        }),
+                    ),
+                    &local_actor(),
+                    &fixture.governed,
+                    &Some(Arc::clone(&fixture.provider)),
+                )
+                .await
+                .expect_err("overflow/expired ttl must refuse");
+                let (code, reason) = rpc_code_and_reason(err);
+                assert_eq!(code, expected_code);
+                assert_eq!(reason.as_deref(), Some(expected_reason));
+                assert_eq!(fixture.approval_count(), 0);
+                assert_eq!(fixture.proposal_status(), "pending");
+                let g = fixture.governed.lock().await;
+                assert_eq!(g.0.read_state().reserved_authorization_count(), 0);
+                assert_eq!(g.0.read_state().live_authorization_count(), 0);
+            }
+
+            // Standalone `capability/approve` (`approve`) also rejects `i64::MAX` overflow cleanly.
+            let standalone_err = approve(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "capability": "filesystem/write-text",
+                        "target": "a.txt",
+                        "params": {"path": "a.txt", "contents": "hi"},
+                        "ttl_ms": i64::MAX,
+                    }),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("standalone approve must reject ttl overflow");
+            assert_eq!(
+                rpc_code_and_reason(standalone_err).0,
+                orxnud_protocol::RpcErrorCode::INVALID_REQUEST.code()
+            );
+
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        #[tokio::test]
+        async fn phase_b_execute_preserves_read_auth_when_db_spend_fails_and_blocks_without_live_auth()
+         {
+            let fixture = Fixture::start("phase-b-exec-order").await;
+            std::fs::create_dir_all(fixture.paths.workspace()).expect("create workspace");
+            std::fs::write(fixture.paths.workspace().join("a.txt"), b"secret-phase-b")
+                .expect("write workspace read target");
+
+            let challenge = fixture.challenge().await;
+            let approved = approve_proposal(
+                &fixture.approval(&challenge),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve read");
+            let digest_str = approved["approval"]["digest"]
+                .as_str()
+                .expect("digest")
+                .to_owned();
+            let prop_row = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&fixture.proposal_id)
+                .expect("read proposal")
+                .expect("present");
+            let read_binding = read_auth_binding_for_proposal(&prop_row);
+
+            let execution = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    fixture.paths.database.clone(),
+                    {
+                        let g = fixture.governed.lock().await;
+                        g.0.components().identity
+                    },
+                    30_000,
+                ),
+            });
+            let observations = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+
+            // Inject failure inside `begin_execution_spending_approval` when setting `consumed_at_ms`.
+            fixture
+                .state()
+                .execute_batch(
+                    "CREATE TRIGGER test_fail_spend_approval
+                     BEFORE UPDATE ON task_approvals
+                     WHEN NEW.consumed_at_ms IS NOT NULL
+                     BEGIN
+                         SELECT RAISE(ABORT, 'injected spend failure');
+                     END;",
+                )
+                .expect("install spend failure trigger");
+
+            let failed = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": fixture.proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("spend failure must refuse execution");
+            assert_eq!(
+                rpc_code_and_reason(failed).0,
+                orxnud_protocol::RpcErrorCode::INTERNAL_ERROR.code(),
+            );
+
+            // Live read authorization and unconsumed durable approval must BOTH survive!
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert_eq!(g.0.read_state().live_authorization_count(), 1);
+                assert!(
+                    g.0.read_state_mut().has_live_authorization(
+                        &digest_str,
+                        &read_binding,
+                        mono_now
+                    ),
+                    "live read authorization must NOT be consumed when DB spend fails"
+                );
+                let ap =
+                    g.2.engine()
+                        .approval_for(&fixture.task_id, prop_row.step_no, prop_row.attempt_no)
+                        .expect("read ap")
+                        .expect("ap");
+                assert!(ap.consumed_at_ms.is_none());
+            }
+
+            // Drop the trigger -> execution reaches dispatch, spends approval & consumes live auth once!
+            fixture
+                .state()
+                .execute_batch("DROP TRIGGER test_fail_spend_approval;")
+                .expect("drop spend trigger");
+            let val = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": fixture.proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+                &execution,
+            )
+            .await
+            .expect("drop spend trigger must allow real orxnud-fsread dispatch");
+            assert_eq!(val["verified"], serde_json::json!(true), "{val}");
+            assert_eq!(val["result"], serde_json::json!("verified"), "{val}");
+            assert_eq!(val["step"]["completed"], serde_json::json!(1), "{val}");
+            assert_eq!(
+                val["task"]["state"],
+                serde_json::json!("completed"),
+                "{val}"
+            );
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert_eq!(g.0.read_state().live_authorization_count(), 0);
+                assert!(!g.0.read_state_mut().has_live_authorization(
+                    &digest_str,
+                    &read_binding,
+                    mono_now
+                ));
+                let ap =
+                    g.2.engine()
+                        .approval_for(&fixture.task_id, prop_row.step_no, prop_row.attempt_no)
+                        .expect("read ap")
+                        .expect("ap");
+                assert!(ap.consumed_at_ms.is_some());
+                let eff_status: String = fixture
+                    .state()
+                    .query_row(
+                        "SELECT status FROM task_effects WHERE task_id = ?1;",
+                        [fixture.task_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .expect("effect settled status");
+                assert_eq!(eff_status, "observed");
+                let step_status: String = fixture
+                    .state()
+                    .query_row(
+                        "SELECT status FROM task_step_results WHERE task_id = ?1 AND step_no = ?2;",
+                        rusqlite::params![fixture.task_id.as_str(), prop_row.step_no],
+                        |r| r.get(0),
+                    )
+                    .expect("step result status");
+                assert_eq!(step_status, "verified");
+            }
+            {
+                let obs_now = fixture.governed.lock().await.2.clock_now_ms();
+                let mut obs = observations.lock().expect("observations mutex");
+                assert_eq!(
+                    obs.len(),
+                    1,
+                    "expected 1 retained observation from real fsread"
+                );
+                let released = obs.take_for(
+                    &fixture.task_id,
+                    2,
+                    &ProviderIdentity::new("https://api.example.invalid/v1", "test-model"),
+                    obs_now,
+                    1024,
+                );
+                assert_eq!(released.len(), 1);
+                assert_eq!(released[0].path, "a.txt");
+                assert_eq!(released[0].bytes, b"secret-phase-b");
+            }
+
+            // Missing in-memory authorization refuses BEFORE durable approval spend.
+            let task2_id = TaskId::new("t-missing-auth");
+            let claim_gen2;
+            {
+                let mut g = fixture.governed.lock().await;
+                let now = g.2.clock_now_ms();
+                g.2.create(
+                    &orxnud_store::task_repo::NewTask {
+                        id: task2_id.clone(),
+                        kind: orxnud_domain::task_state::TaskKind::Workflow,
+                        priority: 0,
+                        max_attempts: 1,
+                        run_after_ms: now,
+                        schedule_id: None,
+                        fire_time_ms: None,
+                        catch_up: false,
+                        payload: None,
+                        max_steps: 1,
+                    },
+                    now,
+                )
+                .expect("create t2");
+                claim_gen2 =
+                    g.2.claim_task(&task2_id, "w2", now)
+                        .expect("claim t2")
+                        .claim_generation;
+            }
+            let prop2 = ai_propose(
+                &request(
+                    "task/ai-propose",
+                    serde_json::json!({
+                        "task": "t-missing-auth",
+                        "worker": "w2",
+                        "claim_generation": claim_gen2
+                    }),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+            )
+            .await
+            .expect("propose t2");
+            let pid2 = prop2["proposal"]["proposal_id"]
+                .as_str()
+                .expect("pid2")
+                .to_owned();
+            let preview2 = preview_proposal(
+                &request("capability/preview", serde_json::json!({"proposal": pid2})),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("preview2");
+            let ch2 = preview2["preview"]["challenge"].as_str().expect("ch2");
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": pid2,
+                        "challenge": ch2,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve2");
+            // Drop in-memory token (simulating daemon restart) so durable row exists while memory auth is absent.
+            fixture
+                .governed
+                .lock()
+                .await
+                .0
+                .read_state_mut()
+                .drop_live_for_restart_test(&task2_id);
+            let missing_err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": pid2, "worker": "w2"}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("missing in-memory read auth must refuse");
+            assert_eq!(
+                rpc_code_and_reason(missing_err).1.as_deref(),
+                Some("read-not-authorized")
+            );
+            {
+                let g = fixture.governed.lock().await;
+                let ap2 =
+                    g.2.engine()
+                        .approval_for(&task2_id, 1, 1)
+                        .expect("read ap2")
+                        .expect("ap2");
+                assert!(
+                    ap2.consumed_at_ms.is_none(),
+                    "durable approval must NOT be consumed when read auth is missing"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        #[tokio::test]
+        async fn phase_b_task_cancel_revokes_only_target_task_across_tx1_failure_and_preserves_pre_tx1_refusal()
+         {
+            let fixture = Fixture::start("phase-b-cancel").await;
+            let observations = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+
+            // Task A (fixture.task_id) gets an approved read -> live ReadAuthorization + a pending challenge.
+            let ch_a_init = fixture.challenge().await;
+            let ap_a = approve_proposal(
+                &fixture.approval(&ch_a_init),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve task A");
+            let digest_a = ap_a["approval"]["digest"].as_str().expect("da").to_owned();
+            let prop_a = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&fixture.proposal_id)
+                .expect("read prop a")
+                .expect("prop a");
+            let binding_a = read_auth_binding_for_proposal(&prop_a);
+
+            // Also allocate an extra challenge directly bound to Task A so we can assert challenge revocation on Tx1-only cancel.
+            let extra_challenge_binding_a =
+                expected_challenge_binding(&prop_a, Some(&fixture.provider), &local_actor())
+                    .expect("challenge binding A");
+            let extra_challenge_a = fixture
+                .governed
+                .lock()
+                .await
+                .0
+                .read_state_mut()
+                .allocate_challenge(extra_challenge_binding_a.clone())
+                .expect("allocate extra challenge A");
+
+            // Task B gets a live ReadAuthorization AND a pending preview challenge.
+            let task_b = TaskId::new("t-cancel-b");
+            let claim_gen_b;
+            {
+                let mut g = fixture.governed.lock().await;
+                let now = g.2.clock_now_ms();
+                g.2.create(
+                    &orxnud_store::task_repo::NewTask {
+                        id: task_b.clone(),
+                        kind: orxnud_domain::task_state::TaskKind::Workflow,
+                        priority: 0,
+                        max_attempts: 2,
+                        run_after_ms: now,
+                        schedule_id: None,
+                        fire_time_ms: None,
+                        catch_up: false,
+                        payload: None,
+                        max_steps: 2,
+                    },
+                    now,
+                )
+                .expect("create b");
+                claim_gen_b =
+                    g.2.claim_task(&task_b, "wb", now)
+                        .expect("claim b")
+                        .claim_generation;
+            }
+            let prop_b_res = ai_propose(
+                &request(
+                    "task/ai-propose",
+                    serde_json::json!({"task": "t-cancel-b", "worker": "wb", "claim_generation": claim_gen_b}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+            )
+            .await
+            .expect("propose b");
+            let pid_b = prop_b_res["proposal"]["proposal_id"]
+                .as_str()
+                .expect("pid_b")
+                .to_owned();
+            let prev_b = preview_proposal(
+                &request("capability/preview", serde_json::json!({"proposal": pid_b})),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("preview b");
+            let ch_b = prev_b["preview"]["challenge"]
+                .as_str()
+                .expect("ch_b")
+                .to_owned();
+            let prop_b = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&pid_b)
+                .expect("read prop b")
+                .expect("prop b");
+            let binding_b = read_auth_binding_for_proposal(&prop_b);
+            // Also give Task B a second challenge so one remains in memory while B is active.
+            let ch_b_pending = fixture
+                .governed
+                .lock()
+                .await
+                .0
+                .read_state_mut()
+                .allocate_challenge(
+                    expected_challenge_binding(&prop_b, Some(&fixture.provider), &local_actor())
+                        .expect("binding b"),
+                )
+                .expect("alloc b2");
+
+            // 1. Pre-Tx1 cancel refusal (`EffectOutcomeUnresolved`) must preserve both auth & challenge.
+            fixture
+                .state()
+                .execute(
+                    "INSERT INTO task_effects (idempotency_key, task_id, attempt_no, step_key, status, reserved_at_ms)
+                     VALUES ('eff-pre-tx1', 't-fault', 1, 'step-1', 'pending', 1000);",
+                    [],
+                )
+                .expect("seed unresolved effect");
+            let refused_pre_tx1 = tasks(
+                Method::TaskCancel,
+                &request("task/cancel", serde_json::json!({"id": "t-fault"})),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect_err("unresolved effect refuses before Tx1");
+            assert_eq!(
+                rpc_code_and_reason(refused_pre_tx1).0,
+                orxnud_protocol::RpcErrorCode::CONFLICT.code()
+            );
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    g.0.read_state_mut()
+                        .has_live_authorization(&digest_a, &binding_a, mono_now),
+                    "pre-Tx1 refusal must preserve live read authorization"
+                );
+            }
+            // Also clean up synthetic effect row so Tx1 can commit cleanly next.
+            fixture
+                .state()
+                .execute(
+                    "DELETE FROM task_effects WHERE idempotency_key = 'eff-pre-tx1';",
+                    [],
+                )
+                .expect("remove unresolved effect");
+
+            // 2. Tx1 commits (`cancel_requested_at_ms` set) while Tx2 fails (`state = 'cancelled'` trigger):
+            //    the daemon must return a truthful partial outcome and MUST revoke Task A's read
+            //    authorizations & challenges while leaving Task B's intact.
+            fixture
+                .state()
+                .execute_batch(
+                    "CREATE TRIGGER test_fail_cancel_tx2
+                     BEFORE UPDATE ON tasks
+                     WHEN NEW.state = 'cancelled'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated tx2 failure');
+                     END;",
+                )
+                .expect("install tx2 cancel trigger");
+            let tx2_partial = tasks(
+                Method::TaskCancel,
+                &request("task/cancel", serde_json::json!({"id": "t-fault"})),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("Tx2 failure after a committed request is a partial outcome, not an error");
+            assert_eq!(
+                tx2_partial["cancellation_outcome"],
+                serde_json::json!("cancellation-requested")
+            );
+            assert_eq!(tx2_partial["cancel_requested"], serde_json::json!(true));
+            assert_eq!(tx2_partial["cancelled"], serde_json::json!(false));
+            assert_eq!(
+                tx2_partial["task"]["state"],
+                serde_json::json!("waiting-for-user")
+            );
+            let (tx1_ts, state_after): (Option<i64>, String) = fixture
+                .state()
+                .query_row(
+                    "SELECT cancel_requested_at_ms, state FROM tasks WHERE id = 't-fault';",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("read task A state");
+            assert!(tx1_ts.is_some(), "Tx1 must have durably committed");
+            assert_eq!(state_after, "waiting-for-user");
+
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    !g.0.read_state_mut()
+                        .has_live_authorization(&digest_a, &binding_a, mono_now),
+                    "Tx1-committed cancel must revoke Task A's in-memory read authorization"
+                );
+                assert_eq!(
+                    g.0.read_state_mut()
+                        .redeem_challenge(&extra_challenge_a, &extra_challenge_binding_a),
+                    Err(crate::read_approval_challenge::ChallengeError::Unknown),
+                    "Tx1-committed cancel must revoke Task A's pending challenge"
+                );
+                // Task B's challenge survived!
+                let ch_b_binding =
+                    expected_challenge_binding(&prop_b, Some(&fixture.provider), &local_actor())
+                        .expect("binding b");
+                assert_eq!(
+                    g.0.read_state_mut()
+                        .redeem_challenge(&ch_b_pending, &ch_b_binding),
+                    Ok(()),
+                    "Task B's challenge must survive Task A cancellation"
+                );
+            }
+
+            // Task B can still redeem `ch_b`, approve, and hold a live ReadAuthorization.
+            let ap_b = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": pid_b,
+                        "challenge": ch_b,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("Task B approves cleanly after Task A cancellation");
+            let digest_b = ap_b["approval"]["digest"].as_str().expect("db").to_owned();
+
+            // Complete cancellation on Task A after dropping trigger (idempotent revocation).
+            fixture
+                .state()
+                .execute_batch("DROP TRIGGER test_fail_cancel_tx2;")
+                .expect("drop tx2 cancel trigger");
+            let ok_cancel = tasks(
+                Method::TaskCancel,
+                &request("task/cancel", serde_json::json!({"id": "t-fault"})),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("idempotent retry cancel");
+            assert_eq!(ok_cancel["cancelled"], serde_json::json!(true));
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    g.0.read_state_mut()
+                        .has_live_authorization(&digest_b, &binding_b, mono_now),
+                    "Task B live authorization must remain intact"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        /// Phase C: a committed cancellation request whose follow-up transaction fails is
+        /// a *partial* outcome, not an error that hides the durable request. The response
+        /// must be truthful about what committed and must not claim terminal cancellation.
+        #[tokio::test]
+        async fn phase_c_partial_cancellation_is_reported_as_requested_not_completed_or_failed() {
+            let fixture = Fixture::start("phase-c-partial").await;
+            std::fs::create_dir_all(fixture.paths.workspace()).expect("create workspace");
+            std::fs::write(fixture.paths.workspace().join("a.txt"), b"phase-c-secret")
+                .expect("write workspace target");
+
+            let challenge = fixture.challenge().await;
+            let approved = approve_proposal(
+                &fixture.approval(&challenge),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve read");
+            let digest = approved["approval"]["digest"]
+                .as_str()
+                .expect("digest")
+                .to_owned();
+            let prop = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&fixture.proposal_id)
+                .expect("read proposal")
+                .expect("present");
+            let binding = read_auth_binding_for_proposal(&prop);
+
+            // Tx2 fails *after* tx1 has durably committed `cancel_requested_at_ms`.
+            fixture
+                .state()
+                .execute_batch(
+                    "CREATE TRIGGER test_fail_cancel_tx2
+                     BEFORE UPDATE ON tasks
+                     WHEN NEW.state = 'cancelled'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated tx2 failure');
+                     END;",
+                )
+                .expect("install tx2 trigger");
+
+            let reply = tasks(
+                Method::TaskCancel,
+                &request(
+                    "task/cancel",
+                    serde_json::json!({"id": fixture.task_id.to_string()}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("partial cancellation is a distinct, successful outcome");
+
+            assert_eq!(
+                reply["cancellation_outcome"],
+                serde_json::json!("cancellation-requested")
+            );
+            assert_eq!(reply["cancel_requested"], serde_json::json!(true));
+            assert_eq!(reply["cancelled"], serde_json::json!(false));
+            assert_eq!(
+                reply["task"]["state"],
+                serde_json::json!("waiting-for-user")
+            );
+            assert_eq!(
+                reply["task_id"],
+                serde_json::json!(fixture.task_id.as_str())
+            );
+
+            let (requested_at, state): (Option<i64>, String) = fixture
+                .state()
+                .query_row(
+                    "SELECT cancel_requested_at_ms, state FROM tasks WHERE id = ?1;",
+                    [fixture.task_id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("read durable cancellation state");
+            assert!(requested_at.is_some(), "tx1 must have committed");
+            assert_eq!(state, "waiting-for-user", "tx2 must not have committed");
+
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    !g.0.read_state_mut()
+                        .has_live_authorization(&digest, &binding, mono_now),
+                    "a committed cancellation request must still revoke task-bound auth"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        /// Completed and already-terminal outcomes must both come from the persisted
+        /// state, not from the fact that a `task/cancel` RPC succeeded.
+        #[tokio::test]
+        async fn phase_c_completed_and_terminal_cancellation_report_truthful_outcomes() {
+            let fixture = Fixture::start("phase-c-completed").await;
+            let first = tasks(
+                Method::TaskCancel,
+                &request(
+                    "task/cancel",
+                    serde_json::json!({"id": fixture.task_id.to_string()}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("cancel pending task");
+            assert_eq!(
+                first["cancellation_outcome"],
+                serde_json::json!("cancellation-completed")
+            );
+            assert_eq!(first["cancelled"], serde_json::json!(true));
+            assert_eq!(first["cancel_requested"], serde_json::json!(true));
+            assert_eq!(first["task"]["state"], serde_json::json!("cancelled"));
+
+            // A repeat is truthfully "already cancelled", with no new event.
+            let events_before: i64 = fixture
+                .state()
+                .query_row(
+                    "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND kind = 'cancelled';",
+                    [fixture.task_id.as_str()],
+                    |r| r.get(0),
+                )
+                .expect("count cancelled events");
+            let again = tasks(
+                Method::TaskCancel,
+                &request(
+                    "task/cancel",
+                    serde_json::json!({"id": fixture.task_id.to_string()}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("repeat cancel");
+            assert_eq!(
+                again["cancellation_outcome"],
+                serde_json::json!("cancellation-completed")
+            );
+            assert_eq!(again["cancelled"], serde_json::json!(true));
+            let events_after: i64 = fixture
+                .state()
+                .query_row(
+                    "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND kind = 'cancelled';",
+                    [fixture.task_id.as_str()],
+                    |r| r.get(0),
+                )
+                .expect("count cancelled events");
+            assert_eq!(events_before, events_after, "no duplicate terminal event");
+
+            // An already-completed task is refused in a successful, truthful response.
+            let other = TaskId::new("t-phase-c-completed");
+            {
+                let mut g = fixture.governed.lock().await;
+                let now = g.2.clock_now_ms();
+                g.2.create(
+                    &orxnud_store::task_repo::NewTask {
+                        id: other.clone(),
+                        kind: orxnud_domain::task_state::TaskKind::Workflow,
+                        priority: 0,
+                        max_attempts: 1,
+                        run_after_ms: now,
+                        schedule_id: None,
+                        fire_time_ms: None,
+                        catch_up: false,
+                        payload: None,
+                        max_steps: 1,
+                    },
+                    now,
+                )
+                .expect("create other");
+                let claimed = g.2.claim_task(&other, "wc", now).expect("claim other");
+                g.2.complete_task(
+                    &other,
+                    "wc",
+                    claimed.claim_generation,
+                    now,
+                    TaskState::Completed,
+                )
+                .expect("complete other");
+            }
+            let refused = tasks(
+                Method::TaskCancel,
+                &request("task/cancel", serde_json::json!({"id": other.to_string()})),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("terminal no-op stays a successful response");
+            assert_eq!(
+                refused["cancellation_outcome"],
+                serde_json::json!("cancellation-refused")
+            );
+            assert_eq!(refused["cancelled"], serde_json::json!(false));
+            assert_eq!(refused["cancel_requested"], serde_json::json!(false));
+            assert_eq!(refused["task"]["state"], serde_json::json!("completed"));
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        /// A known commit followed by an unreadable snapshot is uncertainty, not a
+        /// fabricated task and not a false `cancelled` boolean.
+        #[tokio::test]
+        async fn phase_c_unknown_outcome_never_fabricates_a_snapshot_or_booleans() {
+            let fixture = Fixture::start("phase-c-unknown").await;
+            arm_persistence_fault(PersistenceFault::CancelSnapshotRead);
+            let unknown = tasks(
+                Method::TaskCancel,
+                &request(
+                    "task/cancel",
+                    serde_json::json!({"id": fixture.task_id.to_string()}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("uncertainty is a distinct successful outcome");
+            assert_eq!(
+                unknown["cancellation_outcome"],
+                serde_json::json!("cancellation-outcome-unknown")
+            );
+            assert_eq!(
+                unknown["task_id"],
+                serde_json::json!(fixture.task_id.as_str())
+            );
+            assert_eq!(
+                unknown["cancel_request_known_committed"],
+                serde_json::json!(true)
+            );
+            assert_eq!(unknown["cancel_requested"], serde_json::json!(true));
+            assert!(
+                unknown.get("cancelled").is_none(),
+                "no invented cancelled boolean"
+            );
+            assert!(unknown.get("task").is_none(), "no fabricated task snapshot");
+
+            // No automatic retry happened: one cancel-requested event only.
+            let requested_events: i64 = fixture
+                .state()
+                .query_row(
+                    "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND kind = 'cancel-requested';",
+                    [fixture.task_id.as_str()],
+                    |r| r.get(0),
+                )
+                .expect("count request events");
+            assert_eq!(
+                requested_events, 1,
+                "an unknown outcome must not be retried"
+            );
+
+            // Explicit inspection through the existing API resolves the current state.
+            let listed = tasks(
+                Method::TaskList,
+                &request("task/list", json!({})),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("task/list");
+            let found = listed["tasks"]
+                .as_array()
+                .expect("array")
+                .iter()
+                .find(|t| t["id"] == json!(fixture.task_id.as_str()))
+                .expect("task present");
+            assert_eq!(found["state"], json!("cancelled"));
+            assert!(
+                !found["cancel_requested_at_ms"].is_null(),
+                "the durable request must be visible through inspection"
+            );
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        /// Phase C.1 F-03: when Tx1's commit is known but the snapshot read
+        /// fails, the Unknown outcome must still revoke the cancelled task's
+        /// in-memory authorizations and challenges (by task id, no fabricated
+        /// row), while an unrelated task's authority survives.
+        #[tokio::test]
+        async fn phase_c1_unknown_with_known_commit_revokes_only_target_task() {
+            let fixture = Fixture::start("phase-c1-unknown-revoke").await;
+            let observations = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+
+            // Task A: live read authorization + an extra pending challenge.
+            let ch_a_init = fixture.challenge().await;
+            let ap_a = approve_proposal(
+                &fixture.approval(&ch_a_init),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve task A");
+            let digest_a = ap_a["approval"]["digest"].as_str().expect("da").to_owned();
+            let prop_a = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&fixture.proposal_id)
+                .expect("read prop a")
+                .expect("prop a");
+            let binding_a = read_auth_binding_for_proposal(&prop_a);
+            let extra_binding_a =
+                expected_challenge_binding(&prop_a, Some(&fixture.provider), &local_actor())
+                    .expect("challenge binding A");
+            let extra_challenge_a = fixture
+                .governed
+                .lock()
+                .await
+                .0
+                .read_state_mut()
+                .allocate_challenge(extra_binding_a.clone())
+                .expect("allocate extra challenge A");
+
+            // Task B: created, claimed, proposed, previewed, approved.
+            let task_b = TaskId::new("t-c1-b");
+            let claim_gen_b;
+            {
+                let mut g = fixture.governed.lock().await;
+                let now = g.2.clock_now_ms();
+                g.2.create(
+                    &orxnud_store::task_repo::NewTask {
+                        id: task_b.clone(),
+                        kind: orxnud_domain::task_state::TaskKind::Workflow,
+                        priority: 0,
+                        max_attempts: 2,
+                        run_after_ms: now,
+                        schedule_id: None,
+                        fire_time_ms: None,
+                        catch_up: false,
+                        payload: None,
+                        max_steps: 2,
+                    },
+                    now,
+                )
+                .expect("create b");
+                claim_gen_b =
+                    g.2.claim_task(&task_b, "wb", now)
+                        .expect("claim b")
+                        .claim_generation;
+            }
+            let prop_b_res = ai_propose(
+                &request(
+                    "task/ai-propose",
+                    serde_json::json!({"task": "t-c1-b", "worker": "wb", "claim_generation": claim_gen_b}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+            )
+            .await
+            .expect("propose b");
+            let pid_b = prop_b_res["proposal"]["proposal_id"]
+                .as_str()
+                .expect("pid_b")
+                .to_owned();
+            let prev_b = preview_proposal(
+                &request("capability/preview", serde_json::json!({"proposal": pid_b})),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("preview b");
+            let ch_b = prev_b["preview"]["challenge"]
+                .as_str()
+                .expect("ch_b")
+                .to_owned();
+            let ap_b = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": pid_b,
+                        "challenge": ch_b,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve b");
+            let digest_b = ap_b["approval"]["digest"].as_str().expect("db").to_owned();
+            let prop_b = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&pid_b)
+                .expect("read prop b")
+                .expect("prop b");
+            let binding_b = read_auth_binding_for_proposal(&prop_b);
+            let pending_challenge_b = fixture
+                .governed
+                .lock()
+                .await
+                .0
+                .read_state_mut()
+                .allocate_challenge(
+                    expected_challenge_binding(&prop_b, Some(&fixture.provider), &local_actor())
+                        .expect("binding b pending"),
+                )
+                .expect("alloc b pending");
+            let binding_b_pending =
+                expected_challenge_binding(&prop_b, Some(&fixture.provider), &local_actor())
+                    .expect("binding b pending 2");
+
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    g.0.read_state_mut()
+                        .has_live_authorization(&digest_a, &binding_a, mono_now)
+                );
+                assert!(
+                    g.0.read_state_mut()
+                        .has_live_authorization(&digest_b, &binding_b, mono_now)
+                );
+            }
+
+            // Tx1 commits; the follow-up snapshot read is injected away.
+            arm_persistence_fault(PersistenceFault::CancelSnapshotRead);
+            let unknown = tasks(
+                Method::TaskCancel,
+                &request(
+                    "task/cancel",
+                    serde_json::json!({"id": fixture.task_id.to_string()}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &fixture.governed,
+            )
+            .await
+            .expect("unknown is a distinct successful outcome");
+            assert_eq!(
+                unknown["cancellation_outcome"],
+                serde_json::json!("cancellation-outcome-unknown")
+            );
+            assert_eq!(
+                unknown["cancel_request_known_committed"],
+                serde_json::json!(true)
+            );
+            assert!(unknown.get("task").is_none(), "no fabricated snapshot");
+
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    !g.0.read_state_mut()
+                        .has_live_authorization(&digest_a, &binding_a, mono_now),
+                    "known-commit Unknown must revoke task A's authorization"
+                );
+                assert_eq!(
+                    g.0.read_state_mut()
+                        .redeem_challenge(&extra_challenge_a, &extra_binding_a),
+                    Err(crate::read_approval_challenge::ChallengeError::Unknown),
+                    "known-commit Unknown must revoke task A's challenge"
+                );
+                assert!(
+                    g.0.read_state_mut()
+                        .has_live_authorization(&digest_b, &binding_b, mono_now),
+                    "task B's authorization must survive"
+                );
+                assert_eq!(
+                    g.0.read_state_mut()
+                        .redeem_challenge(&pending_challenge_b, &binding_b_pending),
+                    Ok(()),
+                    "task B's challenge must survive"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&fixture.root);
+        }
+
+        #[tokio::test]
+        async fn phase_b_restart_recovery_reauthorizes_approved_read_and_preserves_security_fences()
+        {
+            let fixture = Fixture::start("phase-b-restart-rec").await;
+            std::fs::create_dir_all(fixture.paths.workspace()).expect("create workspace");
+            std::fs::write(fixture.paths.workspace().join("a.txt"), b"recovered-read")
+                .expect("write workspace target");
+
+            // 1. Approve AI read on daemon #1.
+            let ch1 = fixture.challenge().await;
+            let ap1 = approve_proposal(
+                &fixture.approval(&ch1),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("initial AI read approval");
+            let d1 = ap1["approval"]["digest"].as_str().expect("d1").to_owned();
+            assert_eq!(
+                fixture
+                    .governed
+                    .lock()
+                    .await
+                    .0
+                    .read_state()
+                    .live_authorization_count(),
+                1
+            );
+
+            // Also seed an approved write proposal (t-write-rec) and a human read proposal (t-human-rec) on the same DB.
+            let (write_pid, human_read_pid) = {
+                let mut g = fixture.governed.lock().await;
+                let now = g.2.clock_now_ms();
+                for id in ["t-write-rec", "t-human-rec"] {
+                    g.2.create(
+                        &orxnud_store::task_repo::NewTask {
+                            id: TaskId::new(id),
+                            kind: orxnud_domain::task_state::TaskKind::Workflow,
+                            priority: 0,
+                            max_attempts: 1,
+                            run_after_ms: now,
+                            schedule_id: None,
+                            fire_time_ms: None,
+                            catch_up: false,
+                            payload: None,
+                            max_steps: 1,
+                        },
+                        now,
+                    )
+                    .expect("create task");
+                }
+                let cw =
+                    g.2.claim_task(&TaskId::new("t-write-rec"), "ww", now)
+                        .expect("cw");
+                let pw =
+                    g.2.engine_mut()
+                        .propose_action(
+                            "p-write-rec",
+                            &TaskId::new("t-write-rec"),
+                            "ww",
+                            cw.claim_generation,
+                            &orxnud_domain::CapabilityId::new("filesystem/write-text"),
+                            Some("w.txt"),
+                            r#"{"path":"w.txt","contents":"x"}"#,
+                            &local_actor(),
+                            now,
+                        )
+                        .expect("pw");
+                let ch_r =
+                    g.2.claim_task(&TaskId::new("t-human-rec"), "wh", now)
+                        .expect("chr");
+                let phr =
+                    g.2.engine_mut()
+                        .propose_action(
+                            "p-human-rec",
+                            &TaskId::new("t-human-rec"),
+                            "wh",
+                            ch_r.claim_generation,
+                            &orxnud_domain::CapabilityId::new("filesystem/read-text"),
+                            Some("a.txt"),
+                            r#"{"path":"a.txt"}"#,
+                            &local_actor(),
+                            now,
+                        )
+                        .expect("phr");
+                (pw.proposal_id, phr.proposal_id)
+            };
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": write_pid, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve write");
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": human_read_pid, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve human read");
+
+            // Drop daemon #1 and restart fresh daemon #2 on the SAME database (empty memory registries).
+            let paths = fixture.paths.clone();
+            let provider = Arc::clone(&fixture.provider);
+            let task_id = fixture.task_id.clone();
+            let proposal_id = fixture.proposal_id.clone();
+            drop(fixture);
+
+            let mut daemon2 = Daemon::compose(PreparedPaths::unchecked(paths.clone()))
+                .with_test_read_text_helper(ensure_test_fsread_binary());
+            daemon2
+                .attach_durable_security_state(&paths.database)
+                .expect("reattach security state");
+            let tasks2 = TaskService::open(
+                &paths.database,
+                EngineLimits::default(),
+                &daemon2.components().identity,
+            )
+            .expect("reopen task service");
+            daemon2.start().expect("daemon2 start");
+            let governed2 = tokio::sync::Mutex::new((daemon2, NoSecrets, tasks2));
+            let execution2 = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    paths.database.clone(),
+                    governed2.lock().await.0.components().identity,
+                    30_000,
+                ),
+            });
+            let observations2 = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+
+            // 2. Old approval before recovery must NOT execute (`read-not-authorized`) and stays unconsumed.
+            let pre_exec_err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &governed2,
+                Some(&provider),
+                &observations2,
+                &execution2,
+            )
+            .await
+            .expect_err("restarted daemon must refuse unrecovered read execution");
+            assert_eq!(
+                rpc_code_and_reason(pre_exec_err).1.as_deref(),
+                Some("read-not-authorized")
+            );
+
+            // 3. Non-read approved proposal NEVER opens recovery preview or approval.
+            let write_prev_err = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": write_pid}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("write proposal stays closed to recovery preview");
+            assert_eq!(
+                rpc_code_and_reason(write_prev_err).1.as_deref(),
+                Some("proposal-not-pending")
+            );
+            let write_app_err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": write_pid, "confirmed": true, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("unexpired write stays non-replaceable after restart");
+            assert_eq!(
+                rpc_code_and_reason(write_app_err).1.as_deref(),
+                Some("approval-already-valid")
+            );
+
+            // 4. Recovery for AI read requires fresh challenge + explicit `confirmed: true`.
+            let without_challenge = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": proposal_id, "confirmed": true, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("recovery approve without challenge fails");
+            assert_eq!(
+                rpc_code_and_reason(without_challenge).1.as_deref(),
+                Some("read-approval-requires-a-preview-challenge")
+            );
+
+            let prev_rec1 = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": proposal_id}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect("recovery preview succeeds");
+            assert_eq!(
+                prev_rec1["preview"]["requires_confirmation"],
+                serde_json::json!(true)
+            );
+            let ch_rec1 = prev_rec1["preview"]["challenge"]
+                .as_str()
+                .expect("ch_rec1")
+                .to_owned();
+
+            let unconfirmed = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": proposal_id,
+                        "challenge": ch_rec1,
+                        "confirmed": false,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("unconfirmed recovery fails");
+            assert_eq!(
+                rpc_code_and_reason(unconfirmed).1.as_deref(),
+                Some("read-approval-not-confirmed")
+            );
+            // Human read restart recovery also requires explicit `confirmed: true`.
+            let human_unconf = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": human_read_pid, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("human read recovery without confirmed:true fails");
+            assert_eq!(
+                rpc_code_and_reason(human_unconf).1.as_deref(),
+                Some("read-approval-not-confirmed")
+            );
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": human_read_pid, "confirmed": true, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect("human read recovery with confirmed:true succeeds");
+
+            // 5. DB fault during recovery rolls back atomically and drops reservation cleanly.
+            let prev_rec_fault = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": proposal_id}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect("preview before fault");
+            let ch_rec_fault = prev_rec_fault["preview"]["challenge"]
+                .as_str()
+                .expect("ch_f")
+                .to_owned();
+            arm_persistence_fault(PersistenceFault::AtomicApproval);
+            let _ = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": proposal_id,
+                        "challenge": ch_rec_fault,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("injected fault rolls back recovery");
+            assert_eq!(
+                governed2
+                    .lock()
+                    .await
+                    .0
+                    .read_state()
+                    .reserved_authorization_count(),
+                0
+            );
+            assert_eq!(
+                governed2
+                    .lock()
+                    .await
+                    .0
+                    .read_state()
+                    .live_authorization_count(),
+                1
+            ); // only human-read live
+
+            // 6. Happy-path AI read recovery commits new digest D2, logs `approval-replaced`, and activates auth.
+            let prev_rec2 = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": proposal_id}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect("recovery preview 2");
+            let ch_rec2 = prev_rec2["preview"]["challenge"]
+                .as_str()
+                .expect("ch_rec2")
+                .to_owned();
+            let recovered = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": proposal_id,
+                        "challenge": ch_rec2,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect("happy-path AI read recovery succeeds");
+            let d2 = recovered["approval"]["digest"]
+                .as_str()
+                .expect("d2")
+                .to_owned();
+            assert_ne!(d2, d1, "recovery must issue a fresh approval digest");
+
+            // Live in-memory auth now exists -> NEVER overwrite or issue recovery preview!
+            let live_prev_err = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": proposal_id}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("live auth must close recovery preview");
+            assert_eq!(
+                rpc_code_and_reason(live_prev_err).1.as_deref(),
+                Some("proposal-not-pending")
+            );
+            let live_app_err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": proposal_id,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("live auth must never be overwritten");
+            assert_eq!(
+                rpc_code_and_reason(live_app_err).1.as_deref(),
+                Some("approval-already-valid")
+            );
+
+            // Verify `approval-replaced` event in SQLite.
+            {
+                let conn = rusqlite::Connection::open(&paths.database).expect("open db");
+                let replaced_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND kind = 'approval-replaced';",
+                        [task_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .expect("count replaced events");
+                assert!(replaced_count >= 1, "expected approval-replaced event");
+            }
+
+            // 7. Execute recovered read proposal!
+            let ai_prop_row = governed2
+                .lock()
+                .await
+                .2
+                .proposal(&proposal_id)
+                .expect("read ai prop")
+                .expect("ai prop present");
+            let ai_read_binding = read_auth_binding_for_proposal(&ai_prop_row);
+            let val = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &governed2,
+                Some(&provider),
+                &observations2,
+                &execution2,
+            )
+            .await
+            .expect("recovered AI read must invoke real orxnud-fsread and settle cleanly");
+            assert_eq!(val["verified"], serde_json::json!(true), "{val}");
+            assert_eq!(val["result"], serde_json::json!("verified"), "{val}");
+            assert_eq!(val["step"]["completed"], serde_json::json!(1), "{val}");
+            assert_eq!(
+                val["task"]["state"],
+                serde_json::json!("completed"),
+                "{val}"
+            );
+            {
+                let conn = rusqlite::Connection::open(&paths.database).expect("open db");
+                let eff_status: String = conn
+                    .query_row(
+                        "SELECT status FROM task_effects WHERE task_id = ?1;",
+                        [task_id.as_str()],
+                        |r| r.get(0),
+                    )
+                    .expect("effect settled status");
+                assert_eq!(eff_status, "observed");
+                let step_status: String = conn
+                    .query_row(
+                        "SELECT status FROM task_step_results WHERE task_id = ?1 AND step_no = ?2;",
+                        rusqlite::params![task_id.as_str(), ai_prop_row.step_no],
+                        |r| r.get(0),
+                    )
+                    .expect("step result status");
+                assert_eq!(step_status, "verified");
+                let obs_now = governed2.lock().await.2.clock_now_ms();
+                let mut obs = observations2.lock().expect("observations2 mutex");
+                assert_eq!(
+                    obs.len(),
+                    1,
+                    "expected retained read observation on daemon2"
+                );
+                let released = obs.take_for(
+                    &task_id,
+                    2,
+                    &ProviderIdentity::new("https://api.example.invalid/v1", "test-model"),
+                    obs_now,
+                    1024,
+                );
+                assert_eq!(released.len(), 1);
+                assert_eq!(released[0].path, "a.txt");
+                assert_eq!(released[0].bytes, b"recovered-read");
+            }
+            {
+                let mut g = governed2.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    !g.0.read_state_mut()
+                        .has_live_authorization(&d2, &ai_read_binding, mono_now),
+                    "recovered live read authorization must be consumed after durable spend"
+                );
+                assert_eq!(g.0.read_state().live_authorization_count(), 1); // only human-read remains live
+                let ap =
+                    g.2.engine()
+                        .approval_for(&task_id, ai_prop_row.step_no, ai_prop_row.attempt_no)
+                        .expect("read ai ap")
+                        .expect("ai ap");
+                assert!(
+                    ap.consumed_at_ms.is_some(),
+                    "recovered approval must be durably spent"
+                );
+            }
+
+            // After consumption / execution, recovery is permanently closed.
+            let post_prev_err = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": proposal_id}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("consumed approval must stay closed to preview");
+            assert_eq!(
+                rpc_code_and_reason(post_prev_err).1.as_deref(),
+                Some("proposal-not-pending")
+            );
+            let post_app_err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": proposal_id,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("consumed/executed proposal must stay non-recoverable");
+            assert!(
+                matches!(
+                    rpc_code_and_reason(post_app_err).1.as_deref(),
+                    Some("approval-already-consumed" | "proposal-already-decided")
+                ),
+                "post-spend approval must refuse cleanly"
+            );
+
+            // Cancelled read task (human-read cancelled before execution) refuses both preview & approve recovery.
+            let cancel_reply = tasks(
+                Method::TaskCancel,
+                &request("task/cancel", serde_json::json!({"id": "t-human-rec"})),
+                AuthenticatedPrincipal::InstallationOwner,
+                &governed2,
+            )
+            .await
+            .expect("cancel human read task");
+            assert_eq!(cancel_reply["cancelled"], serde_json::json!(true));
+            let canc_prev_err = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": human_read_pid}),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("cancelled read must close recovery preview");
+            assert_eq!(
+                rpc_code_and_reason(canc_prev_err).1.as_deref(),
+                Some("proposal-not-pending")
+            );
+            let canc_app_err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": human_read_pid,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &governed2,
+                &Some(Arc::clone(&provider)),
+            )
+            .await
+            .expect_err("cancelled read must close recovery approval");
+            assert_eq!(
+                rpc_code_and_reason(canc_app_err).1.as_deref(),
+                Some("proposal-already-decided")
+            );
+
+            let _ = std::fs::remove_dir_all(&paths.root);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn phase_b1_execution_and_cancel_serialize_on_governed_boundary_and_reject_uncancelled_revocation()
+         {
+            // 1. Attempting `revoke_cancelled_task` with an uncancelled TaskRow must be refused
+            //    by `DurableCancelProof::verify_durable_cancellation` and leave live auth intact.
+            let fixture = Fixture::start("phase-b1-f1-conc-exec").await;
+            std::fs::create_dir_all(fixture.paths.workspace()).expect("create workspace");
+            std::fs::write(fixture.paths.workspace().join("a.txt"), b"f1-race-secret")
+                .expect("write workspace read target");
+            let challenge = fixture.challenge().await;
+            let approved = approve_proposal(
+                &fixture.approval(&challenge),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve read");
+            let digest_str = approved["approval"]["digest"]
+                .as_str()
+                .expect("digest")
+                .to_owned();
+            let prop_row = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&fixture.proposal_id)
+                .expect("read proposal")
+                .expect("present");
+            let read_binding = read_auth_binding_for_proposal(&prop_row);
+            {
+                let mut g = fixture.governed.lock().await;
+                let uncancelled_row =
+                    g.2.task(&fixture.task_id)
+                        .expect("load task")
+                        .expect("task present");
+                assert!(uncancelled_row.cancel_requested_at_ms.is_none());
+                let err =
+                    g.0.read_state_mut()
+                        .revoke_cancelled_task(&uncancelled_row)
+                        .expect_err("uncancelled task must not revoke read authorizations");
+                assert_eq!(
+                    err,
+                    crate::read_dispatch_authorization::AuthorizationError::NotAuthorized
+                );
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert_eq!(g.0.read_state().live_authorization_count(), 1);
+                assert!(g.0.read_state_mut().has_live_authorization(
+                    &digest_str,
+                    &read_binding,
+                    mono_now
+                ));
+            }
+
+            // 2. Two concurrent `execute_proposal` calls behind a Barrier(2) serialize on the
+            //    `governed` mutex: exactly one consumes the approval & live read auth and executes;
+            //    the second cannot double-spend or double-consume.
+            let Fixture {
+                root,
+                paths,
+                governed,
+                provider,
+                task_id,
+                proposal_id,
+            } = fixture;
+            let governed = Arc::new(governed);
+            let execution = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    paths.database.clone(),
+                    {
+                        let g = governed.lock().await;
+                        g.0.components().identity
+                    },
+                    30_000,
+                ),
+            });
+            let observations = Arc::new(std::sync::Mutex::new(
+                crate::observation::ObservationStore::new(),
+            ));
+            let exec_barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let h1 = {
+                let b = Arc::clone(&exec_barrier);
+                let g = Arc::clone(&governed);
+                let p = Arc::clone(&provider);
+                let o = Arc::clone(&observations);
+                let e = Arc::clone(&execution);
+                let pid = proposal_id.clone();
+                tokio::spawn(async move {
+                    b.wait().await;
+                    execute_proposal(
+                        &request(
+                            "task/execute",
+                            serde_json::json!({"proposal": pid, "worker": "w1"}),
+                        ),
+                        &local_actor(),
+                        &g,
+                        Some(&p),
+                        &o,
+                        &e,
+                    )
+                    .await
+                })
+            };
+            let h2 = {
+                let b = Arc::clone(&exec_barrier);
+                let g = Arc::clone(&governed);
+                let p = Arc::clone(&provider);
+                let o = Arc::clone(&observations);
+                let e = Arc::clone(&execution);
+                let pid = proposal_id.clone();
+                tokio::spawn(async move {
+                    b.wait().await;
+                    execute_proposal(
+                        &request(
+                            "task/execute",
+                            serde_json::json!({"proposal": pid, "worker": "w1"}),
+                        ),
+                        &local_actor(),
+                        &g,
+                        Some(&p),
+                        &o,
+                        &e,
+                    )
+                    .await
+                })
+            };
+            let (r1, r2) = tokio::join!(h1, h2);
+            let outcomes = [r1.expect("join 1"), r2.expect("join 2")];
+            let ok_vals: Vec<_> = outcomes.iter().filter_map(|r| r.as_ref().ok()).collect();
+            let err_vals: Vec<_> = outcomes.iter().filter_map(|r| r.as_ref().err()).collect();
+            assert_eq!(
+                ok_vals.len(),
+                1,
+                "exactly one concurrent execution must win: {outcomes:?}"
+            );
+            assert_eq!(
+                err_vals.len(),
+                1,
+                "second concurrent execution must fail cleanly: {outcomes:?}"
+            );
+            assert_eq!(ok_vals[0]["verified"], serde_json::json!(true));
+            assert_eq!(ok_vals[0]["task"]["state"], serde_json::json!("completed"));
+            assert!(
+                matches!(
+                    err_vals[0],
+                    RequestError::Conflict { .. } | RequestError::Forbidden { .. }
+                ),
+                "losing execution must receive a deterministic conflict/forbidden refusal, got {:?}",
+                err_vals[0]
+            );
+            {
+                let g = governed.lock().await;
+                assert_eq!(g.0.read_state().live_authorization_count(), 0);
+                let ap =
+                    g.2.engine()
+                        .approval_for(&task_id, prop_row.step_no, prop_row.attempt_no)
+                        .expect("read ap")
+                        .expect("ap");
+                assert!(ap.consumed_at_ms.is_some());
+                assert_eq!(
+                    g.2.engine()
+                        .live_leases(g.2.clock_now_ms())
+                        .expect("leases"),
+                    0
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
+
+            // 3. Concurrent `execute_proposal` vs `Method::TaskCancel` behind a Barrier(2)
+            //    on a shared `governed` mutex: neither interleaving can leave torn state
+            //    (spent approval without settled outcome, live auth after cancel, or spend after cancel).
+            let race_fixture = Fixture::start("phase-b1-f1-exec-vs-cancel").await;
+            std::fs::create_dir_all(race_fixture.paths.workspace()).expect("create workspace");
+            std::fs::write(
+                race_fixture.paths.workspace().join("a.txt"),
+                b"f1-cancel-race",
+            )
+            .expect("write workspace read target");
+            let race_challenge = race_fixture.challenge().await;
+            approve_proposal(
+                &race_fixture.approval(&race_challenge),
+                &local_actor(),
+                &race_fixture.governed,
+                &Some(Arc::clone(&race_fixture.provider)),
+            )
+            .await
+            .expect("approve race read");
+            let race_prop = race_fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&race_fixture.proposal_id)
+                .expect("read proposal")
+                .expect("present");
+            let Fixture {
+                root: race_root,
+                paths: race_paths,
+                governed: race_governed,
+                provider: race_provider,
+                task_id: race_task_id,
+                proposal_id: race_pid,
+            } = race_fixture;
+            let race_governed = Arc::new(race_governed);
+            let race_execution = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    race_paths.database.clone(),
+                    {
+                        let g = race_governed.lock().await;
+                        g.0.components().identity
+                    },
+                    30_000,
+                ),
+            });
+            let race_observations = Arc::new(std::sync::Mutex::new(
+                crate::observation::ObservationStore::new(),
+            ));
+            let cancel_barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let exec_fut = {
+                let b = Arc::clone(&cancel_barrier);
+                let g = Arc::clone(&race_governed);
+                let p = Arc::clone(&race_provider);
+                let o = Arc::clone(&race_observations);
+                let e = Arc::clone(&race_execution);
+                let pid = race_pid.clone();
+                tokio::spawn(async move {
+                    b.wait().await;
+                    execute_proposal(
+                        &request(
+                            "task/execute",
+                            serde_json::json!({"proposal": pid, "worker": "w1"}),
+                        ),
+                        &local_actor(),
+                        &g,
+                        Some(&p),
+                        &o,
+                        &e,
+                    )
+                    .await
+                })
+            };
+            let cancel_fut = {
+                let b = Arc::clone(&cancel_barrier);
+                let g = Arc::clone(&race_governed);
+                let tid = race_task_id.clone();
+                tokio::spawn(async move {
+                    b.wait().await;
+                    tasks(
+                        Method::TaskCancel,
+                        &request("task/cancel", serde_json::json!({"id": tid.to_string()})),
+                        AuthenticatedPrincipal::InstallationOwner,
+                        &g,
+                    )
+                    .await
+                })
+            };
+            let (exec_joined, cancel_joined) = tokio::join!(exec_fut, cancel_fut);
+            let exec_res = exec_joined.expect("join exec");
+            let cancel_reply = cancel_joined
+                .expect("join cancel")
+                .expect("task cancel reply");
+            let db = rusqlite::Connection::open(race_paths.database.clone()).expect("open db");
+            let effects_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM task_effects WHERE task_id = ?1",
+                    [race_task_id.to_string()],
+                    |r| r.get(0),
+                )
+                .expect("effect count");
+            let pending_effects: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM task_effects WHERE task_id = ?1 AND status = 'pending'",
+                    [race_task_id.to_string()],
+                    |r| r.get(0),
+                )
+                .expect("pending effect count");
+            assert_eq!(
+                pending_effects, 0,
+                "governed serialization must leave zero unresolved pending effects"
+            );
+            {
+                let g = race_governed.lock().await;
+                assert_eq!(g.0.read_state().live_authorization_count(), 0);
+                assert_eq!(
+                    g.2.engine()
+                        .live_leases(g.2.clock_now_ms())
+                        .expect("leases"),
+                    0
+                );
+                let ap =
+                    g.2.engine()
+                        .approval_for(&race_task_id, race_prop.step_no, race_prop.attempt_no)
+                        .expect("read ap")
+                        .expect("ap");
+                if cancel_reply["cancelled"] == serde_json::json!(true) {
+                    assert!(
+                        exec_res.is_err(),
+                        "cancel-first must refuse subsequent execution: {exec_res:?}"
+                    );
+                    assert!(
+                        ap.consumed_at_ms.is_none(),
+                        "cancel-first must leave durable approval unconsumed"
+                    );
+                    assert_eq!(effects_count, 0, "cancel-first must reserve zero effects");
+                } else {
+                    let val = exec_res.expect("execute-first must succeed cleanly");
+                    assert_eq!(val["verified"], serde_json::json!(true));
+                    assert_eq!(val["task"]["state"], serde_json::json!("completed"));
+                    assert!(
+                        ap.consumed_at_ms.is_some(),
+                        "execute-first must durably spend approval"
+                    );
+                    assert_eq!(effects_count, 1);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&race_root);
+
+            // 4. Deterministic cancel-before-execute while keeping an unrelated task's read
+            //    authorization intact.
+            let det_fixture = Fixture::start("phase-b1-f1-det-cancel").await;
+            std::fs::create_dir_all(det_fixture.paths.workspace()).expect("create workspace");
+            std::fs::write(det_fixture.paths.workspace().join("a.txt"), b"f1-det")
+                .expect("write target");
+            let det_challenge = det_fixture.challenge().await;
+            approve_proposal(
+                &det_fixture.approval(&det_challenge),
+                &local_actor(),
+                &det_fixture.governed,
+                &Some(Arc::clone(&det_fixture.provider)),
+            )
+            .await
+            .expect("approve det read");
+            let det_prop = det_fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&det_fixture.proposal_id)
+                .expect("read det proposal")
+                .expect("present");
+            // Add a live read authorization on an unrelated second task.
+            let other_tid = TaskId::new("t-f1-other");
+            {
+                let mut g = det_fixture.governed.lock().await;
+                let now = g.2.clock_now_ms();
+                g.2.create(
+                    &orxnud_store::task_repo::NewTask {
+                        id: other_tid.clone(),
+                        kind: orxnud_domain::task_state::TaskKind::Workflow,
+                        priority: 0,
+                        max_attempts: 1,
+                        run_after_ms: now,
+                        schedule_id: None,
+                        fire_time_ms: None,
+                        catch_up: false,
+                        payload: None,
+                        max_steps: 2,
+                    },
+                    now,
+                )
+                .expect("other task");
+                let claimed = g.2.claim_task(&other_tid, "w2", now).expect("claim other");
+                let p_other =
+                    g.2.propose_action(
+                        "p-f1-other",
+                        &other_tid,
+                        "w2",
+                        claimed.claim_generation,
+                        &orxnud_domain::CapabilityId::new(READ_TEXT_CAPABILITY),
+                        Some("a.txt"),
+                        r#"{"path":"a.txt"}"#,
+                        &local_actor(),
+                        now,
+                    )
+                    .expect("propose other");
+                drop(g);
+                let _ = p_other;
+            }
+            let ap_other = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": "p-f1-other", "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &det_fixture.governed,
+                &Some(Arc::clone(&det_fixture.provider)),
+            )
+            .await
+            .expect("approve other read");
+            let other_digest = ap_other["approval"]["digest"].as_str().unwrap().to_owned();
+            let other_binding = {
+                let g = det_fixture.governed.lock().await;
+                read_auth_binding_for_proposal(&g.2.proposal("p-f1-other").unwrap().unwrap())
+            };
+            let cancel_reply = tasks(
+                Method::TaskCancel,
+                &request(
+                    "task/cancel",
+                    serde_json::json!({"id": det_fixture.task_id.to_string()}),
+                ),
+                AuthenticatedPrincipal::InstallationOwner,
+                &det_fixture.governed,
+            )
+            .await
+            .expect("cancel det task");
+            assert_eq!(cancel_reply["cancelled"], serde_json::json!(true));
+            let det_execution = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    det_fixture.paths.database.clone(),
+                    {
+                        let g = det_fixture.governed.lock().await;
+                        g.0.components().identity
+                    },
+                    30_000,
+                ),
+            });
+            let det_obs = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+            let exec_after_cancel = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": det_fixture.proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &det_fixture.governed,
+                Some(&det_fixture.provider),
+                &det_obs,
+                &det_execution,
+            )
+            .await
+            .expect_err("cancelled task must refuse execute_proposal");
+            assert!(
+                matches!(
+                    rpc_code_and_reason(exec_after_cancel).0,
+                    c if c == orxnud_protocol::RpcErrorCode::CONFLICT.code()
+                        || c == orxnud_protocol::RpcErrorCode::FORBIDDEN.code()
+                ),
+                "unexpected error after cancel"
+            );
+            {
+                let mut g = det_fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert_eq!(g.0.read_state().live_authorization_count(), 1);
+                assert!(
+                    g.0.read_state_mut().has_live_authorization(
+                        &other_digest,
+                        &other_binding,
+                        mono_now
+                    ),
+                    "cancelling det task must preserve unrelated task live read auth"
+                );
+                let ap =
+                    g.2.engine()
+                        .approval_for(&det_fixture.task_id, det_prop.step_no, det_prop.attempt_no)
+                        .unwrap()
+                        .unwrap();
+                assert!(ap.consumed_at_ms.is_none());
+            }
+            assert_eq!(det_fixture.effect_count(), 0);
+            let _ = std::fs::remove_dir_all(&det_fixture.root);
+        }
+
+        #[tokio::test]
+        async fn phase_b1_f2_wall_clock_expiry_allows_explicit_recovery_without_weakening_fences() {
+            let fixture = Fixture::start("phase-b1-f2-wall-expiry").await;
+            std::fs::create_dir_all(fixture.paths.workspace()).expect("create workspace");
+            std::fs::write(fixture.paths.workspace().join("a.txt"), b"f2-secret")
+                .expect("write workspace read target");
+
+            let ch1 = fixture.challenge().await;
+            let ap1 = approve_proposal(
+                &fixture.approval(&ch1),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("initial approve");
+            let d1 = ap1["approval"]["digest"]
+                .as_str()
+                .expect("digest 1")
+                .to_owned();
+            let prop_row = fixture
+                .governed
+                .lock()
+                .await
+                .2
+                .proposal(&fixture.proposal_id)
+                .expect("load proposal")
+                .expect("present");
+            let binding1 = read_auth_binding_for_proposal(&prop_row);
+
+            // Register a sibling authorization belonging to the SAME task_id to verify
+            // wall-clock cleanup retires only the exact expired `(digest, binding)`.
+            let same_task_other_binding =
+                crate::read_dispatch_authorization::ReadAuthorizationBinding {
+                    task_id: fixture.task_id.clone(),
+                    proposal_id: "p-sibling-step".to_owned(),
+                    step_no: 2,
+                    attempt_no: 1,
+                    capability: READ_TEXT_CAPABILITY.to_owned(),
+                    target: Some("b.txt".to_owned()),
+                };
+            let sibling_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                let res =
+                    g.0.read_state_mut()
+                        .reserve_authorization(
+                            same_task_other_binding.clone(),
+                            sibling_digest,
+                            mono_now,
+                            mono_now + 120_000,
+                        )
+                        .expect("reserve sibling");
+                g.0.read_state_mut()
+                    .activate_authorization(res, &same_task_other_binding, sibling_digest, mono_now)
+                    .expect("activate sibling");
+            }
+
+            // Advance durable wall clock beyond ttl (60_000) while monotonic clock has not advanced.
+            {
+                let mut g = fixture.governed.lock().await;
+                g.2.advance_test_clock_ms(65_000);
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    g.0.read_state_mut()
+                        .has_live_authorization(&d1, &binding1, mono_now),
+                    "monotonic token is still live in memory before recovery"
+                );
+            }
+
+            let execution = Arc::new(crate::execution_control::ExecutionControl {
+                registry: Arc::new(crate::execution_control::ExecutionControlRegistry::new()),
+                supervisor: crate::execution_control::ExecutionSupervisorFactory::new(
+                    fixture.paths.database.clone(),
+                    {
+                        let g = fixture.governed.lock().await;
+                        g.0.components().identity
+                    },
+                    30_000,
+                ),
+            });
+            let observations = std::sync::Mutex::new(crate::observation::ObservationStore::new());
+
+            // 1. Expired durable approval must refuse execution (fail closed) even though
+            //    monotonic token is still live.
+            let exec_exp_err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": fixture.proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("wall-expired durable approval must refuse execute_proposal");
+            assert_eq!(
+                rpc_code_and_reason(exec_exp_err).1.as_deref(),
+                Some("approval-expired")
+            );
+
+            // 2. Recovery preview is now available, and still requires fresh challenge + confirmed: true.
+            let ch2 = fixture.challenge().await;
+            let unconf_err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": fixture.proposal_id,
+                        "challenge": ch2,
+                        "confirmed": false,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("unconfirmed recovery approval must refuse");
+            assert_eq!(
+                rpc_code_and_reason(unconf_err).1.as_deref(),
+                Some("read-approval-not-confirmed")
+            );
+            // Also verify no-challenge refuses.
+            let no_ch_err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": fixture.proposal_id,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("AI read recovery without fresh challenge must refuse");
+            assert_eq!(
+                rpc_code_and_reason(no_ch_err).1.as_deref(),
+                Some("read-approval-requires-a-preview-challenge")
+            );
+
+            // 3. Confirmed recovery preview replaces expired approval, emits `approval-replaced`,
+            //    retires ONLY the expired `(d1, binding1)` entry, keeps the sibling auth on the
+            //    same task intact, and activates the new digest `d2`.
+            let ch3 = fixture.challenge().await;
+            let ap2 = approve_proposal(
+                &fixture.approval(&ch3),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("confirmed wall-expired recovery approval must succeed");
+            let d2 = ap2["approval"]["digest"]
+                .as_str()
+                .expect("digest 2")
+                .to_owned();
+            assert_ne!(d2, d1);
+            {
+                let mut g = fixture.governed.lock().await;
+                let mono_now = g.0.read_state().clock_now_ms();
+                assert!(
+                    !g.0.read_state_mut()
+                        .has_live_authorization(&d1, &binding1, mono_now),
+                    "expired prior authorization must be retired on commit"
+                );
+                assert!(
+                    g.0.read_state_mut()
+                        .has_live_authorization(&d2, &binding1, mono_now),
+                    "new recovery authorization must be live"
+                );
+                assert!(
+                    g.0.read_state_mut().has_live_authorization(
+                        sibling_digest,
+                        &same_task_other_binding,
+                        mono_now
+                    ),
+                    "unrelated authorization belonging to the SAME task must survive"
+                );
+            }
+            let replaced_events: i64 = fixture
+                .state()
+                .query_row(
+                    "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND kind = 'approval-replaced'",
+                    [fixture.task_id.to_string()],
+                    |r| r.get(0),
+                )
+                .expect("count approval-replaced");
+            assert_eq!(replaced_events, 1);
+
+            // 4. Backward wall-clock jump must NOT extend monotonic authorization validity:
+            //    if monotonic clock passes TTL while wall clock jumps backward before durable
+            //    expiry, execution MUST fail closed (`read-authorization-unavailable`).
+            {
+                let mut g = fixture.governed.lock().await;
+                g.2.advance_test_clock_ms(-30_000);
+                g.0.read_state_mut().advance_test_mono_clock_ms(120_000);
+            }
+            let mono_expired_err = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": fixture.proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+                &execution,
+            )
+            .await
+            .expect_err("backward wall-clock jump must never extend monotonic expiry");
+            assert_eq!(
+                rpc_code_and_reason(mono_expired_err).1.as_deref(),
+                Some("read-not-authorized")
+            );
+            // Advance wall clock back forward and re-confirm recovery cleanly -> now executes!
+            {
+                let mut g = fixture.governed.lock().await;
+                g.2.advance_test_clock_ms(120_000);
+            }
+            let ch4 = fixture.challenge().await;
+            let _ap3 = approve_proposal(
+                &fixture.approval(&ch4),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("fresh explicit confirmation succeeds");
+            let done = execute_proposal(
+                &request(
+                    "task/execute",
+                    serde_json::json!({"proposal": fixture.proposal_id, "worker": "w1"}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                Some(&fixture.provider),
+                &observations,
+                &execution,
+            )
+            .await
+            .expect("valid recovered read executes cleanly");
+            assert_eq!(done["verified"], serde_json::json!(true));
+            assert_eq!(done["task"]["state"], serde_json::json!("completed"));
+            {
+                let obs_now = fixture.governed.lock().await.2.clock_now_ms();
+                let mut obs = observations.lock().expect("observations");
+                assert_eq!(obs.len(), 1);
+                let released = obs.take_for(
+                    &fixture.task_id,
+                    2,
+                    &ProviderIdentity::new("https://api.example.invalid/v1", "test-model"),
+                    obs_now,
+                    1024,
+                );
+                assert_eq!(released.len(), 1);
+                assert_eq!(released[0].bytes, b"f2-secret");
+            }
+
+            // 5. Consumed approval remains permanently non-replaceable even after wall clock jumps past expiry.
+            {
+                let mut g = fixture.governed.lock().await;
+                g.2.advance_test_clock_ms(120_000);
+            }
+            let consumed_prev_err = preview_proposal(
+                &request(
+                    "capability/preview",
+                    serde_json::json!({"proposal": fixture.proposal_id}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("consumed approval stays closed to preview after expiry");
+            assert_eq!(
+                rpc_code_and_reason(consumed_prev_err).1.as_deref(),
+                Some("proposal-not-pending")
+            );
+            let consumed_app_err = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({
+                        "proposal": fixture.proposal_id,
+                        "confirmed": true,
+                        "ttl_ms": 60_000,
+                    }),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("consumed approval stays non-replaceable after expiry");
+            assert!(
+                matches!(
+                    rpc_code_and_reason(consumed_app_err).1.as_deref(),
+                    Some("approval-already-consumed" | "proposal-already-decided")
+                ),
+                "consumed approval must never become replaceable"
+            );
+
+            // 6. Direct human-initiated read whose wall clock jumped forward while live monotonic
+            //    token remains must also require explicit `confirmed: true`.
+            let human_tid = TaskId::new("t-f2-human");
+            let human_pid = "p-f2-human";
+            {
+                let mut g = fixture.governed.lock().await;
+                let now = g.2.clock_now_ms();
+                g.2.create(
+                    &orxnud_store::task_repo::NewTask {
+                        id: human_tid.clone(),
+                        kind: orxnud_domain::task_state::TaskKind::Workflow,
+                        priority: 0,
+                        max_attempts: 1,
+                        run_after_ms: now,
+                        schedule_id: None,
+                        fire_time_ms: None,
+                        catch_up: false,
+                        payload: None,
+                        max_steps: 1,
+                    },
+                    now,
+                )
+                .expect("create human read task");
+                let claimed = g.2.claim_task(&human_tid, "w-h", now).expect("claim");
+                g.2.propose_action(
+                    human_pid,
+                    &human_tid,
+                    "w-h",
+                    claimed.claim_generation,
+                    &orxnud_domain::CapabilityId::new(READ_TEXT_CAPABILITY),
+                    Some("a.txt"),
+                    r#"{"path":"a.txt"}"#,
+                    &local_actor(),
+                    now,
+                )
+                .expect("propose human read");
+            }
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": human_pid, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("approve human read initially");
+            {
+                let mut g = fixture.governed.lock().await;
+                g.2.advance_test_clock_ms(65_000);
+            }
+            let h_unconf = approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": human_pid, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect_err("human read clock-skew replacement without confirmed: true must refuse");
+            assert_eq!(
+                rpc_code_and_reason(h_unconf).1.as_deref(),
+                Some("read-approval-not-confirmed")
+            );
+            approve_proposal(
+                &request(
+                    "capability/approve",
+                    serde_json::json!({"proposal": human_pid, "confirmed": true, "ttl_ms": 60_000}),
+                ),
+                &local_actor(),
+                &fixture.governed,
+                &Some(Arc::clone(&fixture.provider)),
+            )
+            .await
+            .expect("human read clock-skew replacement with explicit confirmation succeeds");
+
+            let _ = std::fs::remove_dir_all(&fixture.root);
         }
     }
 
@@ -7703,6 +12194,10 @@ mod tests {
         // The markers are the statements whose order defines the window. Locating them by
         // text rather than by a fixed line number is what lets this survive the edits above
         // without being updated.
+        let hold_start = lines
+            .iter()
+            .position(|l| l.contains(".begin_execution_hold("))
+            .expect("execute_proposal must acquire read spend hold before durable spend");
         let reserve = lines
             .iter()
             .position(|l| l.contains(".reserve_effect("))
@@ -7712,18 +12207,17 @@ mod tests {
             .position(|l| l.contains(".resolve_effect("))
             .expect("execute_proposal must settle an effect");
         assert!(
-            settle > reserve,
-            "the reservation must precede the settlement; found reserve at {reserve} and              settle at {settle}"
+            reserve > hold_start && settle > reserve,
+            "the hold/spend/reserve/settle window must stay ordered; found hold_start at {hold_start}, reserve at {reserve}, settle at {settle}"
         );
 
-        // `.await` inside the window, in a code position. `split("//")` is not enough on its
-        // own, because a string literal may contain `//`; so the check requires the `//` to
-        // be preceded only by whitespace, which is what a line comment looks like.
+        // `.await` inside the window (from hold acquisition through settlement), in a code position.
+        // `split("//")` is not enough on its own, because a string literal may contain `//`.
         let offending: Vec<(usize, &str)> = lines
             .iter()
             .enumerate()
-            .skip(reserve)
-            .take(settle - reserve)
+            .skip(hold_start)
+            .take(settle - hold_start)
             .filter_map(|(i, l)| {
                 let before_comment = l.split("//").next().unwrap_or(l);
                 if !before_comment.contains(".await") {
@@ -7735,12 +12229,11 @@ mod tests {
 
         assert!(
             offending.is_empty(),
-            "an `.await` was added between reserving an effect (line {}) and settling it \
+            "an `.await` was added between acquiring read spend hold (line {}), reserving an effect (line {}) and settling it \
              (line {}): {:?}\n\nA request deadline in `serve_one` fires at an `.await`, so this \
-             reintroduces a window in which a governed dispatch can be cut between reserving \
-             its effect and settling it -- exactly the window the conservative \
-             `needs-verification` path exists for. Move the await outside the window, or \
-             restructure so the whole reserve/dispatch/settle sequence cannot yield.",
+             reintroduces a window in which a governed dispatch or SpendHold commit can be cut between \
+             pre-spend hold, durable spend, effect reservation, and settlement.",
+            hold_start + 1,
             reserve + 1,
             settle + 1,
             offending
@@ -7780,9 +12273,46 @@ mod tests {
         /// the platform crate -- and so what is compared is the exact pair the daemon
         /// compares: the peer's kernel-reported uid against the endpoint's owner.
         async fn a_real_peer(tag: &str) -> (u32, LocalStream) {
-            let dir = std::env::temp_dir().join(format!("orxnud-id-{}-{tag}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("mkdir");
+            let dir = {
+                let base =
+                    std::env::temp_dir().join(format!("orxnud-id-{}-{tag}", std::process::id()));
+                let mut created = None;
+                for attempt in 0..64u32 {
+                    let candidate = if attempt == 0 {
+                        base.clone()
+                    } else {
+                        std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                    };
+                    let mut builder = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    match builder.create(&candidate) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mode = std::fs::metadata(&candidate)
+                                    .expect("workspace metadata")
+                                    .permissions()
+                                    .mode()
+                                    & 0o777;
+                                assert_eq!(
+                                    mode, 0o700,
+                                    "temp workspace must be private: {candidate:?}"
+                                );
+                            }
+                            created = Some(candidate);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                    }
+                }
+                created.expect("could not create a unique private temp dir")
+            };
             let path = dir.join("s.sock");
             let listener = orxnud_platform_ipc::bind(&path).await.expect("bind");
             let owner = orxnud_platform_ipc::endpoint_owner_uid(&path)
@@ -8481,10 +13011,46 @@ mod tests {
     #[test]
     fn the_endpoint_is_released_on_the_error_path_and_the_error_is_preserved() {
         sync_rt().block_on(async {
-            let dir =
-                std::env::temp_dir().join(format!("orxnud-release-err-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("mkdir");
+            let dir = {
+                let base =
+                    std::env::temp_dir().join(format!("orxnud-release-err-{}", std::process::id()));
+                let mut created = None;
+                for attempt in 0..64u32 {
+                    let candidate = if attempt == 0 {
+                        base.clone()
+                    } else {
+                        std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                    };
+                    let mut builder = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    match builder.create(&candidate) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mode = std::fs::metadata(&candidate)
+                                    .expect("workspace metadata")
+                                    .permissions()
+                                    .mode()
+                                    & 0o777;
+                                assert_eq!(
+                                    mode, 0o700,
+                                    "temp workspace must be private: {candidate:?}"
+                                );
+                            }
+                            created = Some(candidate);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                    }
+                }
+                created.expect("could not create a unique private temp dir")
+            };
             let endpoint = dir.join("orxnud.sock");
 
             let listener = Arc::new(orxnud_platform_ipc::bind(&endpoint).await.expect("bind"));
@@ -8524,10 +13090,46 @@ mod tests {
         // The same guarantee on the happy path, so the error-path test above is
         // asserting a property of the guard rather than a quirk of one branch.
         sync_rt().block_on(async {
-            let dir =
-                std::env::temp_dir().join(format!("orxnud-release-ok-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("mkdir");
+            let dir = {
+                let base =
+                    std::env::temp_dir().join(format!("orxnud-release-ok-{}", std::process::id()));
+                let mut created = None;
+                for attempt in 0..64u32 {
+                    let candidate = if attempt == 0 {
+                        base.clone()
+                    } else {
+                        std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                    };
+                    let mut builder = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    match builder.create(&candidate) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mode = std::fs::metadata(&candidate)
+                                    .expect("workspace metadata")
+                                    .permissions()
+                                    .mode()
+                                    & 0o777;
+                                assert_eq!(
+                                    mode, 0o700,
+                                    "temp workspace must be private: {candidate:?}"
+                                );
+                            }
+                            created = Some(candidate);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                    }
+                }
+                created.expect("could not create a unique private temp dir")
+            };
             let endpoint = dir.join("orxnud.sock");
 
             let listener = Arc::new(orxnud_platform_ipc::bind(&endpoint).await.expect("bind"));
@@ -8754,9 +13356,46 @@ mod effect_status_for_dispatch_failure_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("f17-chain-{}-{nonce}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let dir = {
+            let base =
+                std::env::temp_dir().join(format!("f17-chain-{}-{nonce}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let db = dir.join("state.db");
         let tid = orxnud_domain::ids::TaskId::new("f17-task");
         let key = orxnud_task::DurableEngine::idempotency_key(&tid, "filesystem/write-text", "1/1");
@@ -9112,9 +13751,45 @@ mod effect_status_for_dispatch_failure_tests {
         );
 
         // --- the status, written and read back through the real repository -----------
-        let dir = std::env::temp_dir().join(format!("k1-abandon-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
+        let dir = {
+            let base = std::env::temp_dir().join(format!("k1-abandon-{}", std::process::id()));
+            let mut created = None;
+            for attempt in 0..64u32 {
+                let candidate = if attempt == 0 {
+                    base.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                };
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&candidate) {
+                    Ok(()) => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::metadata(&candidate)
+                                .expect("workspace metadata")
+                                .permissions()
+                                .mode()
+                                & 0o777;
+                            assert_eq!(
+                                mode, 0o700,
+                                "temp workspace must be private: {candidate:?}"
+                            );
+                        }
+                        created = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                }
+            }
+            created.expect("could not create a unique private temp dir")
+        };
         let db = dir.join("state.db");
         let key = orxnud_task::DurableEngine::idempotency_key(
             &TaskId::new("k1-task"),
@@ -9305,9 +13980,45 @@ mod effect_status_for_dispatch_failure_tests {
             );
 
             // Now the full durable chain with the admitted (conservative) verdict.
-            let dir = std::env::temp_dir().join(format!("k1-claim-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("scratch");
+            let dir = {
+                let base = std::env::temp_dir().join(format!("k1-claim-{}", std::process::id()));
+                let mut created = None;
+                for attempt in 0..64u32 {
+                    let candidate = if attempt == 0 {
+                        base.clone()
+                    } else {
+                        std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
+                    };
+                    let mut builder = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        builder.mode(0o700);
+                    }
+                    match builder.create(&candidate) {
+                        Ok(()) => {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let mode = std::fs::metadata(&candidate)
+                                    .expect("workspace metadata")
+                                    .permissions()
+                                    .mode()
+                                    & 0o777;
+                                assert_eq!(
+                                    mode, 0o700,
+                                    "temp workspace must be private: {candidate:?}"
+                                );
+                            }
+                            created = Some(candidate);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create private temp dir {candidate:?}: {e}"),
+                    }
+                }
+                created.expect("could not create a unique private temp dir")
+            };
             let db = dir.join("state.db");
             let tid = orxnud_domain::ids::TaskId::new("claim-task");
             let key =

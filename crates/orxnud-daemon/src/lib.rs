@@ -1089,27 +1089,13 @@ pub struct Daemon {
     /// inspectable rather than merely present.
     policy: PolicyEngine,
     started_with: Option<RequestId>,
-    /// The preview-challenge state.
+    /// Governed ephemeral preview challenges, read authorizations, and monotonic clock.
     ///
-    /// Held on the daemon, which lives inside the single governed mutex, so it is
-    /// **shared across client connections** — the client asks for a preview on one
-    /// connection and would approve on another — and it disappears when the daemon
-    /// runtime is recreated, which invalidates every outstanding challenge.
-    challenges: crate::read_approval_challenge::ChallengeState,
-    /// The read-dispatch authorizations.
-    ///
-    /// A digest-valid approval proves the *operation* was approved; it does not prove
-    /// the daemon issued that approval through a path a human reviewed. This registry
-    /// holds the digests the daemon itself created through a permitted
-    /// proposal-approval path, and a read dispatch requires one.
-    ///
-    /// Held on the daemon, so it is shared across client connections and disappears
-    /// when the runtime is recreated. A read approval persisted before a restart
-    /// therefore cannot dispatch afterwards: that is the fail-closed direction.
-    read_authorizations: crate::read_dispatch_authorization::ReadDispatchAuthorizations,
-    /// The clock the read authorizations are timed against. Monotonic and
-    /// runtime-relative, so a wall-clock step cannot extend an authorization.
-    read_clock: crate::read_approval_challenge::MonotonicClock,
+    /// Wrapped inside [`crate::read_dispatch_authorization::GovernedReadState`] with
+    /// private inner fields so all mutations require `&mut Daemon` (under the single
+    /// `governed` mutex) and task revocation requires a verified durable cancellation
+    /// proof.
+    read_state: crate::read_dispatch_authorization::GovernedReadState,
 }
 
 impl Daemon {
@@ -1162,6 +1148,18 @@ impl Daemon {
         self
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_read_text_helper(mut self, helper: &std::path::Path) -> Self {
+        let workspace = self.components.paths.workspace();
+        let bundles = std::mem::replace(
+            &mut self.components.dispatch.bundles,
+            orxnud_capability::dispatch::AdapterRegistry::empty(),
+        );
+        self.components.dispatch.bundles = bundles.with_read_text_helper(&workspace, helper);
+        self
+    }
+
     fn compose_inner(paths: PreparedPaths) -> Self {
         // The registry and the bundles are *composition*: they say what this build
         // can do. `install_shipped_capabilities` separately says what policy permits,
@@ -1203,10 +1201,20 @@ impl Daemon {
             state: LifecycleState::Created,
             policy: PolicyEngine::new(shipped_policy_set("daemon/1"), shipped_budget(), "daemon/1"),
             started_with: None,
-            challenges: Default::default(),
-            read_authorizations: Default::default(),
-            read_clock: Default::default(),
+            read_state: Default::default(),
         }
+    }
+
+    /// Read-only view of governed read-authorization/challenge state.
+    pub(crate) fn read_state(&self) -> &crate::read_dispatch_authorization::GovernedReadState {
+        &self.read_state
+    }
+
+    /// Exclusive access to governed read-authorization/challenge state (requires `&mut Daemon`).
+    pub(crate) fn read_state_mut(
+        &mut self,
+    ) -> &mut crate::read_dispatch_authorization::GovernedReadState {
+        &mut self.read_state
     }
 
     /// The current lifecycle state.
