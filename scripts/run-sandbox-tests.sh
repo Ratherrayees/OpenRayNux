@@ -104,6 +104,12 @@ if [ "${1:-}" = "--host" ]; then
   echo "   a host that cannot isolate refuses every Tier-1 capability, and the suites"
   echo "   assert that refusal instead of a successful execution."
   ./scripts/preflight.sh
+  # The capability suites re-execute `orxnud-platform-sandbox`'s hostile_helper
+  # test binary by path lookup; no suite's own build produces it. Build it
+  # explicitly (compile-only) or every helper-dependent test panics on a
+  # fresh target directory -- the container path below never saw this because
+  # it builds the whole workspace first.
+  cargo test -p orxnud-platform-sandbox --test hostile_helper --no-run >/dev/null
   # The three capability suites are modules inside `orxnud-capability/src/tests/`,
   # not integration binaries. `--test governed_path` fails before a single test runs
   # with "no test target named ..."; these are nextest path filters instead. The same
