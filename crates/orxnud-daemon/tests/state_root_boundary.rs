@@ -48,6 +48,8 @@ impl Scratch {
                 } else {
                     std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
                 };
+                #[allow(unused_mut)]
+                // mutated only by the cfg(unix) mode() below; unused on Windows
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -173,6 +175,7 @@ fn a_workspace_that_is_a_symlink_out_of_the_root_is_refused() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -210,6 +213,7 @@ fn a_workspace_that_is_a_symlink_out_of_the_root_is_refused() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -273,6 +277,7 @@ fn a_dangling_workspace_symlink_is_refused() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -337,6 +342,7 @@ fn a_workspace_owned_by_another_account_is_refused() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -374,6 +380,7 @@ fn a_workspace_owned_by_another_account_is_refused() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -482,6 +489,7 @@ fn a_state_root_that_only_shares_a_prefix_with_a_system_directory_is_accepted() 
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

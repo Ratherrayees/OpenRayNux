@@ -938,6 +938,8 @@ mod tests {
                 } else {
                     std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
                 };
+                #[allow(unused_mut)]
+                // mutated only by the cfg(unix) mode() below; unused on Windows
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -1023,6 +1025,7 @@ mod tests {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1323,6 +1326,8 @@ mod tests {
                 } else {
                     std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
                 };
+                #[allow(unused_mut)]
+                // mutated only by the cfg(unix) mode() below; unused on Windows
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -1397,6 +1402,7 @@ mod windows_tests {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

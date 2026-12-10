@@ -766,6 +766,11 @@ gate_G9() {
       # The classification of `tests/continuation.rs` is six tests needing a Tier-1 setup,
       # five needing only a Tier-0 setup to reach a boundary, and three needing no
       # capability execution at all. The five and the three run everywhere.
+      #
+      # The four `read_dispatch_capacity` tests in the daemon lib are named for the
+      # same reason: each setup approves and executes a real Tier-1 read through
+      # the sandbox backend (found by the refusal sentinel on a hosted runner,
+      # 2026-12-10). Their module siblings need no sandbox and keep running here.
       filter=(
         -E 'not ((binary(isolation) or binary(hostile_helper) or binary(disclosure))
               or test(suites::governed_path::) or test(suites::read_text_real::) or test(suites::write_text::)
@@ -786,7 +791,11 @@ gate_G9() {
               or test(a_live_approval_is_not_replaceable_and_a_used_one_certainly_is_not)
               or test(an_expired_approval_cannot_be_replayed_after_a_fresh_one_exists)
               or test(a_crash_does_not_resurrect_an_expired_approval)
-              or test(a_crash_after_expiry_and_before_reapproval_still_recovers))'
+              or test(a_crash_after_expiry_and_before_reapproval_still_recovers)
+              or test(phase_b1_execution_and_cancel_serialize_on_governed_boundary_and_reject_uncancelled_revocation)
+              or test(phase_b1_f2_wall_clock_expiry_allows_explicit_recovery_without_weakening_fences)
+              or test(phase_b_execute_preserves_read_auth_when_db_spend_fails_and_blocks_without_live_auth)
+              or test(phase_b_restart_recovery_reauthorizes_approved_read_and_preserves_security_fences))'
       )
       excluded=(
         orxnud-capability::suites::write_text
@@ -804,6 +813,8 @@ gate_G9() {
       note "                                 capability to reach a step boundary."
       note "  5 named tests               -- expiry.rs, which cannot prove a fresh"
       note "                                 approval works without a verified execution."
+      note "  4 named tests               -- daemon lib read_dispatch_capacity, whose"
+      note "                                 setup executes a real Tier-1 read dispatch."
       note "  Everything else runs, including every refusal-path assertion."
       note "  Positive evidence: scripts/run-sandbox-tests.sh (CI job sandbox-integration)."
 

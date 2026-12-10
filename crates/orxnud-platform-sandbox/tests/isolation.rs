@@ -179,6 +179,7 @@ fn scratch(tag: &str) -> Scratch {
         } else {
             std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
         };
+        #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -325,6 +326,7 @@ fn a_denied_paths_contents_are_invisible_even_though_the_directory_exists() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

@@ -325,6 +325,8 @@ fn the_credential_reaches_no_file_the_daemon_owns() {
                 } else {
                     std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
                 };
+                #[allow(unused_mut)]
+                // mutated only by the cfg(unix) mode() below; unused on Windows
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
@@ -465,6 +467,8 @@ fn there_is_no_second_provider_to_fall_back_to() {
                 } else {
                     std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
                 };
+                #[allow(unused_mut)]
+                // mutated only by the cfg(unix) mode() below; unused on Windows
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {

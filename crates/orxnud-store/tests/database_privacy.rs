@@ -73,6 +73,7 @@ fn dir(tag: &str) -> PathBuf {
 /// that already exists is never adopted, modified, or deleted.
 fn create_private_from_candidates(candidates: impl IntoIterator<Item = PathBuf>) -> PathBuf {
     for d in candidates {
+        #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

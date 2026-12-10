@@ -909,6 +909,7 @@ fn a_damaged_cache_is_rebuilt_rather_than_trusted() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -949,6 +950,7 @@ fn a_damaged_cache_is_rebuilt_rather_than_trusted() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -990,6 +992,7 @@ fn a_damaged_cache_is_rebuilt_rather_than_trusted() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1329,6 +1332,7 @@ fn a_failure_that_is_not_a_privacy_diagnostic_does_not_satisfy_the_visibility_ch
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1530,6 +1534,7 @@ fn preparation_refuses_when_the_workspace_lockfile_is_missing() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1569,6 +1574,7 @@ fn preparation_refuses_when_the_workspace_lockfile_is_missing() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1609,6 +1615,7 @@ fn preparation_refuses_when_the_workspace_lockfile_is_missing() {
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -1695,6 +1702,7 @@ fn preparation_refuses_when_vendoring_fails_even_with_a_populated_registry_cache
             } else {
                 std::path::PathBuf::from(format!("{}-{attempt:x}", base.display()))
             };
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {

@@ -45,6 +45,10 @@ SUITES=(
   "-p orxnud-capability -E test(suites::write_text)"
   "-p orxnud-platform-sandbox --test isolation"
   "-p orxnuctl --test cli_e2e"
+  "-p orxnud-daemon --lib -E test(phase_b1_execution_and_cancel_serialize_on_governed_boundary_and_reject_uncancelled_revocation)"
+  "-p orxnud-daemon --lib -E test(phase_b1_f2_wall_clock_expiry_allows_explicit_recovery_without_weakening_fences)"
+  "-p orxnud-daemon --lib -E test(phase_b_execute_preserves_read_auth_when_db_spend_fails_and_blocks_without_live_auth)"
+  "-p orxnud-daemon --lib -E test(phase_b_restart_recovery_reauthorizes_approved_read_and_preserves_security_fences)"
 )
 
 echo "== Tier-1 sandbox lane, inside the container =="

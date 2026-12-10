@@ -45,6 +45,7 @@ impl Scratch {
                 "orxnud-state-root-{}-{tag}-{nonce}",
                 std::process::id()
             ));
+            #[allow(unused_mut)] // mutated only by the cfg(unix) mode() below; unused on Windows
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
             {
