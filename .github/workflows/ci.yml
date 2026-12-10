@@ -452,6 +452,13 @@ jobs:
             echo "bwrap installed by the workflow: $(bwrap --version) at $(command -v bwrap)"
           fi
 
+      # The CLI E2E suite spawns the daemon binary by path; no suite's own
+      # build produces it. Build it explicitly (compile-only) or every
+      # daemon-spawning test fails with ENOENT on a fresh runner -- the
+      # container path never saw this because it built the workspace first.
+      - name: Build the daemon binary for the CLI tests
+        run: cargo build -p orxnud-daemon --bin orxnud
+
       - name: Run the Tier-1 suites on the host
         run: ./scripts/run-sandbox-tests.sh --host
 
