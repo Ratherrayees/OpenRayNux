@@ -959,11 +959,21 @@ fn the_endpoint_is_removed_when_the_runtime_finishes_serving() {
     });
 }
 
-/// `daemon/status` names the exposure, the capability, the magnitude, and the refusal.
+/// `daemon/status` reports no argv-payload exposure for the shipped bundles
+/// (Phase 1E: the Phase 1C declaration correction).
 ///
-/// A disclosure that lists a capability without saying how much of the user's data it
-/// can put in the process table answers an easier question than the one an operator is
-/// asking.
+/// This test previously asserted that `filesystem/write-text` was disclosed as
+/// exposed-and-refused, naming its magnitude and the host condition. That
+/// posture ended when S-17 moved the payload to framed stdin and the bundle's
+/// declaration was corrected to `ArgvPayload::None` (OD-035): no shipped
+/// bundle now puts user content in `argv`, so the disclosure is `None` and
+/// the field is **absent** from `daemon/status` — absence is the signal the
+/// disclosure type documents. The synthetic present/absent insertion branches
+/// stay covered by the unit tests on `insert_argv_disclosure`; this test pins
+/// the shipped default posture through a real daemon, and it must not pass
+/// vacuously: it first establishes that the reply is a real status answer
+/// from a daemon with the shipped bundles registered, then that no exposure
+/// is reported for them.
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "Unix-socket evidence: this test reaches the daemon through a real \
@@ -971,72 +981,50 @@ fn the_endpoint_is_removed_when_the_runtime_finishes_serving() {
              rather than binding a named pipe (crates/orxnud-platform-ipc)"
 )]
 #[test]
-fn daemon_status_discloses_the_exposure_with_its_size_and_its_refusal() {
+fn daemon_status_reports_no_argv_payload_exposure_for_shipped_capabilities() {
     rt().block_on(async {
         with_runtime("argv-status", |endpoint| async move {
             let reply = call_raw(&endpoint, status_request().as_bytes()).expect("a status reply");
-            let field = &reply["result"]["argv_payload_exposure"];
-            assert!(
-                !field.is_null(),
-                "a daemon whose shipped write-text bundle is registered must disclose \
-                 the exposure; got {reply}"
-            );
-            let refused: Vec<&str> = field["refused"]
-                .as_array()
-                .expect("refused list")
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect();
-            assert!(
-                refused.contains(&"filesystem/write-text"),
-                "the refused list must name the capability; got {field}"
-            );
-            let exposed = field["exposed"].as_array().expect("exposed list");
-            let entry = exposed
-                .iter()
-                .find(|e| e["capability"].as_str() == Some("filesystem/write-text"))
-                .unwrap_or_else(|| {
-                    panic!("write-text must appear in the exposed list; got {exposed:?}")
-                });
+            let result = &reply["result"];
 
-            // **No fabricated magnitude.** The payload is caller-supplied and this
-            // implementation bounds it not at all, so the bound is `null`. A number here
-            // would be the host kernel's `MAX_ARG_STRLEN` (`32 * PAGE_SIZE`) -- 131072 on
-            // a 4 KiB page, 2097152 on a 64 KiB one. That is a host constant, not a
-            // property of this code, and not one portable core can read.
+            // Positive precondition: this is a real status answer from a daemon
+            // with the shipped bundles registered (text, write-text, read-text),
+            // not an empty or error reply that would make every absence below
+            // pass vacuously.
+            assert_eq!(
+                result["status"].as_str(),
+                Some("running"),
+                "the reply must be a live daemon status; got {reply}"
+            );
+            assert_eq!(
+                result["capabilities_enabled"].as_u64(),
+                Some(3),
+                "the shipped bundles must be registered, write-text among them;                  got {result}"
+            );
             assert!(
-                entry["implementation_bound_bytes"].is_null(),
-                "the disclosure must not state a byte bound the implementation does not \
-                 enforce; got {entry}"
+                result["sandbox"].is_object(),
+                "the status must carry its sandbox report; got {result}"
             );
 
-            // The exposure class must be stated as host-dependent, not universal. A
-            // cross-UID read was demonstrated on the measured audit host with the
-            // default `hidepid=0`; `hidepid>=1` changes the answer, so a claim that
-            // omitted the condition would overstate what was actually measured.
-            let exposure_text = field["exposure"].as_str().expect("exposure text");
+            // The disclosure is absent, not null and not an empty block: with no
+            // bundle exposing a payload, `argv_payload_disclosure` returns `None`
+            // and the caller omits the key entirely.
             assert!(
-                exposure_text.contains("hidepid"),
-                "the exposure must state that cross-UID readability depends on the host's \
-                 /proc configuration; got {exposure_text:?}"
-            );
-            assert!(
-                exposure_text.contains("not of this program")
-                    || exposure_text.contains("not a claim"),
-                "the exposure must not read as a claim about every Linux host; got \
-                 {exposure_text:?}"
+                result.get("argv_payload_exposure").is_none(),
+                "no shipped capability exposes an argv payload, so the disclosure \
+                 field must be absent; got {result}"
             );
 
+            // And nothing anywhere in the status names write-text as exposed or
+            // refused, nor carries any environment/credential marker.
+            let text = reply.to_string();
             assert!(
-                field["exposure"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("cmdline")),
-                "the exposure class must be named; got {field}"
+                !text.contains("filesystem/write-text"),
+                "write-text must not be reported as exposed or refused; got {text}"
             );
             assert!(
-                field["status"].as_str().is_some_and(|s| s.contains("OPEN")),
-                "the disclosure must say the exposure is still open, so the refusal is \
-                 not mistaken for a fix; got {field}"
+                !text.contains("argv_payload_exposure"),
+                "the exposure block must not appear at all; got {text}"
             );
         })
         .await

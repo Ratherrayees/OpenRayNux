@@ -31,7 +31,7 @@
 //! credential handle is neither. The handle is passed alongside the contract to
 //! the dispatcher stages, and no credential reaches a sandboxed child through
 //! this backend at all (Phase D.32: the former env-credential insertion was
-//! removed; see [`ALLOWED_ENV_KEYS`]).
+//! removed; see the `ALLOWED_ENV_KEYS` allowlist enforced in this module).
 
 use std::sync::{Arc, Mutex};
 
