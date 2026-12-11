@@ -1806,9 +1806,10 @@ mod v46 {
         //
         // What is guaranteed, and asserted, is the part that carries security weight:
         // the backend is never invoked, so no subprocess exists, and no credential
-        // material is ever bound into an environment because `stdin_credential` adds the
-        // secret to the *spec* inside `execute`, which never runs. The credential is
-        // resolved and then discarded; it does not cross into execution.
+        // material is ever bound into an environment: this backend adds no
+        // credential to the *spec* (the former env-credential insertion was
+        // removed in Phase D.32), and `execute` never runs here. The credential
+        // is resolved and then discarded; it does not cross into execution.
         assert_eq!(
             runs.load(Ordering::SeqCst),
             0,

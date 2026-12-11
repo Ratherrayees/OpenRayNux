@@ -2786,23 +2786,23 @@ fn an_ai_proposal_requires_the_lease_and_is_once_per_attempt() {
     });
 }
 
-/// S-02 acceptance, at the production boundary and through the full governed path.
+/// Default-posture write-text, at the production boundary through the full
+/// governed path (Phase 1C: Decision 7 lifted for write-text under OD-035).
 ///
-/// Every other test in this file grants the owner-approved argv-payload exception,
-/// because they are measuring the governed path *around* the capability. This one does
-/// not: `start_default_posture` composes the daemon exactly as a user's is -- shipped
-/// bundles, default configuration -- and then drives the complete governed sequence,
-/// propose, approve, execute.
+/// Every other test in this file grants the owner-approved argv-payload
+/// exception, because they measure the governed path *around* the capability.
+/// This one does not: `start_default_posture` composes the daemon exactly as a
+/// user's is -- shipped bundles, default configuration -- and drives the
+/// complete sequence: propose, approve, execute.
 ///
-/// The order matters and is the point of the test. The argv gate sits at stage 5,
-/// *after* governance. So an unapproved dispatch would be refused by policy and would
-/// prove nothing; the payload only reaches `argv` if a human approves the proposal and
-/// the capability then runs. This test supplies a real approval and observes that the
-/// capability is still refused, and that nothing was written.
-///
-/// That is the honest shape of the S-02 claim: not "an error came back", but "a fully
-/// authorised user, on the shipped build, cannot get their file contents into a
-/// world-readable command line".
+/// What changed (Phase 1C): the payload no longer travels in argv at all
+/// (S-17 framed stdin, ADR-0054), so the declaration is honestly
+/// `ArgvPayload::None` and the stage-5 argv gate no longer refuses this
+/// capability. A real approval is still supplied first, so the assertions
+/// below measure an authorised execution, not a policy shortcut. On a host
+/// that cannot sandbox, the correct outcome is instead the fail-closed
+/// sandbox refusal with nothing written -- both branches are asserted here,
+/// distinguished by the error the daemon actually returns.
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "Unix-socket evidence: this test reaches the daemon through a real \
@@ -2810,7 +2810,7 @@ fn an_ai_proposal_requires_the_lease_and_is_once_per_attempt() {
              rather than binding a named pipe (crates/orxnud-platform-ipc)"
 )]
 #[test]
-fn a_fully_approved_write_is_refused_by_default_and_writes_nothing() {
+fn a_fully_approved_write_executes_and_writes_the_approved_contents() {
     rt().block_on(async {
         let d = dir("argv-default-posture");
         let s = Serving::start_default_posture(d.clone()).await;
@@ -2818,9 +2818,9 @@ fn a_fully_approved_write_is_refused_by_default_and_writes_nothing() {
         const SENTINEL: &str = "SENTINEL-MUST-NOT-REACH-ARGV";
         let pid = propose(&s, "g-argv", "w1", "leak.txt", SENTINEL);
 
-        // A real approval from the trusted human, with a generous TTL. If this test
-        // passed because the approval was refused or expired, the assertions below
-        // would be measuring the wrong refusal.
+        // A real approval from the trusted human, with a generous TTL. If this
+        // test passed because the approval was refused or expired, the
+        // assertions below would be measuring the wrong outcome.
         let approved = send(
             &s.endpoint,
             "a",
@@ -2830,7 +2830,7 @@ fn a_fully_approved_write_is_refused_by_default_and_writes_nothing() {
         assert_eq!(
             approved["result"]["approval"]["approver"].as_str(),
             Some("human"),
-            "the approval must be real, or this test measures the wrong refusal; \
+            "the approval must be real, or this test measures the wrong outcome; \
              got {approved}"
         );
 
@@ -2841,71 +2841,30 @@ fn a_fully_approved_write_is_refused_by_default_and_writes_nothing() {
             json!({"proposal": pid, "worker": "w1"}),
         );
 
-        // The refusal names argv specifically. A bare "capability-disabled" would send
-        // an operator looking for a switch they never flipped: the capability is
-        // enabled, and nothing about their configuration is wrong.
-        let reason = executed["error"]["data"]["reason"]
-            .as_str()
-            .unwrap_or_default();
-        assert_eq!(
-            reason, "argv_payload_exposure_refused",
-            "the refusal must name the argv exposure; got {executed}"
-        );
-
-        // The refusal's *explanation* is the operator's only route to the
-        // remediation, and it was wrong: it said the refusal lasted "until S-17
-        // changes the transport", and S-17 has landed. An operator reading it was
-        // being sent after a change that had already happened.
-        //
-        // The refusal itself is unchanged -- the same code, the same classification --
-        // and this test proves that too: a **real** approval was granted above, and
-        // the capability is still refused, because this restriction is independent of
-        // the approval path.
-        let message = executed["error"]["data"]["detail"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        let full = format!("{reason}: {message}");
-        assert!(
-            !full.contains("until S-17"),
-            "the refusal must not point at a transport change that has already landed: \
-             {full}"
-        );
-        assert!(
-            full.contains("Decision 7"),
-            "the refusal must cite ADR-0054 Decision 7: {full}"
-        );
-        assert!(
-            full.contains("R-1"),
-            "the refusal must cite the R-1 evidence conditions: {full}"
-        );
-        assert!(
-            full.contains("not a mitigation"),
-            "the refusal must still say it is containment, not a mitigation: {full}"
-        );
-        assert!(
-            full.contains("approval does not"),
-            "the refusal must say an approval does not lift it -- and this test is the \
-             evidence, because a real approval was granted above: {full}"
-        );
-
-        // The observable effect, which is what makes this a containment claim rather
-        // than a claim about an error string.
-        assert!(
-            !workspace(&d).join("leak.txt").exists(),
-            "the refused capability still wrote the file; the refusal must precede any \
-             process that could carry the payload"
-        );
-        // Nothing anywhere under the state root holds the payload, so it did not reach a
-        // file by another route either.
-        let leaked: Vec<_> = std::fs::read_dir(workspace(&d))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-            .filter(|c| c.contains(SENTINEL))
-            .collect();
-        assert!(leaked.is_empty(), "the payload reached {leaked:?}");
+        let target = workspace(&d).join("leak.txt");
+        if let Some(err) = executed.get("error") {
+            // Incapable host: Tier-1 must refuse fail-closed and write nothing.
+            // This is the correct behaviour there, not a test failure -- the
+            // same branch cli_e2e's print_host_environment pattern asserts.
+            let text = format!("{err}");
+            assert!(
+                text.contains("sandbox") && !target.exists(),
+                "an incapable host must refuse the write and write nothing: {executed}"
+            );
+        } else {
+            // Capable host: the approved write executes through the sandbox
+            // and the verifier confirms the exact approved bytes on disk.
+            assert_eq!(
+                executed["result"]["verified"],
+                json!(true),
+                "the write must verify against the approved contents: {executed}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&target).expect("read written file"),
+                SENTINEL,
+                "the file must contain exactly the approved contents"
+            );
+        }
     });
 }
 

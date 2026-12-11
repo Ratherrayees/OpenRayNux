@@ -21,8 +21,21 @@ trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "$STAGE/openraynux/bin" "$(dirname "$OUT")"
 cargo build --release --workspace >/dev/null
-for bin in orxnud orxnuctl orxnu-tui; do
-    cp "target/release/$bin" "$STAGE/openraynux/bin/$bin"
+# Stage from the directory Cargo actually wrote to: with CARGO_TARGET_DIR set
+# (isolated verification envs, some CI caches) the binaries land there, not in
+# ./target -- copying from ./target would silently package stale binaries.
+RELEASE_DIR="${CARGO_TARGET_DIR:-target}/release"
+# All five application executables. The two sandbox helpers are not optional:
+# the installed daemon resolves them as siblings of itself
+# (`sibling_executable` in orxnud-platform-fs), and Tier-1 read/write
+# capabilities refuse without them. Fail here, named, rather than ship an
+# archive whose governed capabilities cannot run (Phase 1 / INV-SBX-001).
+for bin in orxnud orxnuctl orxnu-tui orxnud-fsread orxnud-fswrite; do
+    if [ ! -x "$RELEASE_DIR/$bin" ]; then
+        echo "FATAL: required executable $RELEASE_DIR/$bin was not built" >&2
+        exit 1
+    fi
+    cp "$RELEASE_DIR/$bin" "$STAGE/openraynux/bin/$bin"
     chmod 0755 "$STAGE/openraynux/bin/$bin"
 done
 # The distributed archive must carry the applicable project license.
@@ -48,8 +61,10 @@ OpenRayNux v0.5.0 Linux MVP / Early Access — user-local distribution.
 Install:  ./install.sh --prefix "$HOME/.local"
 Remove:   ./uninstall.sh --prefix "$HOME/.local"
 
-The install copies only the three binaries below. It never creates, reads or
-deletes an installation state root, database, credential or audit artefact.
+The install copies the five binaries below (orxnud, orxnuctl, orxnu-tui and
+the orxnud-fsread / orxnud-fswrite sandbox helpers the daemon resolves next
+to itself). It never creates, reads or deletes an installation state root,
+database, credential or audit artefact.
 State remains under $XDG_STATE_HOME/orxnud (default ~/.local/state/orxnud),
 and the root-derived daemon.lock is created by the daemon at first start.
 
@@ -74,7 +89,7 @@ DEST="$PREFIX/bin"
 # Check every target *before* touching the manifest: a refused overwrite must not
 # erase the record of an earlier successful installation, or uninstall would leave
 # those binaries behind.
-for bin in orxnud orxnuctl orxnu-tui; do
+for bin in orxnud orxnuctl orxnu-tui orxnud-fsread orxnud-fswrite; do
     if [ -e "$DEST/$bin" ] && [ "$FORCE" -eq 0 ]; then
         echo "refusing to overwrite $DEST/$bin (use --force)" >&2
         exit 1
@@ -82,7 +97,7 @@ for bin in orxnud orxnuctl orxnu-tui; do
 done
 mkdir -p "$DEST" "$PREFIX/lib/openraynux"
 : > "$PREFIX/lib/openraynux/installed-manifest"
-for bin in orxnud orxnuctl orxnu-tui; do
+for bin in orxnud orxnuctl orxnu-tui orxnud-fsread orxnud-fswrite; do
     install -m 0755 "$HERE/bin/$bin" "$DEST/$bin"
     echo "$DEST/$bin" >> "$PREFIX/lib/openraynux/installed-manifest"
 done

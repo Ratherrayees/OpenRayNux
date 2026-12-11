@@ -28,8 +28,10 @@
 //! # The credential never enters the contract
 //!
 //! See [`crate::dispatch::ExecutionContract`]. A contract is logged and audited; a
-//! credential handle is neither. The handle is passed alongside, and reaches the child
-//! only through the mechanism `stdin_credential` describes.
+//! credential handle is neither. The handle is passed alongside the contract to
+//! the dispatcher stages, and no credential reaches a sandboxed child through
+//! this backend at all (Phase D.32: the former env-credential insertion was
+//! removed; see [`ALLOWED_ENV_KEYS`]).
 
 use std::sync::{Arc, Mutex};
 
@@ -43,33 +45,40 @@ use crate::dispatch::{
     ExecutionBackend, ExecutionContract, ExecutionOutcomeKind, ExecutionReport, SandboxRefusal,
 };
 
-/// The environment variable the backend uses to pass a credential to a Tier-1 child.
+/// The environment keys permitted to reach a sandboxed child (Phase D.32, V-67).
 ///
-/// # Why this is safe enough to exist
+/// # Why an allowlist, and what it does not claim
 ///
-/// A Tier-1 capability has to *use* its credential somehow, and every option has a
-/// cost:
+/// Every `SandboxSpec.env` entry is rendered by the Linux backend as a
+/// `--setenv KEY VALUE` pair in the bwrap supervisor's argv (`linux.rs`), and
+/// argv is host-visible through `/proc/<pid>/cmdline` to any local uid on a
+/// `hidepid=0` host for the execution's lifetime. Environment values therefore
+/// get exactly the exposure V-67 was filed for; there is no "environment is
+/// private" version of this path. The dedicated credential variable that once
+/// travelled this way (`ORXNUD_TIER1_CREDENTIAL`, inserted by this backend)
+/// has been removed entirely (Phase D.32, Option A): ADR-0054 Decision 5
+/// prohibits credential-bearing Tier-1 capabilities, no production caller ever
+/// populated the key, and a future credential need must be designed as a
+/// stdin/fd transport under its own decision — never by reviving an env key.
 ///
-/// - **argv** — visible in `/proc/<pid>/cmdline` to every process on the host, and in
-///   `ps` output. Rejected: the widest exposure.
-/// - **environment** — readable only by the process itself and by root, and already
-///   proven unreachable from outside the namespace. Accepted, with two conditions
-///   below.
-/// - **a pipe on stdin** — narrower still, but it collides with a helper that wants
-///   stdin, and it needs a protocol a generic capability would have to implement.
-///
-/// So: an environment variable, set with `--setenv` for **that one child only**, never
-/// on the `bwrap` process, never in the contract, never in the audit record, and
-/// stripped from anything diagnostic. [`redact_env`] is what keeps it out of logs.
-///
-/// # The two conditions
-///
-/// 1. **Synthetic in tests, and no real credential in this phase.** Phase 4b registers
-///    no real capability, so nothing real can reach here. The tests use a marker string
-///    that exists only in the test process.
-/// 2. **The variable name is a constant, not a capability's choice**, so a malicious
-///    manifest cannot ask for a variable the dispatcher would refuse to set.
-pub const CREDENTIAL_ENV: &str = "ORXNUD_TIER1_CREDENTIAL";
+/// What remains enforceable is a **key allowlist at [`spec_for`]**, the single
+/// funnel every contract crosses before a spec exists:
+/// [`SandboxExecutionBackend::execute`] and `can_fulfil` both go through it.
+/// Only the keys below may reach `--setenv`; anything else is refused before
+/// any process is created. This is a key contract, not secret detection: a
+/// `String` value cannot be classified secret-vs-not by inspection, and this
+/// list claims only that each admitted key's *consumer* treats its value as
+/// non-sensitive by construction (test-mode selection, a count, a marker
+/// path). Adding a key is a deliberate, reviewed act — that review is where
+/// sensitivity is judged, because no code check can judge it.
+const ALLOWED_ENV_KEYS: &[&str] = &[
+    // Test-helper mode selection (`hostile_helper`): a mode name, never user data.
+    "ORXNUD_HOSTILE_HELPER",
+    // Test-helper numeric argument (spawn count): digits by construction.
+    "ORXNUD_ARG1",
+    // Test-helper marker *path* for spawn-descendant modes: a location, not content.
+    "ORXNUD_DESCENDANT_MARKER",
+];
 
 /// An [`ExecutionBackend`] over the host's sandbox.
 ///
@@ -178,6 +187,16 @@ pub(crate) fn spec_for(contract: &ExecutionContract) -> Result<SandboxSpec, Sand
         spec = spec.stdin(payload.clone());
     }
     for (k, v) in &contract.env {
+        // Fail closed before any process exists. The refusal names the key
+        // only -- never the value, which is the thing being refused *because*
+        // it must not travel in argv (V-67).
+        if !ALLOWED_ENV_KEYS.contains(&k.as_str()) {
+            return Err(refuse(&format!(
+                "environment key {k:?} is not permitted to reach a sandboxed child: \
+                 env values travel in the bwrap command line (V-67); admitting a key \
+                 requires adding it to ALLOWED_ENV_KEYS with a sensitivity review"
+            )));
+        }
         spec = spec.env(k, v);
     }
     for p in &contract.grant_rw {
@@ -227,14 +246,6 @@ pub(crate) fn spec_for(contract: &ExecutionContract) -> Result<SandboxSpec, Sand
     Ok(spec)
 }
 
-/// Removes the credential variable from anything bound for a log.
-pub fn redact_env(env: &std::collections::BTreeMap<String, String>) -> Vec<(String, String)> {
-    env.iter()
-        .filter(|(k, _)| k.as_str() != CREDENTIAL_ENV)
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
-}
-
 impl ExecutionBackend for SandboxExecutionBackend {
     fn prepare_execution_control(&self, control: Arc<orxnud_platform_sandbox::AttemptControl>) {
         *self.control.lock().expect("execution control poisoned") = Some(control);
@@ -263,19 +274,12 @@ impl ExecutionBackend for SandboxExecutionBackend {
             SandboxRefusal::nothing_attempted(contract.capability.clone(), why, missing)
         };
 
-        let mut spec = spec_for(contract).map_err(|e| SandboxRefusal {
+        let spec = spec_for(contract).map_err(|e| SandboxRefusal {
             capability: e.capability,
             reason: e.reason,
             missing: e.missing,
             certainty: e.certainty,
         })?;
-
-        // The credential, if any, is added to the *spec* here and nowhere else. It is
-        // not in `contract`, so it cannot be logged or audited from the contract.
-        // `stdin_credential` and `redact_env` are the two ends of this decision.
-        if let Some(secret) = stdin_credential(contract) {
-            spec = spec.env(CREDENTIAL_ENV, secret);
-        }
 
         let control = self
             .control
@@ -352,15 +356,6 @@ impl ExecutionBackend for SandboxExecutionBackend {
         // credential is needed or any process is created.
         have.check(&spec).is_ok()
     }
-}
-
-/// The credential a child should receive, if the contract's env carries one.
-///
-/// Named for where it came from: the contract may only carry a credential the caller
-/// put in `env` under [`CREDENTIAL_ENV`]. There is no other route, so a capability
-/// cannot receive a credential it was not given.
-fn stdin_credential(contract: &ExecutionContract) -> Option<&String> {
-    contract.env.get(CREDENTIAL_ENV)
 }
 
 /// The capability ids this backend has been asked about, for diagnostics.
@@ -675,19 +670,51 @@ mod tests {
     }
 
     #[test]
-    fn the_credential_variable_is_redacted_from_diagnostics() {
-        let mut env = BTreeMap::new();
-        env.insert("SAFE".to_owned(), "value".to_owned());
-        env.insert(CREDENTIAL_ENV.to_owned(), "s3cr3t".to_owned());
-        let shown = redact_env(&env);
-        assert!(shown.iter().all(|(k, _)| k != CREDENTIAL_ENV), "{shown:?}");
-        assert!(shown.iter().any(|(k, _)| k == "SAFE"));
+    fn spec_for_refuses_a_non_allowlisted_environment_key_without_echoing_its_value() {
+        // Phase D.32 (V-67): the former credential env key is just one instance
+        // of the general rule -- no key reaches `--setenv` argv unless it is on
+        // ALLOWED_ENV_KEYS. The refusal must name the key (for operability)
+        // and must never echo the value it refused to carry.
+        let mut c = contract();
+        c.env.insert(
+            "ORXNUD_TIER1_CREDENTIAL".to_owned(),
+            "sentinel-value-9f3a".to_owned(),
+        );
+        let err = spec_for(&c).expect_err("a non-allowlisted env key must be refused");
+        let text = format!("{err:?}");
+        assert!(
+            !text.contains("sentinel-value-9f3a"),
+            "the refusal must not echo the rejected value: {text}"
+        );
+        assert!(
+            text.contains("ORXNUD_TIER1_CREDENTIAL"),
+            "the refusal must name the rejected key: {text}"
+        );
+    }
+
+    #[test]
+    fn spec_for_accepts_allowlisted_environment_keys() {
+        // The positive half of the same invariant: every key a current test
+        // adapter legitimately sets still crosses, unchanged.
+        let mut c = contract();
+        for k in ALLOWED_ENV_KEYS {
+            c.env.insert((*k).to_owned(), "x".to_owned());
+        }
+        let spec = spec_for(&c).expect("allowlisted keys must be accepted");
+        for k in ALLOWED_ENV_KEYS {
+            assert_eq!(
+                spec.env.get(*k).map(String::as_str),
+                Some("x"),
+                "allowlisted key {k} must reach the spec"
+            );
+        }
     }
 
     #[test]
     fn the_contract_itself_never_carries_the_credential() {
-        // The credential is added to the spec at execute time, so the type a caller
-        // holds cannot leak one. Assert the shape rather than the plumbing.
+        // Retained shape assertion: the production constructor path starts
+        // from an empty env, and no backend code adds entries to a contract
+        // (the former execute-time credential insertion is gone, D.32).
         let c = contract();
         assert!(
             c.env.is_empty(),

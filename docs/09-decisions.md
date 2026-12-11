@@ -5262,6 +5262,23 @@ recorded as mitigated.
 * Revisit Decision 7 the moment any one of R-1's four conditions gains evidence, and not
   before — including if only the payload condition passes, which is *not* sufficient.
 
+> **AMENDED 2026-12-11 (Phase 1C, OD-034/OD-035 in `docs/19-owner-decisions.md`).**
+> Decision 7's refusal for `filesystem/write-text` is lifted, conditionally on the
+> Phase 1C qualification evidence then recorded. The basis is narrow and is stated
+> here so the lifting cannot be misread as a general precedent: R-1 condition 1's
+> payload half is satisfied (the framed-stdin transport carries no payload in argv,
+> verified by s17/governed suites and hosted execution); condition 1's credential
+> half is recorded **not applicable to v0.5.0 while Decision 5 stands** (OD-034) —
+> no credential-bearing Tier-1 capability exists or is authorised, and this
+> amendment creates no claim that any credential channel is safe; conditions 2
+> (existing suites pass unmodified) and 3 (green run on a user-namespace-capable
+> host, including release-mode write execution and the hosted Ubuntu 26.04
+> sandbox lane) were satisfied in Phase 1C; condition 4 is satisfied by the V-67
+> addendum recorded with OD-035. Decisions 1–6 are untouched; Decision 5's
+> prohibition is untouched; ADR-0055 is untouched. The generic dispatcher gate
+> refusing *declared* argv-payload capabilities remains in force for any future
+> capability that does declare content in argv.
+
 ---
 
 ## ADR-0055 — Credential-bearing Tier-1 capabilities stay prohibited; the descriptor transport is documented, not approved

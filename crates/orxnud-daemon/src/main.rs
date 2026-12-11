@@ -843,9 +843,9 @@ fn argv_payload_banner(exposure: &orxnud_daemon::runtime::ArgvPayloadDisclosure)
          any execution that is permitted to run, the payload would sit in the host \
          process table for the life of the execution, and whether another uid can \
          read it depends on this host's /proc. \
-         filesystem/write-text stays refused by default under ADR-0054 Decision 7 \
-         until the R-1 evidence requirements are satisfied; an approval does not \
-         override that restriction.",
+         Any capability listed as refused above stays refused by default under \
+         ADR-0054 Decision 7 until its R-1 evidence requirements are satisfied; an \
+         approval does not override that restriction.",
         exposure.exposure,
         orxnud_daemon::runtime::join_sized(&exposure.exposed),
         orxnud_daemon::runtime::join(&exposure.refused),

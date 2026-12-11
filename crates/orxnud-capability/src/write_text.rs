@@ -298,41 +298,38 @@ impl WriteTextBundle {
 }
 
 impl AdapterBundle for WriteTextBundle {
-    /// Still [`crate::dispatch::ArgvPayload::Content`] — and **no longer because of
-    /// `argv`**.
+    /// [`crate::dispatch::ArgvPayload::None`] — no user-supplied content reaches
+    /// `args`, and this declaration now says so (Phase 1C, OD-035).
     ///
     /// This declaration used to describe a mechanism: `sandbox_plan` put the file's
     /// contents in `args` (`--contents <text>`), those arguments reached `bwrap`'s
     /// command line, and `/proc/<pid>/cmdline` is mode `0444` (V-67, measured
-    /// 2026-10-10). ADR-0054 removed that mechanism — the body now travels as a framed
+    /// 2026-10-10). ADR-0054 removed that mechanism — the body travels as a framed
     /// payload on the child's stdin, and `args` carries only `--path` and the transport
-    /// version — so the honest description of *this function* is `None`.
+    /// version — so `None` is the honest description of this function.
     ///
-    /// It stays `Content` anyway, deliberately, and the reason is a governance one rather
-    /// than a descriptive one: **ADR-0054 Decision 7 keeps the refusal until all four of
-    /// R-1's evidence conditions pass**, and one of them — the credential sentinel — is
-    /// still unreachable while credential-bearing Tier-1 capabilities remain prohibited
-    /// (Decision 5). Answering `None` here would silently re-enable `write-text` on the
-    /// default posture, and the interim control would disappear as a side effect of the
-    /// fix rather than by a decision anyone made.
+    /// It stayed `Content` after the transport landed, deliberately: **ADR-0054
+    /// Decision 7 kept the refusal until R-1's evidence conditions passed**, and one
+    /// of them — the credential sentinel — cannot be produced while credential-bearing
+    /// Tier-1 capabilities remain prohibited (Decision 5). The owner has now
+    /// recorded that condition as not applicable to v0.5.0 while Decision 5 stands
+    /// (OD-034) and conditionally lifted Decision 7 for this capability (OD-035),
+    /// subject to the qualification evidence in Phase 1C. The generic argv-payload
+    /// gate in the dispatcher is unchanged and still refuses any capability that
+    /// *does* declare `Content` without an owner-approved exception — this flip
+    /// rests solely on the verified fact that this bundle's contents never enter
+    /// `args`, joiner shell included (the framed stdin is inherited through exec).
     ///
-    /// **So this answer is a switch that is held on, and it should say so loudly.** It
-    /// stops being `Content` the moment Decision 7's conditions are met — and it stops
-    /// being right the moment a future change puts user content back into `args`, which
-    /// is the failure it would then correctly catch.
-    ///
-    /// **No bound is claimed**, because the payload no longer passes through here at
-    /// all: the bound is `stdin_frame::MAX_PAYLOAD_BYTES` (1 MiB), enforced in
-    /// `sandbox_plan` before this bundle produces a plan, and it is counted in UTF-8
-    /// bytes of the normalised `contents`.
+    /// **No bound is claimed here**, because the payload no longer passes through
+    /// here at all: the bound is `stdin_frame::MAX_PAYLOAD_BYTES` (1 MiB), enforced
+    /// in `sandbox_plan` before this bundle produces a plan, and it is counted in
+    /// UTF-8 bytes of the normalised `contents`.
     ///
     /// The historical `MAX_ARG_STRLEN` figure no longer applies to this capability: that
     /// was the host kernel's ceiling on a single `argv` string (131072 on a 4 KiB page,
     /// 2097152 on a 64 KiB one) and nothing here is an `argv` string any more.
     fn argv_payload(&self) -> crate::dispatch::ArgvPayload {
-        crate::dispatch::ArgvPayload::Content {
-            implementation_bound: None,
-        }
+        crate::dispatch::ArgvPayload::None
     }
     fn adapter(&self) -> &dyn CapabilityAdapter {
         &WriteTextAdapter

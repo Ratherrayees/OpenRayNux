@@ -1279,9 +1279,10 @@ pub(crate) trait AdapterBundle {
     /// the dispatcher executes the contract built from this plan instead — so this is
     /// the only place a Tier-1 capability's parameters can reach its child. A plan
     /// that ignored them would make every parameterised Tier-1 capability
-    /// unimplementable, or worse, implementable only by smuggling data through the
-    /// credential environment variable, which is for credentials and is redacted
-    /// accordingly.
+    /// unimplementable, or worse, implementable only by smuggling data through
+    /// the environment — which reaches the child as bwrap argv and is therefore
+    /// restricted to an allowlist of non-sensitive keys (`subprocess.rs`,
+    /// Phase D.32/V-67).
     fn sandbox_plan(
         &self,
         _invocation: &CapabilityInvocation,
