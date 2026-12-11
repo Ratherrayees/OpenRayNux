@@ -1938,10 +1938,15 @@ mod redaction_tests {
             assert!(!shown.contains(canary), "{canary} leaked: {shown}");
         }
 
-        let target = crate::transport::Target::parse(endpoint, "a-model").expect("a target");
-        let shown = format!("{target:?}");
+        // Phase 2C: a userinfo-bearing base URL is now refused at parse time.
+        // The refusal must carry neither the password nor the query/fragment
+        // canaries — asserted on both Display and Debug of the error.
+        let err = crate::transport::Target::parse(endpoint, "a-model")
+            .expect_err("userinfo must be refused at parse");
+        let shown = format!("{err} {err:?}");
         for canary in canaries {
             assert!(!shown.contains(canary), "{canary} leaked: {shown}");
         }
+        assert_eq!(err.reason(), "provider-transport-unsupported");
     }
 }

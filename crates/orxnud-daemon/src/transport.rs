@@ -63,15 +63,17 @@ impl Scheme {
         } else if trimmed.starts_with("http://") {
             Ok(Self::PlainHttp)
         } else {
-            Err(ProviderError::TransportUnsupported(if trimmed.is_empty() {
-                "an empty scheme".to_owned()
-            } else {
-                trimmed
-                    .split("://")
-                    .next()
-                    .unwrap_or("the configured scheme")
-                    .to_owned()
-            }))
+            // Fixed wording, never the input: for a string with no `://` the
+            // naive "scheme word" is the whole input, which is exactly how a
+            // pasted credential would reach an error string (Phase 2C).
+            Err(ProviderError::TransportUnsupported(
+                if trimmed.is_empty() {
+                    "an empty scheme"
+                } else {
+                    "unsupported scheme"
+                }
+                .to_owned(),
+            ))
         }
     }
 
@@ -155,6 +157,16 @@ impl Target {
         if authority.is_empty() {
             return Err(ProviderError::NotConfigured);
         }
+        // Userinfo is refused outright (Phase 2C). A provider base URL never
+        // needs `user:pass@host` — the credential travels in the Authorization
+        // header from the secret store — and an authority carrying it would
+        // otherwise be copied verbatim into connection error strings. The
+        // refusal is a fixed sentence: it echoes nothing from the URL.
+        if authority.contains('@') {
+            return Err(ProviderError::TransportUnsupported(
+                "provider base URL must not contain userinfo".to_owned(),
+            ));
+        }
         Ok(Self {
             authority: authority.to_owned(),
             prefix: prefix.to_owned(),
@@ -209,6 +221,13 @@ impl Target {
             Some((before, query)) => (before, Some(query)),
             None => (without_fragment, None),
         };
+        // Exactly one separator between the configured base path and the fixed
+        // route (Phase 2C): a base URL written with a trailing slash --
+        // `https://openrouter.ai/api/v1/` -- must not become
+        // `/api/v1//chat/completions`. Only trailing slashes are trimmed; the
+        // prefix itself (identity, fingerprint) is untouched, and internal
+        // path components are never rewritten.
+        let base_path = base_path.trim_end_matches('/');
         let mut target = String::with_capacity(base_path.len() + path.len() + 8);
         target.push_str(base_path);
         target.push_str(path);
@@ -219,16 +238,48 @@ impl Target {
         target
     }
 
+    /// The authority as it may appear in an error string (Phase 2C): userinfo
+    /// stripped, default port made explicit, nothing else reproduced. Parse
+    /// refuses userinfo outright, so this is defence in depth for hand-built
+    /// targets — an error must never be the place a pasted password surfaces.
+    ///
+    /// IPv6 literals remain unsupported by this colon-naive grammar (a
+    /// bracketed authority is read as host:port by [`Self::socket_authority`]
+    /// too); that is a recorded limitation, not something this projection
+    /// pretends to fix.
+    #[must_use]
+    pub fn error_authority(&self) -> String {
+        let hostport = self
+            .authority
+            .rsplit_once('@')
+            .map_or(self.authority.as_str(), |(_, hostport)| hostport);
+        if hostport.contains(':') {
+            hostport.to_owned()
+        } else {
+            let port = match self.scheme {
+                Scheme::Tls => 443,
+                Scheme::PlainHttp => 80,
+            };
+            format!("{hostport}:{port}")
+        }
+    }
+
     /// The name TLS verifies the certificate against.
     ///
     /// The host without the port. Handing `tokio-rustls` the authority instead would make
     /// it verify `example.test:443` as a name, which no certificate carries, and every
     /// connection would fail for a reason that has nothing to do with trust.
+    /// Userinfo, if a hand-built target somehow carries it, is stripped first
+    /// (Phase 2C) so it can reach neither the TLS handshake nor an error.
     #[must_use]
     pub fn tls_server_name(&self) -> String {
-        self.authority
+        let hostport = self
+            .authority
+            .rsplit_once('@')
+            .map_or(self.authority.as_str(), |(_, hostport)| hostport);
+        hostport
             .rsplit_once(':')
-            .map_or_else(|| self.authority.clone(), |(host, _)| host.to_owned())
+            .map_or_else(|| hostport.to_owned(), |(host, _)| host.to_owned())
     }
 }
 
@@ -370,12 +421,15 @@ impl TlsConfig {
         // it before declining. Deciding from the scheme needs no I/O, so it happens first
         // and a refused plaintext endpoint is never contacted at all.
         if matches!(target.scheme, Scheme::PlainHttp) && !allow_plaintext {
-            return Err(ProviderError::PlaintextRefused(address));
+            return Err(ProviderError::PlaintextRefused(target.error_authority()));
         }
 
-        let tcp = TcpStream::connect(&address)
-            .await
-            .map_err(|e| ProviderError::Unreachable(format!("connect to {address} failed: {e}")))?;
+        let tcp = TcpStream::connect(&address).await.map_err(|e| {
+            ProviderError::Unreachable(format!(
+                "connect to {} failed: {e}",
+                target.error_authority()
+            ))
+        })?;
 
         match target.scheme {
             Scheme::PlainHttp => Ok(Connection::Plain(tcp)),
@@ -385,7 +439,7 @@ impl TlsConfig {
                     .map_err(|_| {
                         ProviderError::Tls(format!(
                             "{:?} is not a name a certificate can carry",
-                            target.authority
+                            target.error_authority()
                         ))
                     })?
                     .to_owned();
@@ -562,6 +616,106 @@ mod tests {
             assert_eq!(err.reason(), "provider-plaintext-refused");
             let _ = target;
         });
+    }
+
+    /// Phase 2C: a base URL carrying userinfo is refused at parse time, and the
+    /// refusal echoes none of it — the username/password are the kind of value
+    /// a user pastes by mistake and then finds in every log.
+    #[test]
+    fn a_base_url_with_userinfo_is_refused_without_echoing_it() {
+        for url in [
+            "https://alice-CANARY@example.test/v1",
+            "https://alice:USERINFO-CANARY@example.test/v1",
+            "https://user:pass-CANARY@api.example.test:8443/v1",
+        ] {
+            let err = Target::parse(url, "m").expect_err("userinfo must be refused");
+            assert_eq!(err.reason(), "provider-transport-unsupported", "{url}");
+            let shown = format!("{err} {err:?}");
+            for canary in ["alice-CANARY", "USERINFO-CANARY", "pass-CANARY", "user:"] {
+                assert!(!shown.contains(canary), "{canary} leaked: {shown}");
+            }
+        }
+    }
+
+    /// Phase 2C: scheme parsing must not echo its input either. A string with
+    /// no `://` at all is the whole "scheme word" under the naive split, which
+    /// is exactly how a pasted credential would reach an error string.
+    #[test]
+    fn a_scheme_refusal_does_not_echo_its_input() {
+        let err = Scheme::parse("user:SCHEME-CANARY@example.test").expect_err("refused");
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("SCHEME-CANARY"), "echoed input: {shown}");
+        assert!(!shown.contains("user:"), "echoed input: {shown}");
+    }
+
+    /// Phase 2C (§8.2 table): exactly one separator between the configured
+    /// base path and the fixed route, trailing slashes notwithstanding.
+    #[test]
+    fn trailing_slashes_do_not_duplicate_the_path_separator() {
+        for (url, expected) in [
+            ("https://openrouter.ai/api/v1", "/api/v1/chat/completions"),
+            ("https://openrouter.ai/api/v1/", "/api/v1/chat/completions"),
+            ("https://example.test/prefix", "/prefix/chat/completions"),
+            ("https://example.test/prefix/", "/prefix/chat/completions"),
+            ("https://example.test/prefix///", "/prefix/chat/completions"),
+            ("https://example.test", "/chat/completions"),
+            ("https://example.test/", "/chat/completions"),
+        ] {
+            let t = Target::parse(url, "m").expect(url);
+            assert_eq!(t.request_target("/chat/completions"), expected, "{url}");
+        }
+    }
+
+    /// Phase 2C: connect-path errors identify the failure without reproducing
+    /// sensitive URL components. Query/fragment sentinels ride along in a
+    /// parsed target; neither may appear in plaintext-refusal or unreachable
+    /// errors. Loopback only — `127.0.0.1:9` is a closed port on this host.
+    #[test]
+    fn connect_errors_do_not_echo_query_or_fragment_sentinels() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        rt.block_on(async {
+            let config = TlsConfig::system();
+            let plain = Target::parse(
+                "http://127.0.0.1:9/v1?token=QUERY-CANARY#FRAGMENT-CANARY",
+                "m",
+            )
+            .expect("a target");
+            let err = config.connect(&plain, false).await.expect_err("refused");
+            let shown = format!("{err} {err:?}");
+            assert_eq!(err.reason(), "provider-plaintext-refused");
+            assert!(!shown.contains("QUERY-CANARY"), "leaked: {shown}");
+            assert!(!shown.contains("FRAGMENT-CANARY"), "leaked: {shown}");
+
+            let tls =
+                Target::parse("https://127.0.0.1:9/v1?token=QUERY-CANARY", "m").expect("a target");
+            let err = config.connect(&tls, false).await.expect_err("unreachable");
+            let shown = format!("{err} {err:?}");
+            assert_eq!(err.reason(), "provider-unreachable");
+            assert!(!shown.contains("QUERY-CANARY"), "leaked: {shown}");
+            assert!(
+                shown.contains("127.0.0.1:9"),
+                "the sanitized authority is still identifiable: {shown}"
+            );
+        });
+    }
+
+    /// Phase 2C: even a hand-built target carrying userinfo (which parse now
+    /// refuses) must not leak it through the TLS server name or the error
+    /// authority projection.
+    #[test]
+    fn error_authority_and_tls_name_strip_userinfo() {
+        let t = Target {
+            authority: "user:TLS-CANARY@api.example.test:8443".to_owned(),
+            prefix: "/v1".to_owned(),
+            scheme: Scheme::Tls,
+        };
+        assert_eq!(t.tls_server_name(), "api.example.test");
+        let shown = t.error_authority();
+        assert_eq!(shown, "api.example.test:8443");
+        assert!(!shown.contains("TLS-CANARY"), "leaked: {shown}");
     }
 
     #[test]

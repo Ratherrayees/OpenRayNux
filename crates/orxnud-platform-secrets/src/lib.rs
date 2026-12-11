@@ -309,6 +309,23 @@ fn probe_verdict(write: Result<(), String>, cleanup: Result<(), String>) -> Prob
     }
 }
 
+/// Maps a keyring read onto the three-state lookup the consumers branch on
+/// (Phase 2C).
+///
+/// Only the exact `NoEntry` condition becomes [`SecretLookup::Absent`]: the
+/// entry was never set or was deleted, which is an ordinary first-run state,
+/// not a store failure. Every other keyring error stays a backend error, so
+/// a locked or broken store is never silently read as "no credential".
+/// `Zeroizing` so a found value is wiped on drop rather than left in the
+/// heap until the allocator reuses the allocation.
+fn map_get_result(result: Result<String, keyring::Error>) -> Result<SecretLookup, SecretError> {
+    match result {
+        Ok(v) => Ok(SecretLookup::Found(Zeroizing::new(v))),
+        Err(keyring::Error::NoEntry) => Ok(SecretLookup::Absent),
+        Err(e) => Err(SecretError::Backend(e.to_string())),
+    }
+}
+
 impl SecretsContract for KeyringSecrets {
     type Error = SecretError;
 
@@ -319,13 +336,7 @@ impl SecretsContract for KeyringSecrets {
         }
         let entry = keyring::Entry::new(SERVICE, &reference.key())
             .map_err(|e| SecretError::Backend(e.to_string()))?;
-        match entry.get_password() {
-            // `Zeroizing` so the value is wiped on drop rather than left in the
-            // heap until the allocator reuses the allocation.
-            Ok(v) => Ok(SecretLookup::Found(Zeroizing::new(v))),
-            Err(keyring::Error::NoEntry) => Err(SecretError::NotFound(reference.key().to_owned())),
-            Err(e) => Err(SecretError::Backend(e.to_string())),
-        }
+        map_get_result(entry.get_password())
     }
 
     fn set(&self, reference: &SecretRef, value: &str) -> Result<(), SecretError> {
@@ -602,6 +613,66 @@ mod tests {
         }
         // `Zeroizing` is what makes the drop wipe; the type is the assertion.
         fn _asserts_zeroizing(_: &Zeroizing<String>) {}
+    }
+
+    // -----------------------------------------------------------------------
+    // Missing-entry classification (Phase 2C)
+    //
+    // `map_get_result` is the pure seam: these tests drive it with constructed
+    // keyring errors, never a real keyring. They pin the three-way distinction
+    // the provider consumers branch on — absent entry is an ordinary first-run
+    // state (`Ok(Absent)`), not a store failure.
+    // -----------------------------------------------------------------------
+
+    /// A missing entry is `Absent`, not an error. This is the regression: the
+    /// production adapter previously mapped `NoEntry` to `Err(NotFound)`, which
+    /// every consumer reads as store-unavailable.
+    #[test]
+    fn a_missing_entry_is_absent_not_a_store_error() {
+        let mapped = map_get_result(Err(keyring::Error::NoEntry));
+        assert!(
+            matches!(mapped, Ok(SecretLookup::Absent)),
+            "NoEntry must map to Absent; got {mapped:?}"
+        );
+    }
+
+    /// A present entry stays present, value intact inside the zeroizing wrapper.
+    #[test]
+    fn a_present_entry_stays_found() {
+        match map_get_result(Ok("synthetic-value".to_owned())) {
+            Ok(SecretLookup::Found(v)) => assert_eq!(*v, "synthetic-value"),
+            other => panic!("expected Found; got {other:?}"),
+        }
+    }
+
+    /// Unrelated backend failures are errors, never silently `Absent`: a
+    /// locked/broken store must not masquerade as "no credential configured".
+    #[test]
+    fn unrelated_keyring_errors_are_backend_errors_not_absent() {
+        for err in [
+            keyring::Error::BadStoreFormat("SENTINEL-FORMAT".to_owned()),
+            keyring::Error::BadEncoding(vec![0xAA, 0xBB]),
+        ] {
+            let mapped = map_get_result(Err(err));
+            assert!(
+                matches!(mapped, Err(SecretError::Backend(_))),
+                "unrelated errors must stay backend errors; got {mapped:?}"
+            );
+            // Note: `Backend` carries the keyring error's own text by design
+            // (as `set`/`delete` already did); every consumer replaces it with
+            // a fixed redacted diagnostic before anything reaches a user
+            // (`redacted_store_diagnostic`, CLI `redact_store_error`). The
+            // classification — backend error, never Absent — is what is pinned
+            // here, not the carried text.
+        }
+    }
+
+    /// The found value never appears in Debug output of the mapped lookup.
+    #[test]
+    fn a_mapped_found_value_is_redacted_in_debug() {
+        let mapped = map_get_result(Ok("SENTINEL-VALUE".to_owned())).expect("found");
+        let shown = format!("{mapped:?}");
+        assert!(!shown.contains("SENTINEL-VALUE"), "Debug leaked: {shown}");
     }
 
     #[test]
