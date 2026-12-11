@@ -155,6 +155,10 @@ pub enum Method {
     ScheduleList,
     /// Record an evidence-backed D10 adjudication for one exact effect attempt.
     EffectAdjudicate,
+    /// Read-only audit history query (Phase 2H): returns a bounded, explicitly
+    /// allowlisted projection of existing journal records plus the existing
+    /// chain verifier's result. Creates no records and changes no state.
+    AuditList,
 }
 
 impl Method {
@@ -162,7 +166,7 @@ impl Method {
     ///
     /// The single place the set is written down. `all_method_names` reads it, so a
     /// new variant cannot be added without appearing there too.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::DaemonStatus,
         Self::ProviderStatus,
         Self::DaemonVersion,
@@ -183,6 +187,7 @@ impl Method {
         Self::ScheduleCreate,
         Self::ScheduleList,
         Self::EffectAdjudicate,
+        Self::AuditList,
     ];
 
     /// The wire name.
@@ -209,6 +214,7 @@ impl Method {
             Self::ScheduleCreate => "schedule/create",
             Self::ScheduleList => "schedule/list",
             Self::EffectAdjudicate => "effect/adjudicate",
+            Self::AuditList => "audit/list",
         }
     }
 
@@ -242,6 +248,7 @@ impl Method {
             "schedule/create" => Some(Self::ScheduleCreate),
             "schedule/list" => Some(Self::ScheduleList),
             "effect/adjudicate" => Some(Self::EffectAdjudicate),
+            "audit/list" => Some(Self::AuditList),
             _ => None,
         }
     }
@@ -284,6 +291,14 @@ mod tests {
             let m = Method::from_wire(name).expect("registered name must parse");
             assert_eq!(m.as_str(), name);
         }
+    }
+
+    /// Phase 2H: the read-only audit query is a registered wire method.
+    #[test]
+    fn audit_list_is_registered() {
+        assert_eq!(Method::from_wire("audit/list"), Some(Method::AuditList));
+        assert_eq!(Method::AuditList.as_str(), "audit/list");
+        assert!(all_method_names().contains(&"audit/list"));
     }
 
     #[test]
@@ -336,7 +351,7 @@ mod tests {
 
     #[test]
     fn provider_status_is_a_registered_read_only_method() {
-        assert_eq!(Method::ALL.len(), 20);
+        assert_eq!(Method::ALL.len(), 21);
         assert_eq!(Method::ProviderStatus.as_str(), "provider/status");
         assert_eq!(
             Method::from_wire("provider/status"),

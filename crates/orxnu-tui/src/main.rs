@@ -100,12 +100,15 @@ fn run(
         // Geometry is measured only when the review, the event count or the terminal
         // size changes. The same calculation feeds the renderer and the approval gate.
         let geometry_key = (
-            conversation.session().review().is_some(),
+            conversation.session().review().is_some()
+                || conversation.session().write_review().is_some(),
             (screen.width, screen.height),
             conversation.session().events().len(),
         );
         if last_geometry != Some(geometry_key) {
-            if conversation.session().review().is_some() {
+            if conversation.session().review().is_some()
+                || conversation.session().write_review().is_some()
+            {
                 let lines = widgets::review_lines(conversation.session(), conversation.theme());
                 let measured =
                     geometry::measure(conversation.session(), screen.width, screen.height, &lines);

@@ -1659,6 +1659,8 @@ async fn route<S: SecretsContract>(
             }))
         }
         Method::EffectAdjudicate => adjudicate_effect(request, authenticated, governed).await,
+        // Phase 2H: read-only audit inspection. Creates no records, changes no state.
+        Method::AuditList => audit_list(request, governed).await,
         Method::Echo => Ok(request.params.clone().unwrap_or(json!({}))),
         // Schedules are first-party durable state like the tasks. They grant nothing:
         // registering a schedule stores a row and nothing more, and the daemon's own timer
@@ -6109,6 +6111,142 @@ async fn schedule<S: SecretsContract>(
     }
 }
 
+/// Default result bound for `audit/list` (Phase 2H).
+pub(crate) const AUDIT_DEFAULT_LIMIT: usize = 20;
+/// Maximum result bound for `audit/list` (Phase 2H).
+pub(crate) const AUDIT_MAX_LIMIT: usize = 100;
+
+/// Actor *category* only (Phase 2H): never a user id, authority root or any
+/// other actor payload. Unknown/future variants collapse to `unknown`.
+fn audit_actor_category(actor: &orxnud_domain::Actor) -> &'static str {
+    match actor {
+        orxnud_domain::Actor::Human { .. } => "human",
+        orxnud_domain::Actor::Ai { .. } => "ai",
+        orxnud_domain::Actor::System { .. } => "system",
+        orxnud_domain::Actor::Integration { .. } => "integration",
+        orxnud_domain::Actor::Scheduled { .. } => "scheduled",
+        orxnud_domain::Actor::External { .. } => "external",
+    }
+}
+
+/// Projects one record onto the user-facing allowlist (Phase 2H).
+///
+/// Deliberately constructed field by field — never a serialized record with
+/// dangerous fields removed afterwards. Excluded: target, secret_ref,
+/// approval digest, authority_root, policy_version, data_class/risk, request
+/// and settlement correlation, step/attempt/generation/proposal/effect ids,
+/// and the free-text outcome `detail` (excluded in v1 by decision).
+fn audit_project_one(record: &orxnud_audit::AuditRecord) -> serde_json::Value {
+    use orxnud_audit::{AuditOutcome, OutcomeKind};
+    let (outcome, at_ms) = match &record.outcome {
+        AuditOutcome::Authorised { at_ms } => ("authorised", *at_ms),
+        AuditOutcome::Finished { kind, at_ms, .. } => (
+            match kind {
+                OutcomeKind::Authorised => "authorised",
+                OutcomeKind::Completed => "completed",
+                OutcomeKind::Failed => "failed",
+                OutcomeKind::Denied => "denied",
+                OutcomeKind::Uncertain => "uncertain",
+                OutcomeKind::Cancelled => "cancelled",
+            },
+            *at_ms,
+        ),
+    };
+    json!({
+        "seq": record.seq,
+        "at_ms": at_ms,
+        "task": record.task.as_ref().map(|t| t.as_str()),
+        "capability": record.capability,
+        "actor": audit_actor_category(&record.actor),
+        "outcome": outcome,
+    })
+}
+
+/// Applies task filtering, ordering and the bound (Phase 2H).
+///
+/// Unfiltered: newest first. Task-filtered: chronological, showing the most
+/// recent bounded segment. Returns `(events, truncated)` where `truncated`
+/// is true when more matching records existed than the limit admits.
+fn audit_projection(
+    records: &[orxnud_audit::AuditRecord],
+    task: Option<&str>,
+    limit: usize,
+) -> (Vec<serde_json::Value>, bool) {
+    let filtered: Vec<&orxnud_audit::AuditRecord> = records
+        .iter()
+        .filter(|r| task.is_none_or(|t| r.task.as_ref().is_some_and(|x| x.as_str() == t)))
+        .collect();
+    let truncated = filtered.len() > limit;
+    let events = if task.is_some() {
+        filtered
+            .iter()
+            .rev()
+            .take(limit)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|r| audit_project_one(r))
+            .collect()
+    } else {
+        filtered
+            .iter()
+            .rev()
+            .take(limit)
+            .map(|r| audit_project_one(r))
+            .collect()
+    };
+    (events, truncated)
+}
+
+/// Read-only audit history query (Phase 2H).
+///
+/// Observational only: takes the governed lock once, reads the in-memory
+/// chain owned by the policy engine, runs the existing `AuditChain::verify`
+/// over the complete chain, and returns the allowlisted projection. It
+/// appends no record and changes no state.
+async fn audit_list<S: SecretsContract>(
+    request: &Request,
+    governed: &tokio::sync::Mutex<(Daemon, S, TaskService)>,
+) -> Result<serde_json::Value, RequestError> {
+    let params = request.params.clone().unwrap_or(json!({}));
+    let bad_limit = || RequestError::InvalidInput {
+        reason: "audit-limit-invalid".to_owned(),
+        detail: Some(format!(
+            "limit must be an integer between 1 and {AUDIT_MAX_LIMIT}"
+        )),
+    };
+    let limit = match params.get("limit") {
+        None => AUDIT_DEFAULT_LIMIT,
+        Some(serde_json::Value::Number(n)) if n.is_u64() => {
+            let v = n.as_u64().expect("checked is_u64");
+            if (1..=AUDIT_MAX_LIMIT as u64).contains(&v) {
+                v as usize
+            } else {
+                return Err(bad_limit());
+            }
+        }
+        Some(_) => return Err(bad_limit()),
+    };
+    let task = optional_str(&params, "task")?;
+    if let Some(t) = &task {
+        check_len("task", t, MAX_TASK_ID_BYTES)?;
+    }
+    let g = governed.lock().await;
+    let chain = g.0.policy().audit();
+    let integrity = match chain.verify() {
+        Ok(()) => "verified",
+        Err(_) => "failed",
+    };
+    let records_checked = chain.len();
+    let records = chain.entries();
+    let (events, truncated) = audit_projection(&records, task.as_deref(), limit);
+    Ok(json!({
+        "events": events,
+        "truncated": truncated,
+        "integrity": { "status": integrity, "records_checked": records_checked },
+    }))
+}
+
 /// A scheduler fault as a request error.
 ///
 /// `InvalidInput` rather than `Internal`: an unusable cron expression or an id already
@@ -6816,6 +6954,100 @@ pub(crate) async fn write_response(
 mod tests {
     use super::*;
     use crate::Paths;
+
+    // -----------------------------------------------------------------------
+    // Phase 2H: safe audit projection
+    // -----------------------------------------------------------------------
+
+    fn audit_record(seq: u64, task: Option<&str>, capability: &str) -> orxnud_audit::AuditRecord {
+        use orxnud_domain::{AuthChannel, DataClass, RiskClass, UserId};
+        let mut record = orxnud_audit::AuditRecord::authorised(
+            orxnud_domain::Actor::Human {
+                user: UserId::new("local-user-should-not-appear"),
+                via: AuthChannel::LocalInteractive,
+            },
+            capability,
+            Some("/home/someone/private/SENTINEL-PATH".to_owned()),
+            DataClass::Public,
+            RiskClass::Low,
+            "policy/1",
+            None,
+            Some("SENTINEL-SECRET-REF".to_owned()),
+            task.map(orxnud_domain::ids::TaskId::new),
+            None,
+            1_700_000_000_000 + seq as i64 * 1_000,
+        );
+        record.seq = seq;
+        record.finished(
+            orxnud_audit::OutcomeKind::Completed,
+            1_700_000_001_000 + seq as i64 * 1_000,
+            Some("SENTINEL-DETAIL bearer x".to_owned()),
+        )
+    }
+
+    /// The projection must expose only allowlisted fields: no target path,
+    /// secret reference, free-text detail, user identity or approval data.
+    #[test]
+    fn audit_projection_excludes_sensitive_fields() {
+        let records = vec![audit_record(0, Some("task-a"), "filesystem/write-text")];
+        let (out, truncated) = audit_projection(&records, None, 20);
+        assert!(!truncated);
+        assert_eq!(out.len(), 1);
+        let text = serde_json::to_string(&out[0]).expect("serializes");
+        for sentinel in [
+            "SENTINEL-PATH",
+            "SENTINEL-SECRET-REF",
+            "SENTINEL-DETAIL",
+            "local-user-should-not-appear",
+            "secret_ref",
+            "target",
+            "detail",
+            "approval",
+            "authority_root",
+            "policy_version",
+        ] {
+            assert!(!text.contains(sentinel), "{sentinel} leaked: {text}");
+        }
+        assert_eq!(out[0]["seq"], 0);
+        assert_eq!(out[0]["task"], "task-a");
+        assert_eq!(out[0]["capability"], "filesystem/write-text");
+        assert_eq!(out[0]["actor"], "human");
+        assert_eq!(out[0]["outcome"], "completed");
+        assert_eq!(out[0]["at_ms"], 1_700_000_001_000i64);
+    }
+
+    /// Unfiltered: newest first, bounded, truncation disclosed. Filtered:
+    /// chronological, most-recent bounded segment.
+    #[test]
+    fn audit_projection_ordering_limits_and_truncation() {
+        let records: Vec<_> = (0..25u64)
+            .map(|seq| {
+                audit_record(
+                    seq,
+                    Some(if seq % 2 == 0 { "task-a" } else { "task-b" }),
+                    "filesystem/read-text",
+                )
+            })
+            .collect();
+        let (out, truncated) = audit_projection(&records, None, 20);
+        assert!(truncated);
+        assert_eq!(out.len(), 20);
+        assert_eq!(out[0]["seq"], 24, "newest first");
+        assert_eq!(out[19]["seq"], 5);
+
+        let (out, truncated) = audit_projection(&records, Some("task-a"), 3);
+        assert!(truncated, "13 task-a records exceed limit 3");
+        let seqs: Vec<u64> = out
+            .iter()
+            .map(|r| r["seq"].as_u64().expect("seq"))
+            .collect();
+        assert_eq!(seqs, vec![20, 22, 24], "chronological most-recent segment");
+
+        let (out, truncated) = audit_projection(&records, Some("task-a"), 20);
+        assert!(!truncated);
+        assert_eq!(out.len(), 13);
+        assert_eq!(out[0]["seq"], 0);
+    }
 
     /// A committed adjudication carries its own audit-delivery obligation. Two
     /// reconciliations deliver exactly one logical audit event and link its sequence.

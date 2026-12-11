@@ -6,7 +6,7 @@
 use orxnuctl::approval::{safe_recipient, safe_text};
 use orxnuctl::task::safe_disclosure_prose;
 use orxnuctl::workflow::{
-    CancelStage, Event, EventKind, OutstandingKind, Phase, RecoveryCause, Session,
+    CancelStage, Event, EventKind, OutstandingKind, Phase, RecoveryCause, Session, WriteReview,
 };
 use ratatui::text::{Line, Span};
 use serde_json::Value;
@@ -314,8 +314,75 @@ pub fn transcript_lines_with_mode(
     lines
 }
 
+/// Display-only escaping for untrusted proposal text (Phase 2G).
+///
+/// Control characters become caret notation (`^I` tab, `^M` carriage return,
+/// `^[` escape, `^?` DEL) so proposal content cannot manipulate the terminal
+/// or disguise itself. This affects rendering only; the proposal payload
+/// executed by the daemon is never altered by it.
+fn escape_for_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\t' => out.push_str("^I"),
+            '\r' => out.push_str("^M"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code == 0x7f {
+                    out.push_str("^?");
+                } else {
+                    out.push('^');
+                    out.push(char::from_u32(code + 64).unwrap_or('?'));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The filesystem-write review card (Phase 2G): destination, exact contents
+/// (escaped for display), byte/line counts, and completeness state.
+fn write_review_lines(review: &WriteReview, displayable: bool, theme: Theme) -> Vec<Line<'static>> {
+    let contents = review.contents();
+    let content_lines: Vec<&str> = contents.split('\n').collect();
+    let mut lines = vec![
+        Line::from(Span::styled("FILESYSTEM WRITE", theme.warning())),
+        Line::from(format!(
+            "  Destination: {}",
+            escape_for_display(review.path())
+        )),
+        Line::from(format!(
+            "  Contents: {} bytes, {} line{}",
+            contents.len(),
+            content_lines.len(),
+            if content_lines.len() == 1 { "" } else { "s" }
+        )),
+    ];
+    for line in &content_lines {
+        lines.push(Line::from(format!("  | {}", escape_for_display(line))));
+    }
+    if !displayable {
+        lines.push(Line::from(Span::styled(
+            "  INCOMPLETE PREVIEW — the full contents do not fit this terminal. \
+             Enlarge it to approve, or decline. The CLI proposal output also shows \
+             the exact parameters.",
+            theme.warning(),
+        )));
+    }
+    lines.push(Line::from(
+        "  Alt+y approve only when fully visible · Alt+d decline always available",
+    ));
+    lines
+}
+
 /// The contextual review card. The challenge is never part of it.
 pub fn review_lines(session: &Session, theme: Theme) -> Vec<Line<'static>> {
+    // Phase 2G: a pending write review takes precedence — exactly one review
+    // card is ever shown, and it is the one bound to the pending proposal.
+    if let Some(write_review) = session.write_review() {
+        return write_review_lines(write_review, session.review_displayable(), theme);
+    }
     let Some(review) = session.review() else {
         return Vec::new();
     };

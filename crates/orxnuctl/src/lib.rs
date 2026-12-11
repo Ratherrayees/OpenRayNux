@@ -26,6 +26,7 @@
 use std::fmt;
 
 pub mod approval;
+pub mod audit;
 pub mod client;
 pub mod provider;
 pub mod schedule;
@@ -148,6 +149,8 @@ pub enum Command {
     Provider(ProviderCommand),
     /// Manage recurring schedules, through the local daemon.
     Schedule(ScheduleCommand),
+    /// Inspect the durable audit journal, read-only (Phase 2H).
+    Audit(audit::AuditCommand),
 }
 
 /// Why a command line could not be understood.
@@ -243,6 +246,7 @@ impl fmt::Display for Command {
             Self::Capability(_) => "capability",
             Self::Provider(_) => "provider",
             Self::Schedule(_) => "schedule",
+            Self::Audit(_) => "audit",
         };
         f.write_str(s)
     }
@@ -262,6 +266,11 @@ pub struct Invocation {
 }
 
 /// The help text.
+///
+/// Phase 2F.1: this must enumerate the whole implemented surface. The parser
+/// below is hand-written; `help_lists_the_full_command_surface` pins the
+/// load-bearing strings, and `every_advertised_command_actually_parses`
+/// keeps the doctor command list honest against the same parser.
 #[must_use]
 pub fn help() -> String {
     format!(
@@ -269,19 +278,53 @@ pub fn help() -> String {
          \n\
          Usage:\n  \
            {PROGRAM} --version\n  \
-           {PROGRAM} doctor\n  \
+           {PROGRAM} doctor [--endpoint <PATH>]\n  \
+           {PROGRAM} task create --id <ID> [--kind <KIND>] [--max-steps <N>] <CONTENT>\n  \
            {PROGRAM} task list\n  \
-           {PROGRAM} task create --id <ID> [--kind <KIND>] <CONTENT>\n  \
            {PROGRAM} task claim --id <ID> --worker <WORKER>\n  \
+           {PROGRAM} task propose --task <ID> --worker <WORKER> --claim-generation <N> --capability <ID> --params <JSON> [--target <T>]\n  \
+           {PROGRAM} task ai-propose --task <ID> --worker <WORKER> --claim-generation <N>\n  \
+           {PROGRAM} task execute --proposal <ID> --worker <WORKER>\n  \
+           {PROGRAM} task continue --task <ID> --worker <WORKER>\n  \
            {PROGRAM} task complete --id <ID> --worker <WORKER> --claim-generation <N>\n  \
+           {PROGRAM} task cancel --id <ID>\n  \
+           {PROGRAM} capability approve (--proposal <ID> | --capability <ID> --params <JSON>) [--target <T>] [--ttl-ms <N>]\n  \
+           {PROGRAM} capability run --capability <ID> --params <JSON> [--target <T>] [--approval <JSON>]\n  \
+           {PROGRAM} provider credential set|status|delete\n  \
+           {PROGRAM} schedule add --id <ID> --cron <EXPR> [--timezone <TZ>]\n  \
+           {PROGRAM} schedule list\n  \
+           {PROGRAM} audit list [--task <ID>] [--limit <N>]\n  \
            {PROGRAM} --help\n\
          \n\
          Commands:\n  \
-           version   Print the version and exit\n  \
-           doctor    Report this build: capabilities, config, storage\n  \
-           task      Manage tasks through the local daemon\n  \
-           capability\n             Invoke a capability through the governed dispatcher\n  \
-           provider    Manage the proposal provider's credential\n\
+           version    Print the version and exit\n  \
+           doctor     Report observed CLI/daemon/provider state (never starts a daemon)\n  \
+           task       Manage durable tasks through the local daemon (see Task verbs)\n  \
+           capability Invoke or approve a capability through the governed dispatcher\n  \
+           provider   Manage the proposal provider's credential (Provider credential below)\n  \
+           schedule   Register/inspect schedules (Scheduling below)\n  \
+           audit      Inspect the durable audit journal, read-only (Audit below)\n\
+         \n\
+         Task verbs:\n\
+           create     --id <ID> [--kind <KIND>] [--max-steps <N>] <CONTENT>\n\
+           list       List tasks and their states\n\
+           claim      --id <ID> --worker <W>  (prints claim_generation; copy it into later verbs)\n\
+           propose    --task <ID> --worker <W> --claim-generation <N> --capability <ID> --params <JSON> [--target <T>]\n\
+           ai-propose --task <ID> --worker <W> --claim-generation <N>  (model picks the capability)\n\
+           execute    --proposal <ID> --worker <W>  (approved proposals only; prints verified/refuted/undetermined)\n\
+           continue   --task <ID> --worker <W>  (advance one step boundary; may ask the provider again)\n\
+           complete   --id <ID> --worker <W> --claim-generation <N>\n\
+           cancel     --id <ID>\n\
+         \n\
+         Approval:\n\
+           Two forms, never both: `--proposal <ID>` approves a pending task proposal;\n\
+           `--capability <ID> --params <JSON>` approves one ad-hoc action. Approvals are\n\
+           single-use, time-boxed (--ttl-ms), and bound to the exact parameters.\n\
+           Example (ad-hoc):\n\
+             APPROVAL=$(orxnuctl capability approve --capability <ID> --params <JSON>)\n\
+             orxnuctl capability run --capability <ID> --params <JSON> --approval \"$APPROVAL\"\n\
+           Model-initiated file reads additionally require interactive disclosure\n\
+           confirmation before the approval is minted.\n\
          \n\
          Provider credential:\n\
            orxnuctl provider credential set < key.txt   Store it in the platform secret store\n\
@@ -290,16 +333,21 @@ pub fn help() -> String {
            The value is read from stdin, never from an argument: an argument is visible\n\
            in `ps` output and in shell history. Nothing echoes it back, not even a prefix.\n\
          \n\
-         Capability verbs:\n\
-           run     --capability <ID> [--params <JSON>] [--target <T>] [--approval <JSON>]\n\
-           approve --capability <ID> [--params <JSON>] [--target <T>] [--ttl-ms <N>]\n\
+         Scheduling:\n\
+           schedule add registers a cron schedule (default timezone UTC) and schedule list\n\
+           shows them. A due schedule generates a pending task; it does not execute actions\n\
+           by itself — work still goes through claim/propose/approve/execute. Scheduling\n\
+           is not autonomous action execution.\n\
          \n\
-         A High-risk capability needs an approval for its exact parameters:\n\
-           APPROVAL=$(orxnuctl capability approve --capability <ID> --params <JSON>)\n\
-           orxnuctl capability run --capability <ID> --params <JSON> --approval \"$APPROVAL\"\n\
+         Audit:\n\
+           audit list [--task <ID>] [--limit <N>]  Recent journal events (newest first),\n\
+           or one task's history (chronological). Default limit 20, maximum 100. Read-only:\n\
+           it changes nothing and creates no records. Only seq, time, task, capability,\n\
+           actor category and outcome are shown — never targets, digests, secret\n\
+           references or file contents.\n\
          \n\
-         Task commands accept --endpoint <PATH> to reach a daemon that is not\n\
-         on the default state root.\n\
+         Task, capability, schedule, audit and doctor commands accept --endpoint <PATH> to reach\n\
+         a daemon that is not on the default state root.\n\
          \n\
          Task state is owned by the daemon: this client sends the request and shows\n\
          the answer, and decides nothing about whether a task may be claimed or\n\
@@ -396,6 +444,52 @@ where
                 };
                 Ok(Invocation {
                     command: Command::Schedule(command),
+                    endpoint: endpoint.map(Into::into),
+                })
+            }
+            "audit" => {
+                // Read-only journal inspection through the daemon (Phase 2H):
+                // `--endpoint` lifted like `schedule`/`doctor`, because the
+                // journal lives behind the daemon the user names.
+                let (endpoint, rest) = lift_endpoint(args_after(&args, 1))?;
+                let Some((verb, rest)) = rest.split_first() else {
+                    return Err(CliError::MissingFlag {
+                        command: "audit",
+                        flag: "a command: list",
+                    });
+                };
+                let mut flags = Flags::parse(verb, rest)?;
+                if endpoint.is_some() && flags.take_optional("--endpoint").is_some() {
+                    return Err(CliError::RepeatedFlag { flag: "--endpoint" });
+                }
+                let command = match verb.as_str() {
+                    "list" => {
+                        let task = flags.take_optional("--task");
+                        let limit = flags
+                            .take_optional("--limit")
+                            .map(|raw| {
+                                let parsed: u64 = raw.parse().map_err(|_| {
+                                    CliError::BadArgument(format!(
+                                        "--limit must be a whole number between 1 and {}, not {raw:?}",
+                                        audit::MAX_LIMIT
+                                    ))
+                                })?;
+                                if !(1..=audit::MAX_LIMIT as u64).contains(&parsed) {
+                                    return Err(CliError::BadArgument(format!(
+                                        "--limit must be between 1 and {}, not {raw:?}",
+                                        audit::MAX_LIMIT
+                                    )));
+                                }
+                                Ok(parsed as usize)
+                            })
+                            .transpose()?;
+                        flags.reject_all("list")?;
+                        audit::AuditCommand::List { task, limit }
+                    }
+                    other => return Err(CliError::UnknownTaskCommand(other.to_owned())),
+                };
+                Ok(Invocation {
+                    command: Command::Audit(command),
                     endpoint: endpoint.map(Into::into),
                 })
             }
@@ -735,7 +829,7 @@ impl Flags {
         // question, answered by what that verb `take`s and by `reject_all` refusing
         // whatever is left -- so `task create --target x` parses here and is then
         // refused by the verb, rather than being invisible to the task parser.
-        const KNOWN: [&str; 14] = [
+        const KNOWN: [&str; 15] = [
             "--id",
             "--kind",
             // How many logical steps a task may have. Optional, and defaulted by the
@@ -762,6 +856,9 @@ impl Flags {
             // the program never sees it.
             "--cron",
             "--timezone",
+            // `audit list` (Phase 2H): result bound, oldest-first semantics are
+            // the daemon's; range is re-validated by the verb and the daemon.
+            "--limit",
         ];
 
         let mut values: Vec<(&'static str, String)> = Vec::new();
@@ -902,10 +999,20 @@ pub struct DoctorReport {
     /// something — a `doctor` that reports a number it cannot observe is worse than one
     /// that admits it does not know.
     pub enabled_capabilities: Option<usize>,
-    /// Whether the audit chain is wired.
-    pub audit_wired: bool,
-    /// Whether the store is wired.
-    pub store_wired: bool,
+    /// Whether any usable `daemon/status` reply was received this run.
+    /// Distinct from `enabled_capabilities`: a reply that lacks the count
+    /// field still proves reachability (the count renders unknown).
+    pub daemon_observed: bool,
+    /// Audit-journal state, exactly as observed (Phase 2F.1).
+    ///
+    /// Derived only from the daemon's own `durable_audit` report: `Pass` when
+    /// it reported durable audit enabled, `Fail` when it reported it disabled,
+    /// `Unknown` when no usable reply carried the field. Never a compile-time
+    /// claim that a module exists.
+    pub audit: CheckState,
+    /// Provider observation from `provider/status`, when one was queried.
+    /// `None` means provider state was not observed (rendered UNKNOWN).
+    pub provider: Option<ProviderObserved>,
     /// What the daemon reports this host can guarantee for a Tier-1 capability.
     ///
     /// `None` when no daemon was reachable, which is not the same as `false`. A
@@ -982,23 +1089,109 @@ impl DoctorReport {
             Some(n) => s.push_str(&format!("capabilities enabled: {n}\n")),
             None => s.push_str("capabilities enabled: unknown (no daemon reachable)\n"),
         }
-        s.push_str(&format!("store wired: {}\n", self.store_wired));
-        s.push_str(&format!("audit wired: {}\n", self.audit_wired));
+        // Phase 2F.1: every line below is either observed or says UNKNOWN.
+        // The store is owned by the daemon and the CLI has no supported
+        // store-health interface, so it is never claimed Pass here — a
+        // reachable daemon did open its store at startup, which is stated
+        // as context, not dressed up as a health check.
+        match self.daemon_observed {
+            true => s.push_str("daemon connection: PASS (daemon/status answered)\n"),
+            false => s.push_str(
+                "daemon connection: UNKNOWN (no usable daemon/status reply)\n\
+                 next: start the daemon (`orxnud`), or pass --endpoint for a \
+                 non-default state root\n",
+            ),
+        }
+        s.push_str(
+            "store health: UNKNOWN (owned by the daemon; the CLI has no supported \
+             store-health check)\n",
+        );
+        match self.audit {
+            CheckState::Pass => {
+                s.push_str("audit journal: PASS (daemon reports durable audit enabled)\n")
+            }
+            CheckState::Fail => {
+                s.push_str("audit journal: FAIL (daemon reports durable audit DISABLED)\n")
+            }
+            _ => s.push_str("audit journal: UNKNOWN (no daemon reply reported durable_audit)\n"),
+        }
+        s.push_str("audit viewer: NOT AVAILABLE (no user-facing audit inspection in this build)\n");
         // The sandbox capability, when a daemon could be asked. It is absent here rather
         // than guessed at: this process cannot know what the *host* can isolate, only
         // the daemon that will actually dispatch on it can.
         match &self.sandbox {
-            Some(cap) => s.push_str(&cap.render()),
+            Some(cap) => {
+                s.push_str(&cap.render());
+                if !cap.tier1_executable {
+                    s.push_str(
+                        "next: install bubblewrap (`bwrap`) and allow unprivileged user \
+                         namespaces on this host (see README requirements), then run \
+                         `orxnud --doctor` to re-check\n",
+                    );
+                }
+            }
             None => s.push_str(
                 "sandbox capability: unknown (no daemon reachable, so it cannot be \
-                 observed)\n",
+                 observed)\n\
+                 next: start the daemon (`orxnud`) for observed values, or run \
+                 `orxnud --doctor` for host diagnostics without one\n",
             ),
         }
+        match &self.provider {
+            None => {
+                s.push_str("provider configuration: UNKNOWN (provider status was not observed)\n")
+            }
+            Some(p) if !p.configured => s.push_str(
+                "provider configuration: NOT CONFIGURED (daemon started without \
+                 --provider-base-url/--provider-model; AI proposals unavailable, \
+                 manual CLI workflows still work)\n",
+            ),
+            Some(p) => {
+                let model = display_safe(&p.model);
+                s.push_str(&format!(
+                    "provider configuration: PASS (configured: {model}; endpoint not tested)\n"
+                ));
+                match p.credential.as_str() {
+                    "present" => s.push_str(
+                        "provider credential: PASS (present in the OS keyring; the value \
+                         is never shown)\n",
+                    ),
+                    "missing" => s.push_str(
+                        "provider credential: FAIL (none stored)\n\
+                         next: orxnuctl provider credential set < key.txt  \
+                         (stdin only — never put a key in an argument)\n",
+                    ),
+                    "unavailable" => s.push_str(
+                        "credential backend: FAIL (keyring/Secret Service unavailable)\n\
+                         next: start your Secret Service (e.g. GNOME Keyring or KWallet) \
+                         in this session, then check with \
+                         `orxnuctl provider credential status`\n",
+                    ),
+                    "not-applicable" => s.push_str(
+                        "provider credential: NOT APPLICABLE (scripted provider needs none)\n",
+                    ),
+                    other => s.push_str(&format!(
+                        "provider credential: UNKNOWN (daemon reported {})\n",
+                        display_safe(other)
+                    )),
+                }
+            }
+        }
         s.push_str(&format!("commands: {}\n", self.commands.join(", ")));
-        s.push_str(
-            "\nCapability state is the daemon's to report; this build asks it when one \
-             is running.\n",
-        );
+        if self.overall_ok() {
+            s.push_str(
+                "\noverall: PASS — observed checks passed. Some checks could not be \
+                 performed through the CLI (see UNKNOWN lines above); this does not \
+                 verify provider reachability, endpoint compatibility, or universal \
+                 host support.\n",
+            );
+        } else {
+            s.push_str(
+                "\noverall: FAIL — a required prerequisite was observed failing \
+                 (see FAIL lines above). Capability state is the daemon's to report; \
+                 this build asks it when one is running.\n",
+            );
+        }
         s
     }
 }
@@ -1013,6 +1206,106 @@ pub fn doctor() -> DoctorReport {
     doctor_with(None)
 }
 
+/// One diagnostic check's outcome (Phase 2F.1).
+///
+/// `Unknown` is the honest default: the CLI must never print `Pass` for a
+/// condition it did not actually check through a supported interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    /// The check ran and the condition holds.
+    Pass,
+    /// The check ran and the condition does not hold.
+    Fail,
+    /// The condition could not be determined through available interfaces.
+    Unknown,
+    /// No such inspection interface exists in this build.
+    NotAvailable,
+}
+
+impl CheckState {
+    /// The fixed wire word for this state.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Fail => "FAIL",
+            Self::Unknown => "UNKNOWN",
+            Self::NotAvailable => "NOT AVAILABLE",
+        }
+    }
+}
+
+/// Provider state as observed via the daemon's `provider/status` (Phase 2F.1).
+///
+/// Only the known category fields are read; anything else in the reply —
+/// including any credential-shaped extra a hostile or future daemon might
+/// add — is ignored by construction.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProviderObserved {
+    /// Whether a provider is configured on the daemon.
+    pub configured: bool,
+    /// Configured model identifier, as reported (sanitized daemon-side;
+    /// control characters are additionally stripped at render).
+    pub model: String,
+    /// Credential category:
+    /// present/missing/unavailable/not-applicable/unknown.
+    pub credential: String,
+}
+
+/// [`doctor_with`], additionally given a `provider/status` reply when queried.
+///
+/// Both replies should come from the same daemon round trip (`main` asks for
+/// both). A `None` provider renders UNKNOWN — never an assumed configuration.
+#[must_use]
+pub fn doctor_with_observed(
+    observed: Option<&serde_json::Value>,
+    provider: Option<&serde_json::Value>,
+) -> DoctorReport {
+    let mut report = doctor_with(observed);
+    report.provider = provider.map(|p| ProviderObserved {
+        configured: p
+            .get("configured")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        model: p
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        credential: p
+            .get("credential")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned(),
+    });
+    report
+}
+
+impl DoctorReport {
+    /// Overall diagnostic outcome under the preserved 0/1 exit contract
+    /// (OD-008 Option C; Phase 2F.1).
+    ///
+    /// Fails **only** on an observed required-prerequisite failure: the
+    /// daemon reported Tier-1 sandboxing impossible on this host, or durable
+    /// audit disabled. `Unknown` never fails the run — a stopped daemon is
+    /// an ordinary state, and unobservable conditions are reported as such
+    /// in the text rather than converted into a verdict.
+    #[must_use]
+    pub fn overall_ok(&self) -> bool {
+        let sandbox_failed = matches!(&self.sandbox, Some(cap) if !cap.tier1_executable);
+        let audit_failed = self.audit == CheckState::Fail;
+        !sandbox_failed && !audit_failed
+    }
+}
+
+/// Strips control characters from a daemon-supplied short string before it
+/// reaches a terminal (Phase 2F.1). Display only; the values are already
+/// bounded and sanitized daemon-side — this is defence in depth, not a
+/// second sanitization boundary anyone relies on for security.
+fn display_safe(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// [`doctor`], with what a running daemon reported.
 ///
 /// Both observations come from the same round trip conceptually and are passed together
@@ -1022,6 +1315,7 @@ pub fn doctor_with(observed: Option<&serde_json::Value>) -> DoctorReport {
     DoctorReport {
         cli_version: CLI_VERSION,
         protocol_version: PROTOCOL_VERSION.as_u16(),
+        daemon_observed: observed.is_some(),
         enabled_capabilities: observed
             // `daemon/status` names it `capabilities_enabled`; `capability/list` names it
             // `enabled`. Both are read so a `doctor` still works against either shape,
@@ -1029,8 +1323,17 @@ pub fn doctor_with(observed: Option<&serde_json::Value>) -> DoctorReport {
             .and_then(|r| r.get("capabilities_enabled").or_else(|| r.get("enabled")))
             .and_then(serde_json::Value::as_u64)
             .and_then(|n| usize::try_from(n).ok()),
-        audit_wired: true,
-        store_wired: true,
+        // Phase 2F.1: audit state is read from the daemon's own report, never
+        // asserted from compiled-in knowledge.
+        audit: match observed
+            .and_then(|r| r.get("durable_audit"))
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(true) => CheckState::Pass,
+            Some(false) => CheckState::Fail,
+            None => CheckState::Unknown,
+        },
+        provider: None,
         sandbox: observed.and_then(SandboxCapability::from_status),
         commands: vec![
             "version",
@@ -1038,10 +1341,20 @@ pub fn doctor_with(observed: Option<&serde_json::Value>) -> DoctorReport {
             "task create",
             "task list",
             "task claim",
+            "task propose",
+            "task ai-propose",
+            "task execute",
+            "task continue",
             "task complete",
             "task cancel",
             "capability run",
+            "capability approve",
+            "provider credential set",
+            "provider credential status",
+            "provider credential delete",
             "schedule add",
+            "schedule list",
+            "audit list",
         ],
     }
 }
@@ -1175,6 +1488,21 @@ mod tests {
         );
     }
 
+    /// Phase 2H: `audit list` parses with optional task/limit, and limits
+    /// outside 1..=100 are argument errors at parse time as well as daemon-side.
+    #[test]
+    fn audit_list_parses_with_task_and_limit() {
+        let inv = parse(vec!["audit", "list"]).expect("plain audit list parses");
+        assert_eq!(inv.command.to_string(), "audit");
+        let inv = parse(vec!["audit", "list", "--task", "t-1", "--limit", "50"])
+            .expect("filtered audit list parses");
+        assert_eq!(inv.command.to_string(), "audit");
+        assert!(parse(vec!["audit", "list", "--limit", "0"]).is_err());
+        assert!(parse(vec!["audit", "list", "--limit", "101"]).is_err());
+        assert!(parse(vec!["audit", "list", "--limit", "soon"]).is_err());
+        assert!(parse(vec!["audit", "bogus"]).is_err());
+    }
+
     /// The capability count came from `capability/list` before and comes from
     /// `daemon/status` now, so both spellings must still be understood.
     #[test]
@@ -1269,6 +1597,139 @@ mod tests {
         }
     }
 
+    /// Phase 2F.1 (G-04): doctor must never print an unconditional health claim.
+    /// With no daemon observed, store and audit health are UNKNOWN — the CLI
+    /// cannot check either through a supported interface — and there is no
+    /// "wired: true" line at all.
+    #[test]
+    fn doctor_never_claims_wired_health_without_observing_it() {
+        let out = doctor().render();
+        assert!(
+            !out.contains("wired: true"),
+            "hardcoded health claim: {out}"
+        );
+        assert!(!out.contains("store wired"), "{out}");
+        assert!(!out.contains("audit wired"), "{out}");
+        assert!(out.contains("store health: UNKNOWN"), "{out}");
+        assert!(out.contains("audit journal: UNKNOWN"), "{out}");
+        assert!(out.contains("audit viewer: NOT AVAILABLE"), "{out}");
+    }
+
+    /// Phase 2F.1 (G-04): audit state follows what the daemon actually
+    /// reports in `durable_audit`, in all three directions.
+    #[test]
+    fn doctor_audit_state_follows_the_daemons_own_report() {
+        let on = serde_json::json!({ "durable_audit": true });
+        let out = doctor_with(Some(&on)).render();
+        assert!(out.contains("audit journal: PASS"), "{out}");
+        let off = serde_json::json!({ "durable_audit": false });
+        let report = doctor_with(Some(&off));
+        assert!(
+            report.render().contains("audit journal: FAIL"),
+            "{}",
+            report.render()
+        );
+        assert!(!report.overall_ok(), "observed audit-off must fail overall");
+        let absent = serde_json::json!({ "status": "running" });
+        let out = doctor_with(Some(&absent)).render();
+        assert!(out.contains("audit journal: UNKNOWN"), "{out}");
+    }
+
+    /// Phase 2F.1 (exit contract): overall failure only on an *observed*
+    /// required-prerequisite failure (sandbox cannot isolate, audit off).
+    /// Unknowns never fail the run; a stopped daemon is an ordinary state.
+    #[test]
+    fn doctor_overall_ok_only_fails_on_observed_required_failures() {
+        assert!(doctor().overall_ok(), "no daemon observed is not a failure");
+        let capable = serde_json::json!({
+            "sandbox": { "backend": "bwrap", "visibility": true,
+                         "tree_lifetime": true, "resources": true,
+                         "tier1_executable": true }
+        });
+        assert!(doctor_with(Some(&capable)).overall_ok());
+        let incapable = serde_json::json!({
+            "sandbox": { "backend": "bwrap", "visibility": false,
+                         "tree_lifetime": false, "resources": false,
+                         "tier1_executable": false }
+        });
+        assert!(
+            !doctor_with(Some(&incapable)).overall_ok(),
+            "observed tier1_executable=false must fail overall"
+        );
+    }
+
+    /// Phase 2F.1 (G-04/G-05): provider lines follow `provider/status`
+    /// categories, carry remediation, and never leak a credential-shaped
+    /// sentinel smuggled into the observed JSON.
+    #[test]
+    fn doctor_provider_lines_follow_provider_status_without_leaking() {
+        let status = serde_json::json!({ "status": "running" });
+        let configured = serde_json::json!({
+            "configured": true, "mode": "remote", "model": "meta/muse-ember-1.1:free",
+            "provider": "OpenRouter", "credential": "present",
+            "credential_value": "SENTINEL-SHOULD-NOT-RENDER"
+        });
+        let out = doctor_with_observed(Some(&status), Some(&configured)).render();
+        assert!(out.contains("meta/muse-ember-1.1:free"), "{out}");
+        assert!(out.contains("provider credential: PASS"), "{out}");
+        assert!(out.contains("endpoint not tested"), "{out}");
+        assert!(!out.contains("SENTINEL-SHOULD-NOT-RENDER"), "leaked: {out}");
+
+        let missing = serde_json::json!({
+            "configured": true, "mode": "remote", "model": "m",
+            "provider": "P", "credential": "missing"
+        });
+        let out = doctor_with_observed(Some(&status), Some(&missing)).render();
+        assert!(
+            out.contains("provider credential set"),
+            "remediation: {out}"
+        );
+
+        let unavailable = serde_json::json!({
+            "configured": true, "mode": "remote", "model": "m",
+            "provider": "P", "credential": "unavailable"
+        });
+        let out = doctor_with_observed(Some(&status), Some(&unavailable)).render();
+        assert!(out.contains("Secret Service"), "remediation: {out}");
+    }
+
+    /// Phase 2F.1 (G-05): root help must list the whole implemented surface,
+    /// with the stdin credential warning and honest scheduling wording.
+    #[test]
+    fn help_lists_the_full_command_surface() {
+        let h = help();
+        for needle in [
+            "task create",
+            "task list",
+            "task claim",
+            "task propose",
+            "task ai-propose",
+            "task execute",
+            "task continue",
+            "task complete",
+            "task cancel",
+            "--claim-generation",
+            "--proposal",
+            "capability approve",
+            "capability run",
+            "provider credential set",
+            "provider credential status",
+            "provider credential delete",
+            "never from an argument",
+            "schedule add",
+            "schedule list",
+            "audit list",
+            "--endpoint",
+            "doctor",
+        ] {
+            assert!(h.contains(needle), "help omits `{needle}`:\n{h}");
+        }
+        assert!(
+            h.contains("does not execute") || h.contains("not autonomous"),
+            "scheduling must be described honestly:\n{h}"
+        );
+    }
+
     #[test]
     fn doctor_lists_exactly_the_commands_that_exist() {
         let r = doctor();
@@ -1280,12 +1741,22 @@ mod tests {
                 "task create",
                 "task list",
                 "task claim",
+                "task propose",
+                "task ai-propose",
+                "task execute",
+                "task continue",
                 "task complete",
                 "task cancel",
                 "capability run",
+                "capability approve",
+                "provider credential set",
+                "provider credential status",
+                "provider credential delete",
                 "schedule add",
+                "schedule list",
+                "audit list",
             ],
-            "doctor must not list a command that does not parse"
+            "doctor must list the complete implemented surface (Phase 2F.1/2H)"
         );
         // And nothing in the output implies a capability exists.
         assert!(
@@ -1311,6 +1782,32 @@ mod tests {
             vec!["task", "claim", "--id", "x", "--worker", "w"],
             vec![
                 "task",
+                "propose",
+                "--task",
+                "x",
+                "--worker",
+                "w",
+                "--claim-generation",
+                "1",
+                "--capability",
+                "c",
+                "--params",
+                "{}",
+            ],
+            vec![
+                "task",
+                "ai-propose",
+                "--task",
+                "x",
+                "--worker",
+                "w",
+                "--claim-generation",
+                "1",
+            ],
+            vec!["task", "execute", "--proposal", "p", "--worker", "w"],
+            vec!["task", "continue", "--task", "x", "--worker", "w"],
+            vec![
+                "task",
                 "complete",
                 "--id",
                 "x",
@@ -1321,11 +1818,17 @@ mod tests {
             ],
             vec!["task", "cancel", "--id", "x"],
             vec!["capability", "run", "--capability", "x", "--params", "{}"],
+            vec!["capability", "approve", "--proposal", "p"],
+            vec!["provider", "credential", "set"],
+            vec!["provider", "credential", "status"],
+            vec!["provider", "credential", "delete"],
             // The cron expression is ONE argument containing spaces, exactly as a shell
             // would deliver it after quoting. Unquoted, a shell glob-expands it before the
             // program ever sees it -- so `--cron '* * * * * *'` is not a nicety but the
             // only spelling that works, and the help text says so.
             vec!["schedule", "add", "--id", "x", "--cron", "* * * * * *"],
+            vec!["schedule", "list"],
+            vec!["audit", "list"],
         ];
         assert_eq!(
             invocations.len(),

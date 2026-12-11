@@ -261,6 +261,45 @@ enum Operation {
     Cancel,
 }
 
+/// A filesystem-write proposal awaiting human review (Phase 2G).
+///
+/// Bound to exactly one proposal id: the values are copied verbatim from that
+/// proposal's persisted params in the `task/ai-propose` reply, never
+/// reconstructed. While this is `Some`, no approval has been submitted;
+/// `decide` is the only route that submits one, and only when the full
+/// preview is displayable ([`Session::review_displayable`]).
+/// Cleared whenever session identity resets (new request, completion,
+/// cancellation), so a stale review can never authorize a later proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteReview {
+    proposal_id: String,
+    path: String,
+    contents: String,
+}
+
+impl WriteReview {
+    /// The proposal this review is about.
+    #[must_use]
+    pub fn proposal_id(&self) -> &str {
+        &self.proposal_id
+    }
+
+    /// The exact destination path from the proposal's persisted params.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The exact intended contents from the proposal's persisted params.
+    /// Display escaping happens only in the TUI renderer; this value is
+    /// never altered for execution (the daemon executes from its own
+    /// durable proposal record regardless).
+    #[must_use]
+    pub fn contents(&self) -> &str {
+        &self.contents
+    }
+}
+
 /// Transient client-side state for one request.
 ///
 /// The daemon-issued ids are private. They are reachable only through the accessors,
@@ -275,6 +314,7 @@ pub struct Session {
     generation: Option<i64>,
     proposal_id: Option<String>,
     review: Option<Review>,
+    write_review: Option<WriteReview>,
     verdict: Option<Value>,
     no_replay: bool,
     execution_uncertain: bool,
@@ -339,6 +379,7 @@ impl Session {
             outstanding: Vec::new(),
             outstanding_overflow: 0,
             cancel_stage: CancelStage::None,
+            write_review: None,
             review_displayable: false,
             render_revision: 0,
             next_id: 1,
@@ -385,6 +426,14 @@ impl Session {
     #[must_use]
     pub fn review(&self) -> Option<&Review> {
         self.review.as_ref()
+    }
+
+    /// The open filesystem-write review, if one is pending (Phase 2G).
+    /// Mutually exclusive with any approval already submitted: while this is
+    /// `Some`, approval has not been sent.
+    #[must_use]
+    pub fn write_review(&self) -> Option<&WriteReview> {
+        self.write_review.as_ref()
     }
 
     /// The execution verdict, verbatim from the daemon.
@@ -591,6 +640,7 @@ impl Session {
         self.generation = None;
         self.proposal_id = None;
         self.review = None;
+        self.write_review = None;
         self.verdict = None;
         self.cancel_stage = CancelStage::None;
         self.done_outcome = None;
@@ -1100,6 +1150,13 @@ enum AiProposeOutcome {
     Proposal {
         /// The daemon-issued proposal id, preserved exactly.
         proposal_id: String,
+        /// Phase 2G: the proposal's capability, when the reply carries one.
+        /// `None` preserves the legacy shape for replies that omit it; only
+        /// `filesystem/write-text` changes handling (below).
+        capability: Option<String>,
+        /// Phase 2G: the proposal's persisted params, verbatim (object, or
+        /// parsed from the canonical JSON string the daemon stores).
+        params: Option<Value>,
     },
     /// The daemon completed the task; there is nothing to approve or execute.
     Done {
@@ -1163,8 +1220,25 @@ fn classify_ai_propose_reply(reply: &Value, task: &str) -> Result<AiProposeOutco
             {
                 return Err("the proposal named a different task");
             }
+            // Phase 2G: carry the capability and persisted params so a
+            // filesystem-write proposal can be reviewed *before* any approval
+            // is submitted. Params arrive either as an object or as the
+            // canonical JSON string the daemon stores; a string that does not
+            // parse is carried as absent, which fails closed for writes below.
+            let capability = proposal
+                .get("capability")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let params = match proposal.get("params") {
+                Some(Value::Object(_)) => proposal.get("params").cloned(),
+                Some(Value::String(text)) => serde_json::from_str(text).ok(),
+                _ => None,
+            };
             Ok(AiProposeOutcome::Proposal {
                 proposal_id: id.to_owned(),
+                capability,
+                params,
             })
         }
     }
@@ -1320,9 +1394,58 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
         }),
     ) {
         Ok(reply) => match classify_ai_propose_reply(&reply, &task) {
-            Ok(AiProposeOutcome::Proposal { proposal_id }) => {
-                session.proposal_id = Some(proposal_id);
+            Ok(AiProposeOutcome::Proposal {
+                proposal_id,
+                capability,
+                params,
+            }) => {
+                session.proposal_id = Some(proposal_id.clone());
                 session.push(EventKind::Progress, "Action proposal prepared.");
+                // Phase 2G: a filesystem-write proposal parks in review. No
+                // approval RPC is sent from here; `decide` submits it only
+                // after the user confirms a fully-displayable preview. A
+                // write whose persisted params cannot be read exactly fails
+                // closed: nothing was approved.
+                if capability.as_deref() == Some("filesystem/write-text") {
+                    let path = params
+                        .as_ref()
+                        .and_then(|p| p.get("path"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let contents = params
+                        .as_ref()
+                        .and_then(|p| p.get("contents"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    match (path, contents) {
+                        (Some(path), Some(contents)) => {
+                            session.push(
+                                EventKind::Plan,
+                                format!(
+                                    "Write proposal prepared for review: {} ({} bytes). Nothing is approved yet.",
+                                    approval::safe_text(&path),
+                                    contents.len()
+                                ),
+                            );
+                            session.write_review = Some(WriteReview {
+                                proposal_id,
+                                path,
+                                contents,
+                            });
+                            session.phase = Phase::AwaitingReview;
+                            session.bump_revision();
+                            return;
+                        }
+                        _ => {
+                            session.refuse_shape(
+                                RecoveryDisposition::NeedsReconciliation,
+                                RecoveryCause::TaskNeedsInspection,
+                                "The write proposal reply carried no readable path/contents; nothing was approved. The task may still be active.",
+                            );
+                            return;
+                        }
+                    }
+                }
             }
             Ok(AiProposeOutcome::Done { summary }) => {
                 // A definite, successful completion. Nothing was proposed, so there is no
@@ -1330,6 +1453,7 @@ pub fn submit<R: PreviewRequests>(client: &R, session: &mut Session, intent: &st
                 session.proposal_id = None;
                 session.generation = None;
                 session.review = None;
+                session.write_review = None;
                 session.verdict = None;
                 session.set_done(DoneOutcome::Completed);
                 session.push(
@@ -1396,6 +1520,53 @@ pub fn decide<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
             EventKind::Error,
             "There is no action waiting for a decision.",
         );
+        return;
+    }
+    // Phase 2G: a filesystem-write review carries no daemon challenge, so it
+    // is decided here. Approval is submitted only on explicit confirmation
+    // while the full preview is displayable; a decline sends nothing. The
+    // approval RPC itself (digest-bound, daemon-side) is unchanged.
+    if let Some(wr) = session.write_review.clone() {
+        if confirmed && !session.review_displayable {
+            session.push(
+                EventKind::Error,
+                "The full write preview does not fit. Enlarge the terminal to approve, or decline. Nothing was approved.",
+            );
+            return;
+        }
+        if !confirmed {
+            session.write_review = None;
+            session.push(EventKind::Approval, "Declined. No approval was sent.");
+            session.set_done(DoneOutcome::Declined);
+            return;
+        }
+        session.write_review = None;
+        match approval::begin_approval_staged(
+            client,
+            true,
+            &wr.proposal_id,
+            json!({ "proposal": wr.proposal_id }),
+        ) {
+            Ok(ApprovalStart::Submitted { .. }) => {
+                session.push(
+                    EventKind::Approval,
+                    "Approval submitted. The action still needs one explicit execution request.",
+                );
+                session.phase = Phase::ReadyToExecute;
+                session.bump_revision();
+            }
+            // Not expected for a write (no challenge flow applies), but if the
+            // daemon classifies it as reviewable, park it in that review
+            // rather than approving anything implicitly.
+            Ok(ApprovalStart::NeedsReview(review)) => {
+                session.review = Some(review);
+                session.phase = Phase::AwaitingReview;
+                session.bump_revision();
+            }
+            Err(failure) => {
+                session.refuse_approval(&failure);
+            }
+        }
         return;
     }
     if confirmed && !session.review_displayable {
@@ -1878,6 +2049,7 @@ pub fn cancel<R: PreviewRequests>(client: &R, session: &mut Session, confirmed: 
                 ParsedCancellation::Completed => {
                     session.cancel_state = CancelState::Idle;
                     session.review = None;
+                    session.write_review = None;
                     if !prior_no_replay {
                         session.proposal_id = None;
                         session.generation = None;
@@ -2193,6 +2365,7 @@ pub fn inspect_task<R: PreviewRequests>(client: &R, session: &mut Session) {
     if state == "cancelled" {
         session.cancel_state = CancelState::Idle;
         session.review = None;
+        session.write_review = None;
         if !prior_no_replay || only_cancel {
             session.proposal_id = None;
             session.generation = None;
@@ -2429,6 +2602,130 @@ mod tests {
             }
         })
     }
+    fn write_proposal(id: &str, task: &str, path: &str, contents: &str) -> Value {
+        json!({
+            "proposal": {
+                "proposal_id": id,
+                "task_id": task,
+                "status": "pending",
+                "capability": "filesystem/write-text",
+                "target": path,
+                "params": json!({ "path": path, "contents": contents }).to_string()
+            },
+            "waiting_for": "human-approval"
+        })
+    }
+
+    fn write_preview(proposal: &str, task: &str) -> Value {
+        json!({
+            "preview": {
+                "proposal_id": proposal,
+                "task_id": task,
+                "proposal_kind": "model-initiated",
+                "requires_confirmation": false,
+                "operation": "file-write",
+                "approval_allowed": true
+            }
+        })
+    }
+
+    /// Phase 2G: a write proposal must park in review with NO approval sent,
+    /// until the user confirms a fully-displayable preview.
+    #[test]
+    fn a_write_proposal_parks_in_review_without_approving() {
+        let fake = Fake::new(vec![
+            Ok(created("tui-0000000000000001")),
+            Ok(claimed("tui-0000000000000001", 7)),
+            Ok(write_proposal(
+                "p-w1",
+                "tui-0000000000000001",
+                "notes/out.txt",
+                "line one\nline two\n",
+            )),
+            Ok(write_preview("p-w1", "tui-0000000000000001")),
+            Ok(approved_reply("p-w1", "tui-0000000000000001")),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "write notes/out.txt");
+        assert_eq!(session.phase(), Phase::AwaitingReview);
+        let wr = session.write_review().expect("write review present");
+        assert_eq!(wr.proposal_id(), "p-w1");
+        assert_eq!(wr.path(), "notes/out.txt");
+        assert_eq!(wr.contents(), "line one\nline two\n");
+        assert!(
+            fake.params("capability/approve").is_empty(),
+            "no approval may be sent before review: {:?}",
+            fake.methods()
+        );
+    }
+
+    /// Phase 2G: confirm with an undisplayable preview sends nothing; with a
+    /// displayable preview it approves exactly once and readies execution.
+    #[test]
+    fn a_write_cannot_be_approved_until_its_preview_is_displayable() {
+        let fake = Fake::new(vec![
+            Ok(created("tui-0000000000000001")),
+            Ok(claimed("tui-0000000000000001", 7)),
+            Ok(write_proposal(
+                "p-w1",
+                "tui-0000000000000001",
+                "a.txt",
+                "body",
+            )),
+            Ok(write_preview("p-w1", "tui-0000000000000001")),
+            Ok(write_preview("p-w1", "tui-0000000000000001")),
+            Ok(approved_reply("p-w1", "tui-0000000000000001")),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "write a.txt");
+        session.set_review_displayable(false);
+        decide(&fake, &mut session, true);
+        assert!(
+            fake.params("capability/approve").is_empty(),
+            "incomplete preview must not approve: {:?}",
+            fake.methods()
+        );
+        assert_eq!(session.phase(), Phase::AwaitingReview);
+        session.set_review_displayable(true);
+        decide(&fake, &mut session, true);
+        assert_eq!(fake.params("capability/approve").len(), 1);
+        assert_eq!(session.phase(), Phase::ReadyToExecute);
+        assert!(session.write_review().is_none());
+    }
+
+    /// Phase 2G: execution while a write review is open sends nothing, and
+    /// declining sends no approval.
+    #[test]
+    fn a_write_under_review_cannot_execute_and_decline_sends_nothing() {
+        let fake = Fake::new(vec![
+            Ok(created("tui-0000000000000001")),
+            Ok(claimed("tui-0000000000000001", 7)),
+            Ok(write_proposal(
+                "p-w1",
+                "tui-0000000000000001",
+                "a.txt",
+                "body",
+            )),
+            Ok(write_preview("p-w1", "tui-0000000000000001")),
+            Ok(approved_reply("p-w1", "tui-0000000000000001")),
+        ]);
+        let mut session = Session::new();
+        submit(&fake, &mut session, "write a.txt");
+        execute(&fake, &mut session);
+        assert!(
+            fake.params("task/execute").is_empty(),
+            "execute under review must send nothing: {:?}",
+            fake.methods()
+        );
+        decide(&fake, &mut session, false);
+        assert!(
+            fake.params("capability/approve").is_empty(),
+            "decline must send no approval: {:?}",
+            fake.methods()
+        );
+        assert_eq!(session.phase(), Phase::Done);
+    }
+
     fn direct_preview(proposal: &str, task: &str) -> Value {
         json!({
             "preview": {

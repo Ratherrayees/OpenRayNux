@@ -37,11 +37,18 @@ pub fn measure(
     height: u16,
     lines: &[Line<'static>],
 ) -> ReviewGeometry {
+    // Phase 2G: a filesystem-write review has no daemon disclosure prose or
+    // challenge; its completeness is purely geometric (the rendered card,
+    // measured exactly as rendered). The read review keeps its prose check.
+    let has_write_review = session.write_review().is_some();
     let Some(review) = session.review() else {
-        return ReviewGeometry {
-            required_height: 1,
-            fits: false,
-        };
+        if !has_write_review || lines.is_empty() {
+            return ReviewGeometry {
+                required_height: 1,
+                fits: false,
+            };
+        }
+        return measure_lines(width, height, lines);
     };
     if !disclosure_prose_complete(review.preview()) || lines.is_empty() {
         // Fail closed: an unmeasurable card can never be confirmed.
@@ -50,6 +57,13 @@ pub fn measure(
             fits: false,
         };
     }
+    measure_lines(width, height, lines)
+}
+
+/// The shared measurement: render with Ratatui's own wrapper at the real
+/// inner width and count the rows actually used. One definition for both
+/// review kinds, so the gate and the renderer cannot drift.
+fn measure_lines(width: u16, height: u16, lines: &[Line<'static>]) -> ReviewGeometry {
     let inner = width.saturating_sub(2);
     let mut buffer = Buffer::empty(Rect::new(0, 0, inner.max(1), 200));
     let paragraph = Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false });

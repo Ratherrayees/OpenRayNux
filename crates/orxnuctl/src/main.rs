@@ -40,13 +40,23 @@ fn main() -> ExitCode {
                 // Ask a daemon if one answers, and say so plainly if not. Starting one
                 // to find out would be absurd, so `doctor` never spawns.
                 let client = client_for(&invocation.endpoint);
-                // One call, two observations. `daemon/status` is the answer that
-                // matters here: the sandbox capability is a property of the *host the
-                // daemon dispatches on*, and asking a second endpoint would risk
-                // observing a different one.
+                // `daemon/status` is the answer that matters here: the sandbox
+                // capability is a property of the *host the daemon dispatches on*, and
+                // asking a second endpoint would risk observing a different one.
+                // `provider/status` is read-only and carries no credential value.
                 let observed = client.call("daemon/status", serde_json::json!({})).ok();
-                print!("{}", orxnuctl::doctor_with(observed.as_ref()).render());
-                ExitCode::SUCCESS
+                let provider = client.call("provider/status", serde_json::json!({})).ok();
+                let report = orxnuctl::doctor_with_observed(observed.as_ref(), provider.as_ref());
+                print!("{}", report.render());
+                // OD-008 (Option C): the 0/1 contract is preserved. Exit 1 only
+                // when a required prerequisite was *observed* failing (sandbox
+                // cannot isolate here, or durable audit reported disabled);
+                // UNKNOWNs are reported in the text and never fail the run.
+                if report.overall_ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
             }
             Command::Capability(ref capability) => {
                 let client = client_for(&invocation.endpoint);
@@ -131,6 +141,21 @@ fn main() -> ExitCode {
                 match orxnuctl::schedule::run(verb, &client) {
                     Ok(output) => {
                         println!("{output}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(why) => {
+                        eprintln!("error: {why}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Command::Audit(ref verb) => {
+                // Read-only journal inspection through the daemon (Phase 2H):
+                // the daemon owns the chain and returns only the safe projection.
+                let client = client_for(&invocation.endpoint);
+                match orxnuctl::audit::run(verb, &client) {
+                    Ok(output) => {
+                        print!("{output}");
                         ExitCode::SUCCESS
                     }
                     Err(why) => {

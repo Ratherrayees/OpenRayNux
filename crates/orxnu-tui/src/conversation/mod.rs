@@ -667,6 +667,119 @@ mod tests {
         assert!(!shown.contains("SYNTHETIC-CHALLENGE"));
     }
 
+    fn fake_write_session(contents: &str) -> Fake {
+        let id = "tui-0000000000000001";
+        Fake::with_replies(vec![
+            Ok(json!({ "task": { "id": id, "state": "pending" } })),
+            Ok(json!({ "task": { "id": id }, "claim_generation": 7 })),
+            Ok(json!({
+                "proposal": {
+                    "proposal_id": "p-w1",
+                    "task_id": id,
+                    "status": "pending",
+                    "capability": "filesystem/write-text",
+                    "target": "notes/out.txt",
+                    "params": json!({ "path": "notes/out.txt", "contents": contents }).to_string()
+                },
+                "waiting_for": "human-approval"
+            })),
+        ])
+    }
+
+    /// Phase 2G: the write card shows destination and exact contents.
+    #[test]
+    fn a_write_review_card_shows_destination_and_exact_contents() {
+        let mut conv = Conversation::new();
+        let fake = fake_write_session("line one\nline two\n");
+        orxnuctl::workflow::submit(&fake, conv.session_mut(), "write notes/out.txt");
+        assert_eq!(conv.session().phase(), Phase::AwaitingReview);
+        assert!(conv.session().write_review().is_some());
+        let shown = render_text(&conv, 100, 40);
+        assert!(shown.contains("FILESYSTEM WRITE"), "{shown}");
+        assert!(shown.contains("notes/out.txt"), "{shown}");
+        assert!(shown.contains("line one"), "{shown}");
+        assert!(shown.contains("line two"), "{shown}");
+        assert!(shown.contains("18 bytes, 3 lines"), "{shown}");
+    }
+
+    /// Phase 2G: empty contents are a complete, inspectable preview (one
+    /// empty content line), not a missing review.
+    #[test]
+    fn a_write_review_card_handles_empty_contents() {
+        let mut conv = Conversation::new();
+        let fake = fake_write_session("");
+        orxnuctl::workflow::submit(&fake, conv.session_mut(), "write empty file");
+        assert_eq!(conv.session().phase(), Phase::AwaitingReview);
+        let shown = render_text(&conv, 100, 40);
+        assert!(shown.contains("FILESYSTEM WRITE"), "{shown}");
+        assert!(shown.contains("0 bytes, 1 line"), "{shown}");
+    }
+
+    /// Phase 2G: untrusted control characters are escaped for display and can
+    /// never reach the terminal raw.
+    #[test]
+    fn a_write_review_escapes_control_characters() {
+        let mut conv = Conversation::new();
+        let fake = fake_write_session("a\tb\rc\u{1b}[31mRED\u{7}");
+        orxnuctl::workflow::submit(&fake, conv.session_mut(), "write styled file");
+        let shown = render_text(&conv, 100, 40);
+        assert!(shown.contains("^I"), "tab escaped: {shown:?}");
+        assert!(shown.contains("^M"), "CR escaped: {shown:?}");
+        assert!(shown.contains("^["), "ESC escaped: {shown:?}");
+        assert!(
+            !shown.contains('\u{1b}'),
+            "raw ESC reached terminal: {shown:?}"
+        );
+        assert!(
+            !shown.contains('\u{7}'),
+            "raw BEL reached terminal: {shown:?}"
+        );
+    }
+
+    /// Phase 2G: an over-long write is visibly incomplete while undisplayable,
+    /// and geometry recomputation on resize flips eligibility (no stale fits).
+    #[test]
+    fn a_long_write_preview_is_incomplete_and_geometry_remeasures() {
+        let contents = (0..20)
+            .map(|i| format!("line number {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut conv = Conversation::new();
+        let fake = fake_write_session(&contents);
+        orxnuctl::workflow::submit(&fake, conv.session_mut(), "write twenty lines");
+        assert_eq!(conv.session().phase(), Phase::AwaitingReview);
+
+        let lines = review_lines(conv.session(), conv.theme());
+        let text = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("INCOMPLETE PREVIEW"),
+            "undisplayable write must be marked: {text}"
+        );
+
+        let big = crate::conversation::geometry::measure(conv.session(), 120, 40, &lines);
+        assert!(big.fits, "120x40 fits twenty lines: {big:?}");
+        let small = crate::conversation::geometry::measure(conv.session(), 80, 24, &lines);
+        assert!(!small.fits, "80x24 must not fit twenty lines: {small:?}");
+        let mid = crate::conversation::geometry::measure(conv.session(), 100, 30, &lines);
+        assert!(!mid.fits, "100x30 must not fit twenty lines: {mid:?}");
+
+        // Once measured as displayable at the large size, the incomplete
+        // marker disappears; shrinking the terminal re-marks it via the main
+        // loop's size-keyed re-measurement (geometry_key includes size).
+        conv.set_review_fits(true);
+        let lines = review_lines(conv.session(), conv.theme());
+        let text = lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!text.contains("INCOMPLETE PREVIEW"), "{text}");
+    }
+
     #[test]
     fn a_tiny_terminal_shows_a_bounded_message() {
         let conv = Conversation::new();

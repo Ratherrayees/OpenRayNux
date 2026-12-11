@@ -84,15 +84,15 @@ capability set. One surface ships today.
 | | |
 |---|---|
 | Workspace | 17 Rust crates, 1.98.1, gate-enforced dependency direction |
-| Storage | SQLite (bundled, ≥ 3.51.3), schema at **v15** (`CURRENT_VERSION`, `migration.rs:510`), snapshot-protected migrations |
+| Storage | SQLite (bundled, ≥ 3.51.3), schema versioned in `CURRENT_VERSION` (`crates/orxnud-store/src/migration.rs`), snapshot-protected migrations |
 | Task engine | Durable, hand-rolled; passes all 12 ADR-0029 properties from a second test binary |
 | Governance | 9-stage dispatcher; `CapabilityInvocation` cannot be constructed outside `orxnud-policy` |
-| Audit | Append-only, hash-chained, durable, survives restart |
+| Audit | Append-only, hash-chained, durable, survives restart; read-only CLI viewer (`orxnuctl audit list`, Phase 2H) with safe projection + existing chain verification |
 | Approvals | Single-use, digest-bound **v3**, time-boxed, bound to an approver *and* a logical step |
 | Sandbox | Tier-1 execution under `bubblewrap`; cgroup v2 ceilings where the host delegates |
-| Transport | JSON-RPC 2.0 over a 0600 Unix socket, protocol version 1, 18 methods |
-| CLI | `orxnuctl` — hand-written parser, 5 verb groups |
-| TUI | `orxnu-tui` — narrow Ratatui slice; daemon status, tasks, preview, approval, execution |
+| Transport | JSON-RPC 2.0 over a 0600 Unix socket, protocol version 1, 20 methods |
+| CLI | `orxnuctl` — hand-written parser: `version`, `doctor`, `task`, `capability`, `provider`, `schedule` |
+| TUI | `orxnu-tui` — shipped conversational screen (single-step intent → proposal → review/approve → execute); a legacy action-oriented pane exists in the same crate but is exercised only by tests, not by the shipped key loop |
 | Daemon | `orxnud` — composition root, single-instance endpoint, serves the socket |
 | Provider | **One real HTTPS provider**, TLS with chain and hostname verification |
 | AI | **A real proposer**: registry-derived menu → model → durable proposal → approval → governed execution |
@@ -102,10 +102,9 @@ capability set. One surface ships today.
 Three shipped capabilities are declared and granted independently of adapter registration.
 `AdapterRegistry::shipped(workspace)` in `crates/orxnud-capability/src/dispatch.rs` always
 registers `text/word-count`; it registers `filesystem/write-text` when the `orxnud-fswrite`
-helper resolves, and registers `filesystem/read-text` when that same helper path resolves,
-deriving the `orxnud-fsread` path without independently validating it. If `orxnud-fswrite`
-cannot be resolved, both filesystem adapters are omitted and dispatch refuses those
-capabilities with `NoImplementation`.
+helper sibling resolves, and independently registers `filesystem/read-text` when the
+`orxnud-fsread` sibling resolves (each helper resolved on its own). A helper removed after
+startup fails closed at execution instead of running unsandboxed.
 Only `text/word-count` runs without an approval in the shipped build:
 
 ```bash
@@ -114,8 +113,14 @@ orxnuctl capability run --capability text/word-count \
 ```
 
 `filesystem/read-text` is High, Tier 1, and requires a single-use approval. `filesystem/write-text`
-is also High and Tier 1, but **the shipped build refuses it by default**, even with a valid
-approval:
+is also High and Tier 1. It is **enabled in the shipped build** (Phase 1C, OD-035): on a
+sandbox-capable host, with its helper resolved, an approved write executes in the sandbox and
+the daemon independently verifies the resulting bytes. (Historical note: under ADR-0054
+Decision 7 this capability was refused by default until R-1's evidence conditions were met;
+the payload-sentinel condition was satisfied by the framed-stdin transport, and the credential
+condition was recorded not applicable while Decision 5 prohibits credential-bearing Tier-1
+capabilities — OD-034. The generic dispatcher gate still refuses any capability that *declares*
+content in argv; write-text no longer does, because its contents travel as framed stdin.)
 
 ```bash
 APPROVAL=$(orxnuctl capability approve \
@@ -125,36 +130,40 @@ APPROVAL=$(orxnuctl capability approve \
 orxnuctl capability run --capability filesystem/write-text \
   --target notes.txt --params '{"path":"notes.txt","contents":"hello"}' \
   --approval "$APPROVAL"
-# refused: argv_payload_exposure_refused; nothing is written
+# verified: true (on a sandbox-capable host; see limitation below)
 ```
 
-The refusal is deliberate: ADR-0054 Decision 7 keeps the payload-bearing capability disabled
-until R-1's evidence conditions are met. It is enforced at dispatch before any process exists,
-and an approval does **not** lift it. There is no operator configuration or environment variable
-that enables it; the test-only exception (`with_argv_payload_exception_for_this_process`) is not
-reachable from the shipped CLI. The capability remains registered so its declaration, policy and
-refusal stay visible and testable.
-
 An approval is bound to the exact parameters it was issued for. Presenting it with
-`contents` changed is refused `approval-digest-mismatch` before anything runs. This binding is
-part of the governance path; it is not a substitute for the separate default refusal above.
+`contents` changed is refused `approval-digest-mismatch` before anything runs. There is no
+operator configuration or environment variable that alters this posture; the test-only
+exception (`with_argv_payload_exception_for_this_process`) is not reachable from the shipped
+CLI.
+
+**Write limitation (accepted, OD-035):** the helper writes by truncating then writing — it is
+**not atomic**. An interruption can leave a partially written file. Independent verification
+prevents that outcome from being reported as verified success (it settles undetermined), but
+an undetermined result is not proof the original contents survived. No atomicity or durability
+is claimed for v0.5.0.
 
 The full AI loop, through the shipped binaries:
 
 ```bash
-orxnud --state-root "$ROOT" --provider-base-url https://api.groq.com/openai/v1 \
-       --provider-model openai/gpt-oss-120b &
+orxnud --state-root "$ROOT" --provider-base-url https://openrouter.ai/api/v1 \
+       --provider-model meta/muse-ember-1.1:free &
 orxnuctl task create --id t1 "write notes.txt"
-orxnuctl task claim  --id t1 --worker ai
-orxnuctl task ai-propose --task t1 --worker ai     # model picks a capability from the registry
+orxnuctl task claim  --id t1 --worker ai          # copy claim_generation from the output
+orxnuctl task ai-propose --task t1 --worker ai --claim-generation <N>
 orxnuctl capability approve --proposal <id> --ttl-ms 60000
-orxnuctl task execute --proposal <id> --worker ai  # governed; write-text is refused by default
+orxnuctl task execute --proposal <id> --worker ai  # governed; verified on a capable host
 ```
 
-The model may propose `filesystem/write-text`, but the shipped build refuses it with
-`argv_payload_exposure_refused`, so that loop demonstrates the governed refusal rather
-than a completed write. A successful Tier-1 execution needs a reviewed `read-text`
-proposal.
+The model may propose `filesystem/write-text` or `filesystem/read-text`; either executes only
+after your approval, in the sandbox, with independent verification. A model-initiated
+`read-text` additionally shows the interactive disclosure review before approval can be
+minted. (Provider note: `meta/muse-ember-1.1:free` is the limited live-qualified model for
+this loop — three exercised requests in Phase 2D, now anchored in the release candidate.
+Other OpenAI-compatible endpoints are implemented but not live-qualified; Nemotron free is
+deferred beyond v0.5.0. See the root `README.md`.)
 
 ## 3. Security guarantees that are real
 
@@ -195,15 +204,15 @@ against this worktree. Windows is neither "untested" nor "sandbox-supported". It
 is refused rather than degraded. Refusing is correct — an unsandboxed Tier-1 subprocess is
 worse than no capability at all.
 
-**The pinned GitHub-hosted Linux CI image cannot produce positive Tier-1 sandbox evidence.**
-On `ubuntu-24.04` the runner cannot create an unprivileged user namespace (Ubuntu 24.04+
-`kernel.apparmor_restrict_unprivileged_userns`), and a container does not escape it either.
-That is measured and printed on every run. The `sandbox-integration` job reports the
-limitation rather than weakening anything to hide it — see §6. **The boundary of that
-statement (measured 2026-11-08):** it is the *image* that cannot isolate, not hosted CI as a
-class — a hosted `ubuntu-22.04` image establishes the production Tier-1 posture on the host
-itself. The Tier-1 suites have not been run there, so there is still no positive Tier-1
-evidence in CI.
+**Host capability decides Tier-1 evidence, host by host.** On `ubuntu-24.04` runners an
+unprivileged user namespace cannot be created (Ubuntu 24.04+
+`kernel.apparmor_restrict_unprivileged_userns`), so Tier-1 dispatch correctly refuses there
+and that lane produces no positive sandbox evidence. The dedicated `sandbox-integration`
+lane therefore runs **host-direct on `ubuntu-26.04`** (moved deliberately; measured capable
+2026-12-10, and green in the latest hosted run) executing the governed suites — including
+real read/write — under the production preflight, with nothing weakened. The hosted lane
+exercises dispatcher-level test binaries, not the installed release archive; installed-archive
+qualification is local evidence (see §6).
 
 ## 5. What is intentionally not wired
 
@@ -236,7 +245,7 @@ the surfaces listed last, and nothing else.
   event loop runs a bounded pass when the engine's next occurrence is due — re-reading the
   deadline each pass, so a schedule created after the timer was armed takes effect at once
   rather than waiting out the old one. A due occurrence is now created with **no request
-  arriving**. Evidence: `crates/orxnud-daemon/tests/serve_lifecycle.rs`.
+  arriving** — as a bare pending `ScheduledFire` task with no content or capability: scheduling **generates tasks, it does not execute configured actions**, and a human still claims/proposes/approves any resulting work through the ordinary governed route. Evidence: `crates/orxnud-daemon/tests/serve_lifecycle.rs`.
 * **Connections are served concurrently, with bounds.** Each is its own task, under a
   connection ceiling and a frame-read deadline; `daemon/status` answers from a composition
   snapshot and takes no governed lock, and neither model route holds that lock across the
@@ -249,16 +258,19 @@ the surfaces listed last, and nothing else.
   seam at which the lock could be released mid-effect. A request that needs durable state
   therefore still queues behind an in-flight sandboxed write. Narrowing that is a change to
   the dispatcher, not to the transport.
-* A narrow **`orxnu-tui`** now exists: a Ratatui client that reuses `orxnuctl`'s transport and
-  the shared approval workflow in `orxnuctl::approval`. It shows daemon status, task listing
-  and inspection, and supports a one-step workflow — create a task, claim it while retaining
-  the daemon-issued generation, request an AI proposal, review and approve it, execute it,
-  complete or cancel it. A model-initiated file read shows the fresh challenge-bearing
-  preview and requires an explicit confirmation; the daemon still validates the challenge.
-  Execution results preserve the daemon's `uncertainty` fields, and `NeedsVerification` is
-  rendered as unresolved rather than success. It holds no policy, storage or domain rule.
-  Multi-step continuation, proposal listing, execution history, provider credential setup
-  and unresolved-effect adjudication remain separate work.
+* The shipped **`orxnu-tui`** is a single-screen conversational client: type an intent,
+  submit (create → claim → `task/ai-propose` → staged approval → execute), with a
+  geometry-gated disclosure-review card for model-initiated file reads, two-press cancel,
+  and `Alt+i` task inspection. It reuses `orxnuctl`'s transport and shared approval
+  workflow and holds no policy, storage or domain rule. Known limits: **write proposals
+  have no preview card in the TUI** (review exact contents via CLI proposal output);
+  multi-step `task/continue`, explicit manual `task/propose`, `task/complete`, and
+  task browsing exist in the CLI but not in the shipped TUI keys (a legacy action pane in
+  the same crate is test-only); provider settings are read-only; audit inspection is
+  CLI-only (`orxnuctl audit list` — bounded, allowlisted projection with chain
+  verification; no TUI viewer, export or advanced search).
+  Execution results preserve the daemon's `uncertainty` fields, and `NeedsVerification`
+  is rendered as unresolved rather than success.
 * Also absent: no GUI or Tauri application, no MCP surface, no messaging, no local ASR/TTS, no
   general shell capability, no unrestricted filesystem capability, no Windows sandbox backend,
   no actor runtime beyond the local authority model.

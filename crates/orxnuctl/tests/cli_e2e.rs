@@ -500,9 +500,13 @@ impl Daemon {
     fn tier1_executable(&self) -> bool {
         let out = self.cli(&["doctor"]);
         let text = stdout_of(&out);
+        // Phase 2F.1: doctor exits 1 when it *observes* Tier-1 as impossible
+        // here — which is precisely one state this helper exists to detect.
+        // The verdict line below, not the exit status, is the observation;
+        // anything else (no verdict line) still fails loudly just under here.
         assert!(
-            out.status.success(),
-            "doctor must succeed: {text}{}",
+            out.status.success() || text.contains("tier1 executable: no"),
+            "doctor failed without reporting a Tier-1 verdict: {text}{}",
             stderr_of(&out)
         );
         let verdict = text
